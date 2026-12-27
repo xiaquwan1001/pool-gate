@@ -16,7 +16,7 @@ import {
 } from "./core.ts";
 
 export interface SchedulerPolicy {
-	/** HTTP 状态 + 错误体 → 失败类别（budget / rpm / auth / upstream / passthrough；未知按 upstream 处理）。 */
+	/** HTTP 状态 + 错误体 → 失败类别（budget / rpm / auth / payment / upstream 凭证问题；request / passthrough 请求问题）。 */
 	classifyResponse(status: number, bodyText: string): string;
 	/** 从候选 key 中选一个；返回 null 表示当前无可用 key。 */
 	pickKey(keys: Iterable<KeyState>, nowMs: number, exclude?: Set<string>): KeyState | null;

@@ -3,7 +3,7 @@ import https from "node:https";
 
 import type { Readable } from "node:stream";
 
-import { HOP_HEADERS, type KeyState } from "./core.ts";
+import { HOP_HEADERS, isRequestScopedFailure, type KeyState } from "./core.ts";
 import { upstreamParts } from "./upstream.ts";
 import type { UpstreamConfig } from "./upstreams.ts";
 
@@ -387,7 +387,7 @@ async function proxy(
 			const text = errBody.toString("utf8");
 			const kind = pool.classifyResponse(status, text);
 			const retryAfter = upRes.headers["retry-after"];
-			if (kind === "passthrough") {
+			if (isRequestScopedFailure(kind)) {
 				pool.releaseKey(k, false);
 				sendUpstreamError(res, status, upRes.headers, errBody);
 				return;

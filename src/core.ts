@@ -19,7 +19,25 @@ export const STATES = [
 ] as const;
 export type SignalState = (typeof STATES)[number];
 
-export type FailureKind = "budget" | "rpm" | "auth" | "upstream" | "passthrough";
+export type FailureKind =
+	| "budget"
+	| "rpm"
+	| "auth"
+	| "payment"
+	| "upstream"
+	| "request"
+	| "passthrough";
+
+/** 细粒度失败分类：语义 reason + 是否凭证问题（需要冷却/停用 key）。 */
+export interface FailureClassification {
+	kind: FailureKind;
+	reason: string;
+	/** 凭证/上游问题：冷却或停用该 key，并轮换到下一个 key。 */
+	credential: boolean;
+	/** 请求问题：原样返回上游响应，不冷却健康 key、不切换上游。 */
+	requestScoped: boolean;
+}
+
 
 export interface Bucket {
 	limit: number | null;
@@ -76,6 +94,10 @@ export interface PoolConfig {
 export const BUDGET_RE =
 	/budget_exceeded|ExceededBudget|Budget has been exceeded|over budget|pool out of budget|Spend=.*Limit|Current cost.*Max budget|超过预算|额度/i;
 export const RPM_RE = /per-key rate limit|rate limit exceeded|too many requests|\brpm\b/i;
+export const CONTEXT_TOO_LARGE_RE =
+	/context[ _-]?(?:window|length|too large|limit exceeded)|context_length_exceeded|maximum context|prompt is too long|input token count.*exceed|reduce the length of the messages|上下文.*(?:过长|超限)|超过.*上下文/i;
+export const MODEL_NOT_FOUND_RE =
+	/model[_ ]?not[_ ]?found|no endpoints found|model.*(?:not found|does not exist|unavailable|deprecated|removed)|模型.*(?:不存在|下架|已移除)/i;
 
 export const HOP_HEADERS = new Set([
 	"connection",
@@ -373,6 +395,7 @@ export function failureCooldownMs(kind: string, failCount: number, retryAfter?: 
 		const delay = parsed != null && parsed > 0 ? parsed : 2;
 		return Math.round(Math.max(1, Math.min(60, delay)) * 1000);
 	}
+	if (kind === "payment") return 30 * 60 * 1000;
 	return Math.min(30, 2 * 2 ** Math.min(failCount, 4)) * 1000;
 }
 
@@ -414,15 +437,93 @@ export function resolveBudgetUntil(k: KeyState, nowMs: number, body = ""): numbe
 // 失败分类
 // ---------------------------------------------------------------------------
 
-export function classifyResponse(status: number, bodyText: string): FailureKind {
-	if (status === 401 || status === 403) return "auth";
-	if (status === 422) return "budget";
-	if (status === 429) {
-		if (BUDGET_RE.test(bodyText ?? "")) return "budget";
-		return "rpm";
+interface FailureRule {
+	match(status: number, body: string): boolean;
+	kind: FailureKind;
+	reason: string;
+	credential: boolean;
+	requestScoped: boolean;
+}
+
+const CREDENTIAL: Pick<FailureClassification, "credential" | "requestScoped"> = {
+	credential: true,
+	requestScoped: false,
+};
+const REQUEST_SCOPED: Pick<FailureClassification, "credential" | "requestScoped"> = {
+	credential: false,
+	requestScoped: true,
+};
+
+/**
+ * 表驱动失败规则：自上而下第一条命中。
+ * 凭证问题（auth/payment/budget/rpm/upstream）冷却或停用 key 并轮换；
+ * 请求问题（400/404/410/413/422/context-too-large 等）requestScoped，原样返回。
+ */
+const FAILURE_RULES: FailureRule[] = [
+	{ match: (s) => s === 401 || s === 403, kind: "auth", reason: "auth", ...CREDENTIAL },
+	{ match: (s) => s === 402, kind: "payment", reason: "payment_required", ...CREDENTIAL },
+	{
+		match: (s, b) => s === 429 && BUDGET_RE.test(b),
+		kind: "budget",
+		reason: "budget",
+		...CREDENTIAL,
+	},
+	{ match: (s) => s === 429, kind: "rpm", reason: "rate_limit", ...CREDENTIAL },
+	{
+		match: (s, b) => (s === 400 || s === 413 || s === 422) && CONTEXT_TOO_LARGE_RE.test(b),
+		kind: "request",
+		reason: "context_too_large",
+		...REQUEST_SCOPED,
+	},
+	{
+		match: (s, b) => s === 422 && BUDGET_RE.test(b),
+		kind: "budget",
+		reason: "budget",
+		...CREDENTIAL,
+	},
+	{ match: (s) => s === 422, kind: "request", reason: "unprocessable_entity", ...REQUEST_SCOPED },
+	{ match: (s) => s === 413, kind: "request", reason: "payload_too_large", ...REQUEST_SCOPED },
+	{
+		match: (s, b) => s === 404 && MODEL_NOT_FOUND_RE.test(b),
+		kind: "request",
+		reason: "model_not_found",
+		...REQUEST_SCOPED,
+	},
+	{ match: (s) => s === 404, kind: "request", reason: "not_found", ...REQUEST_SCOPED },
+	{ match: (s) => s === 410, kind: "request", reason: "model_gone", ...REQUEST_SCOPED },
+	{ match: (s) => s === 400, kind: "request", reason: "invalid_request", ...REQUEST_SCOPED },
+	{ match: (s) => s >= 500, kind: "upstream", reason: "upstream_error", ...CREDENTIAL },
+	{
+		match: (s) => s >= 400 && s < 500,
+		kind: "request",
+		reason: "client_error",
+		...REQUEST_SCOPED,
+	},
+	{ match: () => true, kind: "passthrough", reason: "passthrough", ...REQUEST_SCOPED },
+];
+
+export function classifyFailure(status: number, bodyText: string): FailureClassification {
+	const body = bodyText ?? "";
+	for (const rule of FAILURE_RULES) {
+		if (rule.match(status, body)) {
+			return {
+				kind: rule.kind,
+				reason: rule.reason,
+				credential: rule.credential,
+				requestScoped: rule.requestScoped,
+			};
+		}
 	}
-	if (status >= 500) return "upstream";
-	return "passthrough";
+	return { kind: "passthrough", reason: "passthrough", ...REQUEST_SCOPED };
+}
+
+export function classifyResponse(status: number, bodyText: string): FailureKind {
+	return classifyFailure(status, bodyText).kind;
+}
+
+/** 是否为请求级问题（不冷却/停用健康 key，原样返回）。 */
+export function isRequestScopedFailure(kind: string): boolean {
+	return kind === "request" || kind === "passthrough";
 }
 
 // ---------------------------------------------------------------------------

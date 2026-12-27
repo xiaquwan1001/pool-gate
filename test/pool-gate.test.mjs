@@ -14,6 +14,7 @@ import {
 	upstreamBackoffMs,
 } from "../src/upstreams.ts";
 import {
+	classifyFailure,
 	classifyResponse,
 	computeSignal,
 	cstNextMidnightMs,
@@ -35,15 +36,51 @@ import {
 // 纯函数用例
 // ---------------------------------------------------------------------------
 
-test("classifyResponse matches legacy matrix", () => {
-	assert.equal(classifyResponse(422, "anything"), "budget");
-	assert.equal(classifyResponse(429, "ExceededBudget over 12h"), "budget");
-	assert.equal(classifyResponse(429, "Rate limit exceeded for api_key"), "rpm");
+test("classifyFailure/classifyResponse cover the error matrix", () => {
+	// 凭证问题：冷却/停用 key 并轮换
 	assert.equal(classifyResponse(401, ""), "auth");
 	assert.equal(classifyResponse(403, ""), "auth");
-	assert.equal(classifyResponse(400, "context"), "passthrough");
-	assert.equal(classifyResponse(404, ""), "passthrough");
-	assert.equal(classifyResponse(503, ""), "upstream");
+	assert.equal(classifyResponse(402, "Payment required"), "payment");
+	assert.equal(classifyResponse(429, "ExceededBudget over 12h"), "budget");
+	assert.equal(classifyResponse(429, "Rate limit exceeded for api_key"), "rpm");
+	assert.equal(classifyResponse(422, "ExceededBudget: Spend=$70 Limit=$70"), "budget");
+	assert.equal(classifyResponse(500, ""), "upstream");
+	assert.equal(classifyResponse(503, "overloaded"), "upstream");
+
+	// 请求问题：requestScoped，原样返回，不连累健康 key
+	const requestMatrix = [
+		[400, '{"error":{"message":"invalid parameter"}}', "invalid_request"],
+		[400, '{"error":{"message":"maximum context length exceeded"}}', "context_too_large"],
+		[404, '{"error":{"message":"model not found"}}', "model_not_found"],
+		[404, '{"error":{"message":"no such path"}}', "not_found"],
+		[410, '{"error":{"message":"model has been removed"}}', "model_gone"],
+		[413, '{"error":{"message":"payload too large"}}', "payload_too_large"],
+		[422, '{"error":{"message":"unprocessable entity"}}', "unprocessable_entity"],
+		[422, '{"error":{"message":"prompt is too long"}}', "context_too_large"],
+	];
+	for (const [status, body, reason] of requestMatrix) {
+		const c = classifyFailure(status, body);
+		assert.equal(c.kind, "request", `HTTP ${status} kind`);
+		assert.equal(c.reason, reason, `HTTP ${status} reason`);
+		assert.equal(c.requestScoped, true, `HTTP ${status} requestScoped`);
+		assert.equal(c.credential, false, `HTTP ${status} credential`);
+		assert.equal(classifyResponse(status, body), "request");
+	}
+
+	const credentialMatrix = [
+		[401, "", "auth", "auth"],
+		[402, "Payment required", "payment", "payment_required"],
+		[429, "rate limit exceeded", "rpm", "rate_limit"],
+		[429, "ExceededBudget", "budget", "budget"],
+		[503, "overloaded", "upstream", "upstream_error"],
+	];
+	for (const [status, body, kind, reason] of credentialMatrix) {
+		const c = classifyFailure(status, body);
+		assert.equal(c.kind, kind, `HTTP ${status} kind`);
+		assert.equal(c.reason, reason, `HTTP ${status} reason`);
+		assert.equal(c.credential, true, `HTTP ${status} credential`);
+		assert.equal(c.requestScoped, false, `HTTP ${status} requestScoped`);
+	}
 });
 
 test("parseBuckets marks stale windows and normalizes spend", () => {
@@ -276,6 +313,10 @@ class FakeUpstream {
 			}
 			if (mode === "server_error") {
 				this.json(res, 503, { error: { message: "upstream overloaded" } });
+				return;
+			}
+			if (mode.startsWith("status_")) {
+				this.json(res, Number(mode.slice(7)), { error: { message: "request rejected", type: "invalid_request_error" } });
 				return;
 			}
 			if (mode === "sse") {
@@ -879,6 +920,66 @@ test("transformRequest rewrites one proxied request and transformResponse rewrit
 		assert.equal(resCtx.status, 200);
 		assert.equal(resCtx.key.value, up.chatCalls()[0][1]);
 		assert.equal(resCtx.upstream.name, "default");
+	} finally {
+		await g.stop();
+		await up.stop();
+	}
+});
+
+
+test("request-scoped errors pass through without cooling healthy keys or rotating", async () => {
+	for (const status of [400, 404, 410, 413, 422]) {
+		const up = new FakeUpstream();
+		up.mode = `status_${status}`;
+		await up.start();
+		const g = await new GatewayHarness(up.port, [
+			{ name: "k1", value: "v1" },
+			{ name: "k2", value: "v2" },
+		]).start();
+		try {
+			await g.pool.refreshAll();
+			const r = await g.request("POST", "/v1/chat/completions", {
+				model: "deepseek-flash",
+				messages: [{ role: "user", content: "hi" }],
+			});
+			assert.equal(r.status, status, `HTTP ${status} passthrough status`);
+			assert.equal(up.chatCalls().length, 1, `HTTP ${status} must not rotate`);
+			for (const k of g.pool.keys.values()) {
+				assert.equal(k.cooldownUntil, 0, `HTTP ${status} must not cool key ${k.name}`);
+				assert.equal(k.exhaustedUntil, 0, `HTTP ${status} must not exhaust key ${k.name}`);
+				assert.equal(k.disabled, false, `HTTP ${status} must not disable key ${k.name}`);
+				assert.equal(k.failCount, 0, `HTTP ${status} must not count failure on ${k.name}`);
+				assert.equal(g.pool.keyState(k), "ok", `HTTP ${status} key ${k.name} stays healthy`);
+			}
+			const sig = g.pool.computeSignal();
+			assert.equal(sig.signal.rpm.available_keys, 2, `HTTP ${status} keeps all keys available`);
+			assert.equal(sig.state, "healthy");
+		} finally {
+			await g.stop();
+			await up.stop();
+		}
+	}
+});
+
+test("credential 402 cools key and rotates to another key", async () => {
+	const up = new FakeUpstream();
+	up.mode = "status_402";
+	await up.start();
+	const g = await new GatewayHarness(up.port, [
+		{ name: "k1", value: "v1" },
+		{ name: "k2", value: "v2" },
+	]).start();
+	try {
+		await g.pool.refreshAll();
+		const r = await g.request("POST", "/v1/chat/completions", {
+			model: "deepseek-flash",
+			messages: [{ role: "user", content: "hi" }],
+		});
+		assert.equal(r.status, 402);
+		assert.equal(up.chatCalls().length, 2, "402 rotates across both keys");
+		const cooling = [...g.pool.keys.values()].filter((k) => k.cooldownUntil > Date.now());
+		assert.equal(cooling.length, 2);
+		for (const k of cooling) assert.equal(k.lastError, "payment");
 	} finally {
 		await g.stop();
 		await up.stop();

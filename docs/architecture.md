@@ -51,7 +51,7 @@ HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选
 - `normalizeInfo`：有上游 `max_budget` 用上游 24h；否则用 `derive24h` 并标 `derived: true`。
 - `blockReason(k, nowMs)`：依次判断 disabled / exhausted / budget / cooldown / rpm / parallel。
 - `pickKey(keys, nowMs, exclude)`：过滤可用者，按剩余额度比例最大 → inflight 最小 → 最久未用（`lastUsed` 最小）排序取一。
-- `classifyResponse(status, bodyText)`：`401/403→auth`，`422→budget`，`429` 含预算文本→`budget` 否则 `rpm`，`5xx→upstream`，其余 `passthrough`。
+- `classifyFailure(status, bodyText)`：表驱动失败规则，返回 `{ kind, reason, credential, requestScoped }`；`classifyResponse` 返回其 `kind`。`401/403→auth`、`402→payment`、`429` 含预算文本→`budget` 否则 `rpm`、`422` 含预算文本→`budget`、`5xx→upstream` 为凭证/上游问题；`400/404/410/413/422/context-too-large` 等为 `request`（`requestScoped`，原样返回、不冷却健康 key）。`isRequestScopedFailure(kind)` 供外壳判定是否透传。
 - `parseRetryAfterSeconds` / `failureCooldownMs` / `resolveBudgetUntil` / `cstNextMidnightMs`：失败后的延迟与 exhaustedUntil 计算，供 `Pool.noteFailure` 使用。
 - `trimRpmTimes` / `rpmBlocked`：60s RPM 窗口判断，不修改入参数组。
 - `computeSignal(keys, lastRefresh, nowMs)`：输出 `pool-signal/1`。
@@ -64,14 +64,22 @@ HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选
 
 ## 失败矩阵
 
-| 上游结果 | 分类 | 状态变化 | 是否换 key |
+| 上游结果 | 分类（reason） | 状态变化 | 是否换 key |
 | --- | --- | --- | --- |
-| `422` | `budget` | 刷新 key 额度后 `exhaustedUntil = max(..., reset 兜底)` | 是 |
-| `429` + 预算关键词 | `budget` | 同上 | 是 |
-| `429` + 其他（RPM） | `rpm` | `cooldownUntil = now + clamp(Retry-After||2s, 1..60s)`，`failCount++` | 是 |
-| `401/403` | `auth` | 本进程内 `disabled=true` | 是 |
-| `5xx` / 连接失败/超时 | `upstream` | key 冷却 `cooldownUntil = now + min(30, 2*2^min(failCount,4))s`；端点标记不可用并指数退避（2/4/8/16/32/60s） | 是（key 与端点均轮换） |
-| `400/404` 等 | `passthrough` | 不记失败，不标记端点不可用 | 否，原样返回且不切换上游 |
+| `422` 含预算关键词 | `budget`（budget） | 刷新 key 额度后 `exhaustedUntil = max(..., reset 兜底)` | 是 |
+| `429` + 预算关键词 | `budget`（budget） | 同上 | 是 |
+| `429` + 其他（RPM） | `rpm`（rate_limit） | `cooldownUntil = now + clamp(Retry-After||2s, 1..60s)`，`failCount++` | 是 |
+| `401/403` | `auth`（auth） | 本进程内 `disabled=true` | 是 |
+| `402` | `payment`（payment_required） | key 冷却 30 分钟（`lastError=payment`），`failCount++` | 是 |
+| `5xx` / 连接失败/超时 | `upstream`（upstream_error） | key 冷却 `cooldownUntil = now + min(30, 2*2^min(failCount,4))s`；端点标记不可用并指数退避（2/4/8/16/32/60s） | 是（key 与端点均轮换） |
+| `422` 其他 | `request`（unprocessable_entity） | 不记失败，不冷却 key，不标记端点不可用 | 否，原样返回且不切换上游 |
+| `413` | `request`（payload_too_large） | 同上 | 否 |
+| `400/413/422` + context-too-large 文本 | `request`（context_too_large） | 同上 | 否 |
+| `404`/`410`（模型下架） | `request`（model_not_found / model_gone / not_found） | 同上 | 否 |
+| `400` 其他 | `request`（invalid_request） | 同上 | 否 |
+| 其他 `4xx` / 未知 | `request`（client_error）/ `passthrough` | 同上 | 否 |
+
+凭证问题（`auth` / `payment` / `budget` / `rpm` / `upstream`，`credential: true`）会冷却或停用 key 并轮换；请求问题（`request` / `passthrough`，`requestScoped: true`）原样返回上游响应，不连累健康 key。
 
 `budget` 的 reset 优先级：已刷新额度桶正在耗尽 → 错误体里出现的 `3h/12h/24h` 对应桶 reset → `h24.reset` → CST 次日零点；最终不早于 `now + 300s`（若前面没有更晚的 reset）。全不可用且符合条件时返回 `429 + Retry-After + x-pool-state`。
 

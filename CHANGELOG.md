@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- P2 失败分类精细化：`classifyResponse` 改为表驱动规则（`classifyFailure` 返回 `kind/reason/credential/requestScoped`），补充 `402→payment`、`404/410` 模型下架、`413`、`422`、context-too-large 等语义区分。
+- 区分凭证问题（`auth`/`payment`/`budget`/`rpm`/`upstream`，冷却/停用 key 并轮换）与请求问题（`request`/`passthrough`，`requestScoped`，原样返回且不冷却健康 key）；`402` 冷却 key 30 分钟。
+- 新增错误矩阵单测（400/402/404/410/413/422/429/5xx 与 context-too-large）及端到端用例验证请求类错误不会让健康 key 进入冷却；更新 `docs/architecture.md` 失败矩阵。
+
 - P1 请求生命周期挂载点：`createGatewayServer(pool, options)` 新增可选 `routes`、`onRequest`、`transformRequest(body, ctx)`、`transformResponse(stream, ctx)`；不传 options 时行为完全不变。
 - `src/server.ts` 改为依赖窄接口 `GatewayPool`（`acquireKey` / `noteFailure` / `computeSignal` 及多上游转发所需方法），不再直接依赖 `Pool` 类内部字段；包根导出钩子与上下文类型。
 - 文档 `docs/extending.md` 明确承诺的扩展面与 SemVer 版本策略；`docs/architecture.md` 更新文件职责说明。

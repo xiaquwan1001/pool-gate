@@ -306,6 +306,13 @@ export class Pool {
 			k.lastStatus = "auth";
 			k.lastError = "auth";
 			k.inflight = Math.max(0, k.inflight - 1);
+		} else if (kind === "payment") {
+			const delayMs = failureCooldownMs("payment", k.failCount);
+			k.cooldownUntil = Math.max(k.cooldownUntil, now + delayMs);
+			k.lastStatus = "payment_required";
+			k.lastError = "payment";
+			k.failCount += 1;
+			k.inflight = Math.max(0, k.inflight - 1);
 		} else if (kind === "rpm") {
 			const delayMs = failureCooldownMs("rpm", k.failCount, opts.retryAfter);
 			k.cooldownUntil = Math.max(k.cooldownUntil, now + delayMs);
