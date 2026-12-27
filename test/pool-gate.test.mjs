@@ -432,6 +432,39 @@ class FakeUpstream {
 				}, 30);
 				return;
 			}
+			if (mode === "truncate_first" && idx === 1) {
+				// 200 头已发出但一字节正文都没有就断流：网关应换 key 重试
+				res.writeHead(200, { "Content-Type": "text/event-stream" });
+				res.flushHeaders();
+				setTimeout(() => res.destroy(), 10);
+				return;
+			}
+			if (mode === "truncate_nonstream" && idx === 1) {
+				// 非流式 200 响应正文中途截断：网关缓冲整包应能换 key 重试
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.write('{"id":"cmpl-partial","choices":[');
+				setTimeout(() => res.destroy(), 10);
+				return;
+			}
+			if (mode === "truncate_mid") {
+				// 已透传一块数据后上游断流
+				res.writeHead(200, { "Content-Type": "text/event-stream" });
+				res.write('data: {"delta":"hi"}\n\n');
+				setTimeout(() => res.destroy(), 15);
+				return;
+			}
+			if (mode === "hang_first") {
+				// 200 头后永不吐数据（配合 first_byte_timeout_s）
+				res.writeHead(200, { "Content-Type": "text/event-stream" });
+				res.flushHeaders();
+				return;
+			}
+			if (mode === "stall_mid") {
+				// 透传一块后静默（配合 stream_idle_timeout_s）
+				res.writeHead(200, { "Content-Type": "text/event-stream" });
+				res.write('data: {"delta":"hi"}\n\n');
+				return;
+			}
 			this.json(res, 200, {
 				id: "cmpl-test",
 				object: "chat.completion",
@@ -445,6 +478,7 @@ class FakeUpstream {
 		res.end(body);
 	}
 	stop() {
+		this.server.closeAllConnections?.();
 		return new Promise((resolve) => this.server.close(() => resolve()));
 	}
 }
@@ -499,6 +533,8 @@ class GatewayHarness {
 					const chunks = [];
 					res.on("data", (c) => chunks.push(c));
 					res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+					res.on("aborted", () => reject(new Error("client response aborted")));
+					res.on("error", reject);
 				},
 			);
 			req.on("error", reject);
@@ -577,6 +613,124 @@ test("all exhausted returns 429 + Retry-After + x-pool-state", async () => {
 		assert.equal(r.headers["x-pool-state"], "quota_cooldown");
 		assert.ok(Number(r.headers["retry-after"]) >= 1);
 		assert.equal(JSON.parse(r.body.toString()).error.type, "pool_unavailable");
+	} finally {
+		await g.stop();
+		await up.stop();
+	}
+});
+
+test("truncated non-stream response is retried transparently (buffered)", async () => {
+	const up = new FakeUpstream();
+	up.mode = "truncate_nonstream";
+	await up.start();
+	const g = await new GatewayHarness(up.port).start();
+	try {
+		const r = await g.request("POST", "/v1/chat/completions", {
+			model: "deepseek-flash",
+			messages: [{ role: "user", content: "hi" }],
+		});
+		assert.equal(r.status, 200);
+		assert.equal(JSON.parse(r.body.toString()).choices[0].message.content, "ok");
+		const calls = up.chatCalls();
+		assert.equal(calls.length, 2);
+		assert.notEqual(calls[0][1], calls[1][1]);
+	} finally {
+		await g.stop();
+		await up.stop();
+	}
+});
+
+test("truncated upstream before first byte rotates key and retries", async () => {
+	const up = new FakeUpstream();
+	up.mode = "truncate_first";
+	await up.start();
+	const g = await new GatewayHarness(up.port).start();
+	try {
+		const r = await g.request("POST", "/v1/chat/completions", {
+			model: "deepseek-flash",
+			messages: [{ role: "user", content: "hi" }],
+		});
+		assert.equal(r.status, 200);
+		assert.equal(JSON.parse(r.body.toString()).choices[0].message.content, "ok");
+		const calls = up.chatCalls();
+		assert.equal(calls.length, 2);
+		assert.notEqual(calls[0][1], calls[1][1], "重试应换 key");
+	} finally {
+		await g.stop();
+		await up.stop();
+	}
+});
+
+test("first_byte_timeout rotates key when upstream sends headers but no body", async () => {
+	const up = new FakeUpstream();
+	up.mode = "hang_first";
+	await up.start();
+	const g = await new GatewayHarness(up.port, undefined, undefined, { first_byte_timeout_s: 0.1 }).start();
+	try {
+		const r = await g.request("POST", "/v1/chat/completions", {
+			model: "deepseek-flash",
+			stream: true,
+			messages: [{ role: "user", content: "hi" }],
+		});
+		// 两次都 hang（同 mode）：轮换完两个 key 后全池不可用返回 429
+		assert.equal(r.status, 429);
+		assert.equal(JSON.parse(r.body.toString()).error.type, "pool_unavailable");
+		const calls = up.chatCalls();
+		assert.equal(calls.length, 2);
+		assert.notEqual(calls[0][1], calls[1][1]);
+	} finally {
+		await g.stop();
+		await up.stop();
+	}
+});
+
+test("mid-stream truncation marks upstream/key failure and closes client with error", async () => {
+	const up = new FakeUpstream();
+	up.mode = "truncate_mid";
+	await up.start();
+	const g = await new GatewayHarness(up.port).start();
+	try {
+		await assert.rejects(
+			() =>
+				g.request("POST", "/v1/chat/completions", {
+					model: "deepseek-flash",
+					stream: true,
+					messages: [{ role: "user", content: "hi" }],
+				}),
+			/aborted|socket hang up|ECONNRESET/i,
+		);
+		await new Promise((r) => setTimeout(r, 60));
+		const health = g.pool.upstreamState("default");
+		assert.equal(health.healthy, false);
+		assert.match(health.lastError, /aborted|premature_close|truncated|stream/i);
+		const k = g.pool.keys.get(up.chatCalls()[0][1].endsWith("k1value") ? "k1" : "k2");
+		assert.ok(k.cooldownUntil > Date.now(), "断流 key 应进入短冷却");
+		assert.ok(k.failCount >= 1);
+	} finally {
+		await g.stop();
+		await up.stop();
+	}
+});
+
+test("stream_idle_timeout aborts stalled stream and marks failure", async () => {
+	const up = new FakeUpstream();
+	up.mode = "stall_mid";
+	await up.start();
+	const g = await new GatewayHarness(up.port, undefined, undefined, { stream_idle_timeout_s: 0.1 }).start();
+	try {
+		await assert.rejects(
+			() =>
+				g.request("POST", "/v1/chat/completions", {
+					model: "deepseek-flash",
+					stream: true,
+					messages: [{ role: "user", content: "hi" }],
+				}),
+			/aborted|socket hang up|ECONNRESET/i,
+		);
+		await new Promise((r) => setTimeout(r, 60));
+		const health = g.pool.upstreamState("default");
+		assert.equal(health.healthy, false);
+		assert.match(health.lastError, /stream_idle_timeout/);
 	} finally {
 		await g.stop();
 		await up.stop();

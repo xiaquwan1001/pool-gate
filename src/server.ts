@@ -22,6 +22,8 @@ export interface GatewayPool {
 	readonly cfg: {
 		models?: string[];
 		timeout_s?: number;
+		first_byte_timeout_s?: number;
+		stream_idle_timeout_s?: number;
 		max_attempts?: number;
 	};
 	enabledCount(): number;
@@ -332,6 +334,13 @@ async function proxy(
 	}
 	baseHeaders["Content-Length"] = String(body.length);
 
+	let clientStreaming = false;
+	try {
+		const parsed = JSON.parse(body.toString("utf8"));
+		clientStreaming = parsed?.stream === true;
+	} catch {
+		/* 非 JSON 体按流式透传处理 */
+	}
 	const excluded = new Set<string>();
 	const maxAttempts = Math.max(1, Math.min(pool.enabledCount() || 1, Number(cfg.max_attempts || 6)));
 	let last: { status: number; headers: http.IncomingHttpHeaders; body: Buffer } | null = null;
@@ -362,7 +371,6 @@ async function proxy(
 			if (status < 500) pool.markUpstreamSuccess(upstream);
 			if (status >= 200 && status < 300) {
 				console.log(`[pool-gate] upstream=${upstream.name} key=${k.name} status=${status} action=serve path=${path}`);
-				pool.releaseKey(k, true);
 				let outStream: Readable = upRes.res;
 				let transformed = false;
 				if (options.transformResponse) {
@@ -380,7 +388,97 @@ async function proxy(
 						transformed = true;
 					}
 				}
-				streamSuccess(res, upRes, outStream, transformed);
+				const abortStream = () => {
+					try {
+						upRes.req.destroy();
+						if (transformed) outStream.destroy();
+					} catch {
+						/* ignore */
+					}
+				};
+				const rotateBeforeResponse = async (reason: string): Promise<void> => {
+					abortStream();
+					if (clientGone) {
+						pool.releaseKey(k, false);
+						return;
+					}
+					pool.markUpstreamFailure(upstream, reason);
+					console.log(
+						`[pool-gate] upstream=${upstream.name} key=${k.name} error=${reason} action=rotate path=${path}`,
+					);
+					await pool.noteFailure(k, "upstream", { body: "" });
+					last = {
+						status: 502,
+						headers: {},
+						body: Buffer.from(
+							JSON.stringify({
+								error: {
+									message: `upstream stream error before response: ${reason}`,
+									type: "upstream_error",
+								},
+							}),
+						),
+					};
+					excluded.add(k.name);
+				};
+				// 在写响应头前先拿到完整可判定的响应：
+				// - 流式请求：等第一块数据（或干净结束）即可，之后透传；
+				// - 非流式请求：缓冲完整响应体，期间断流/静默超时可安全换 key 重试。
+				if (!clientStreaming) {
+					const whole = await readWholeBody(outStream, res, streamIdleTimeoutMs(cfg), MAX_BUFFER_BYTES);
+					if (whole.type === "complete") {
+						pool.releaseKey(k, true);
+						writeBufferedResponse(res, upRes, transformed, whole.body);
+						return;
+					}
+					if (whole.type === "overflow") {
+						pool.releaseKey(k, true);
+						for (let i = whole.chunks.length - 1; i >= 0; i--) {
+							try {
+								outStream.unshift(whole.chunks[i]);
+							} catch {
+								break;
+							}
+						}
+						streamSuccess(res, upRes, outStream, transformed, {
+							pool,
+							key: k,
+							upstream,
+							clientGone: () => clientGone,
+							idleTimeoutMs: streamIdleTimeoutMs(cfg),
+							path,
+						});
+						return;
+					}
+					if (whole.type === "client_gone") {
+						pool.releaseKey(k, false);
+						abortStream();
+						return;
+					}
+					const reason = whole.type === "timeout" ? "stream_idle_timeout" : whole.reason;
+					await rotateBeforeResponse(reason);
+					continue;
+				}
+				const first = await readFirstChunk(outStream, res, firstByteTimeoutMs(cfg));
+				if (first.type === "client_gone") {
+					pool.releaseKey(k, false);
+					abortStream();
+					return;
+				}
+				if (first.type === "error" || first.type === "timeout") {
+					const reason = first.type === "timeout" ? "first_byte_timeout" : first.reason;
+					await rotateBeforeResponse(reason);
+					continue;
+				}
+				pool.releaseKey(k, true);
+				streamSuccess(res, upRes, outStream, transformed, {
+					pool,
+					key: k,
+					upstream,
+					clientGone: () => clientGone,
+					idleTimeoutMs: streamIdleTimeoutMs(cfg),
+					path,
+				});
 				return;
 			}
 			const errBody = await readErrorBody(upRes.res);
@@ -456,25 +554,260 @@ async function proxy(
 	);
 }
 
+const MAX_BUFFER_BYTES = 64 * 1024 * 1024;
+
+type WholeBodyResult =
+	| { type: "complete"; body: Buffer }
+	| { type: "overflow"; chunks: Buffer[] }
+	| { type: "error"; reason: string }
+	| { type: "timeout" }
+	| { type: "client_gone" };
+
+/** 缓冲非流式 2xx 响应体；断流/报错/静默超时视为可重试，超过上限退回流式透传。 */
+function readWholeBody(
+	outStream: Readable,
+	clientRes: http.ServerResponse,
+	timeoutMs: number,
+	maxBytes: number,
+): Promise<WholeBodyResult> {
+	return new Promise((resolve) => {
+		let settled = false;
+		const chunks: Buffer[] = [];
+		let size = 0;
+		let timer: NodeJS.Timeout | null = null;
+		const cleanup = () => {
+			outStream.off("data", onData);
+			outStream.off("end", onEnd);
+			outStream.off("error", onError);
+			outStream.off("aborted", onAborted);
+			outStream.off("close", onClose);
+			clientRes.off("close", onClientClose);
+			if (timer) clearTimeout(timer);
+		};
+		const settle = (r: WholeBodyResult) => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			outStream.pause();
+			resolve(r);
+		};
+		const bump = () => {
+			if (timeoutMs <= 0 || settled) return;
+			if (timer) clearTimeout(timer);
+			timer = setTimeout(() => settle({ type: "timeout" }), timeoutMs);
+			timer.unref?.();
+		};
+		const onData = (c: Buffer | string) => {
+			const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+			chunks.push(buf);
+			size += buf.length;
+			if (size > maxBytes) {
+				settle({ type: "overflow", chunks });
+				return;
+			}
+			bump();
+		};
+		const onEnd = () => settle({ type: "complete", body: Buffer.concat(chunks) });
+		const onError = (e: any) => settle({ type: "error", reason: String(e?.message || e?.name || "stream_error") });
+		const onAborted = () => settle({ type: "error", reason: "aborted" });
+		const onClose = () => {
+			if (!settled) settle({ type: "error", reason: "premature_close" });
+		};
+		const onClientClose = () => settle({ type: "client_gone" });
+		outStream.on("data", onData);
+		outStream.once("end", onEnd);
+		outStream.once("error", onError);
+		outStream.once("aborted", onAborted);
+		outStream.once("close", onClose);
+		clientRes.once("close", onClientClose);
+		bump();
+	});
+}
+
+function writeBufferedResponse(
+	res: http.ServerResponse,
+	upRes: UpstreamResponse,
+	transformed: boolean,
+	body: Buffer,
+): void {
+	const headers = copyHeaders(upRes.headers, true);
+	headers["Content-Length"] = String(body.length);
+	res.writeHead(upRes.status, headers);
+	try {
+		res.end(body);
+	} catch {
+		/* client gone */
+	}
+}
+
+const DEFAULT_FIRST_BYTE_TIMEOUT_S = 120;
+const DEFAULT_STREAM_IDLE_TIMEOUT_S = 300;
+
+function positiveSeconds(v: unknown, fallback: number): number {
+	const n = Number(v);
+	return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+function firstByteTimeoutMs(cfg: GatewayPool["cfg"]): number {
+	return positiveSeconds(cfg.first_byte_timeout_s, DEFAULT_FIRST_BYTE_TIMEOUT_S) * 1000;
+}
+
+function streamIdleTimeoutMs(cfg: GatewayPool["cfg"]): number {
+	return positiveSeconds(cfg.stream_idle_timeout_s, DEFAULT_STREAM_IDLE_TIMEOUT_S) * 1000;
+}
+
+type FirstChunkResult =
+	| { type: "data" }
+	| { type: "end" }
+	| { type: "error"; reason: string }
+	| { type: "timeout" }
+	| { type: "client_gone" };
+
+/**
+ * 在写响应头前读取上游第一块数据（读取后 unshift 回缓冲，交给后续 pipe）。
+ * 净结束返回 end；错误/提前关闭返回 error；超时返回 timeout；客户端断开返回 client_gone。
+ */
+function readFirstChunk(
+	outStream: Readable,
+	clientRes: http.ServerResponse,
+	timeoutMs: number,
+): Promise<FirstChunkResult> {
+	return new Promise((resolve) => {
+		let settled = false;
+		let timer: NodeJS.Timeout | null = null;
+		const cleanup = () => {
+			outStream.off("readable", onReadable);
+			outStream.off("end", onEnd);
+			outStream.off("error", onError);
+			outStream.off("aborted", onAborted);
+			outStream.off("close", onClose);
+			clientRes.off("close", onClientClose);
+			if (timer) clearTimeout(timer);
+		};
+		const settle = (r: FirstChunkResult, chunk?: Buffer) => {
+			if (settled) return;
+			let result = r;
+			if (chunk) {
+				try {
+					outStream.unshift(chunk);
+				} catch {
+					result = { type: "error", reason: "unshift_failed" };
+				}
+			}
+			settled = true;
+			cleanup();
+			resolve(result);
+		};
+		const onReadable = () => {
+			let chunk: Buffer | string | null;
+			try {
+				chunk = outStream.read();
+			} catch (e: any) {
+				settle({ type: "error", reason: String(e?.message || "read_error") });
+				return;
+			}
+			if (chunk !== null) {
+				settle({ type: "data" }, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+			}
+		};
+		const onEnd = () => settle({ type: "end" });
+		const onError = (e: any) => settle({ type: "error", reason: String(e?.message || e?.name || "stream_error") });
+		const onAborted = () => settle({ type: "error", reason: "aborted" });
+		const onClose = () => {
+			if (!settled) settle({ type: "error", reason: "premature_close" });
+		};
+		const onClientClose = () => settle({ type: "client_gone" });
+		outStream.on("readable", onReadable);
+		outStream.once("end", onEnd);
+		outStream.once("error", onError);
+		outStream.once("aborted", onAborted);
+		outStream.once("close", onClose);
+		clientRes.once("close", onClientClose);
+		if (timeoutMs > 0) {
+			timer = setTimeout(() => settle({ type: "timeout" }), timeoutMs);
+			timer.unref?.();
+		}
+	});
+}
+
+interface StreamSuccessDeps {
+	pool: GatewayPool;
+	key: KeyState;
+	upstream: UpstreamConfig;
+	clientGone: () => boolean;
+	idleTimeoutMs: number;
+	path: string;
+}
+
 function streamSuccess(
 	res: http.ServerResponse,
 	upRes: UpstreamResponse,
 	outStream: Readable = upRes.res,
 	transformed = false,
+	deps?: StreamSuccessDeps,
 ): void {
 	const headers = copyHeaders(upRes.headers, true);
 	const cl = upRes.headers["content-length"];
 	if (cl && !transformed) headers["Content-Length"] = Array.isArray(cl) ? cl[0] : cl;
 	res.writeHead(upRes.status, headers);
-	outStream.pipe(res);
-	outStream.on("error", () => {
+
+	let finished = false;
+	let failed = false;
+	let idleTimer: NodeJS.Timeout | null = null;
+	const clearIdle = () => {
+		if (idleTimer) clearTimeout(idleTimer);
+		idleTimer = null;
+	};
+	const fail = (reason: string) => {
+		if (finished || failed) return;
+		failed = true;
+		clearIdle();
+		const clientGone = deps ? deps.clientGone() : false;
+		if (deps) {
+			console.log(
+				`[pool-gate] upstream=${deps.upstream.name} key=${deps.key.name} action=truncate reason=${reason} path=${deps.path}`,
+			);
+			if (!clientGone) {
+				deps.pool.markUpstreamFailure(deps.upstream, reason);
+				void Promise.resolve(deps.pool.noteFailure(deps.key, "upstream", { body: "" })).catch(() => {});
+			}
+		}
 		try {
 			res.destroy();
 		} catch {
 			/* ignore */
 		}
+	};
+	const bumpIdle = () => {
+		if (!deps || deps.idleTimeoutMs <= 0 || finished || failed) return;
+		clearIdle();
+		idleTimer = setTimeout(() => {
+			if (finished || failed) return;
+			const reason = "stream_idle_timeout";
+			try {
+				upRes.req.destroy(new Error(reason));
+			} catch {
+				/* ignore */
+			}
+			fail(reason);
+		}, deps.idleTimeoutMs);
+		idleTimer.unref?.();
+	};
+
+	outStream.pipe(res);
+	outStream.on("data", bumpIdle);
+	outStream.once("end", () => {
+		finished = true;
+		clearIdle();
 	});
+	outStream.on("error", (e: any) => fail(String(e?.message || e?.name || "stream_error")));
+	outStream.once("aborted", () => fail("aborted"));
+	outStream.once("close", () => {
+		if (!finished) fail("premature_close");
+	});
+	bumpIdle();
 	res.on("close", () => {
+		clearIdle();
 		try {
 			upRes.req.destroy();
 			if (transformed) outStream.destroy();

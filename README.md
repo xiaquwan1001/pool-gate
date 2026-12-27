@@ -97,6 +97,8 @@ pool-gate signal [--json]    # 输出 pool-signal/1 契约信号
 - `value` 支持 `$ENV` / `${ENV}` 引用；配置加载时展开。
 - `keys` 命令修改后向网关 pid 发 `SIGHUP` 热重载；手动编辑文件后发 `kill -HUP $(...)` 或重启服务。
 - `max_attempts` 默认 6（单请求最多轮换几个 key）；`timeout_s` 默认 1200 秒。
+- `first_byte_timeout_s`（默认 120 秒，0 = 关闭）：上游返回 2xx 后、网关**尚未向客户端写响应头前**等第一块数据的上限。期间上游断流 / 报错 / 超时会视为可重试的上游失败：标记上游不可用、冷却该 key 并换 key 重试（客户端还没收到任何字节，重试安全）。
+- `stream_idle_timeout_s`（默认 300 秒，0 = 关闭）：已经开始向客户端透传后，上游流连续无数据的静默超时；超时按断流处理（同一套失败记账 + 断开客户端连接）。
 - schema 严格校验：`version` 仅支持 `1`（缺省兼容旧文件）；上述字段之外的未知字段（含 `keys[]` 项、`upstreams[]` 项、`health_check` 子字段）加载即报错。
 
 路径与环境变量：
@@ -134,6 +136,10 @@ pool-gate signal [--json]    # 输出 pool-signal/1 契约信号
     - `5xx` / 连接断开 → 该 key 指数短冷却（2/4/8/16/30s），同时把该上游端点标为不可用，按指数退避（2/4/8/16/32/60s）恢复，请求自动转移到其他健康端点。
   - **请求问题**（`requestScoped: true`，原样返回，不冷却健康 key、不轮换 key、不切换上游、不标记上游不可用）：
     - `400`（`invalid_request`）、`404`/`410`（模型下架）、`413`（`payload_too_large`）、`422` 非额度（`unprocessable_entity`）、`400/413/422` 且含 context-too-large 文本（`context_too_large`）等语义均保留上游响应。
+- **流中断（断流）**：上游 2xx 响应已开始后连接提前关闭/报错/静默超时（客户端常见表现为 `TransferEncodingError` / `APIConnectionError` / `Response payload is not completed`）：
+  - 非流式请求（`stream` 非 true）：网关先缓冲完整响应体再写给客户端（上限 64 MiB，超限退回流式透传）；缓冲期间断流/静默超时会**透明换 key 重试**，客户端无感；
+  - 流式请求第一块数据前：换 key 重试（见 `first_byte_timeout_s`），不向客户端提交任何字节；
+  - 流式请求第一块数据后：无法安全重放（可能重复输出），网关记录 `action=truncate` 日志、标记上游不可用并把该 key 短冷却，然后断开客户端连接让客户端自己重试（下一次请求会优先避开这只 key / 上游）。
 - 全不可用 → `429` + `Retry-After` + `x-pool-state`。
 - 只监听回环；日志不含 key 明文。
 

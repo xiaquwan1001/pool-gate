@@ -61,6 +61,8 @@ const TOP_LEVEL_FIELDS = new Set([
 	"disabledKeys",
 	"max_attempts",
 	"timeout_s",
+	"first_byte_timeout_s",
+	"stream_idle_timeout_s",
 ]);
 const KEY_FIELDS = new Set(["name", "value", "upstream", "group"]);
 const UPSTREAM_FIELDS = new Set(["name", "url", "base_url", "weight", "health_check"]);
@@ -172,6 +174,8 @@ export function loadConfig(): PoolConfig {
 		disabledKeys: normalizeEntries(raw.disabledKeys),
 		max_attempts: raw.max_attempts,
 		timeout_s: raw.timeout_s,
+		first_byte_timeout_s: raw.first_byte_timeout_s,
+		stream_idle_timeout_s: raw.stream_idle_timeout_s,
 	};
 	return cfg;
 }

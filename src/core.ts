@@ -97,6 +97,10 @@ export interface PoolConfig {
 	disabledKeys: KeyEntry[];
 	max_attempts?: number;
 	timeout_s?: number;
+	/** 上游返回 2xx 后等第一块数据的超时（缺省 120s）；超时/断流会在写响应头前换 key 重试。 */
+	first_byte_timeout_s?: number;
+	/** 已开始向客户端透传后，上游流无数据的静默超时（缺省 300s）；超时按断流处理。 */
+	stream_idle_timeout_s?: number;
 }
 
 export const BUDGET_RE =

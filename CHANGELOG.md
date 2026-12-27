@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.0 — 2026-12-27
+
+- 上游偶发断流处理：`proxy` 在写客户端响应头前先等第一块数据（`first_byte_timeout_s`，缺省 120s，0 关闭）；200 后未吐任何字节就断流/报错/超时会标记上游失败、冷却该 key 并换 key 重试（客户端尚未收到字节，重试安全）。
+- 非流式请求（`stream !== true`）成功响应先整包缓冲（上限 64 MiB，超限退回流式透传）再写给客户端，缓冲期间断流/静默超时可透明换 key 重试（覆盖 LiteLLM 等非流式 `APIConnectionError`/`TransferEncodingError`）。
+- 已开始透传后的断流/静默（`stream_idle_timeout_s`，缺省 300s，0 关闭）：记录 `action=truncate` 日志、标记上游不可用并短冷却该 key（不再把断流当成功 reset failCount），随后断开客户端连接；客户端取消（client gone）不记账。
+- 新增 `first_byte_timeout_s` / `stream_idle_timeout_s` 配置字段（严格 schema 已放行）与 4 个断流端到端测试（首字节前截断换 key、首字节超时、流中断流记账、流静默超时）。
+
 ## 0.4.0 — 2026-12-27
 
 - 实现 `upstreams[].health_check` 主动健康探测：配置该对象的端点由后台 1s 定时器按 `interval_s` 节流探测（首轮立即），`timeout_s` 控制超时；未指定时用默认值 30s / 5s（`DEFAULT_HEALTH_INTERVAL_S` / `DEFAULT_HEALTH_TIMEOUT_S`）。
