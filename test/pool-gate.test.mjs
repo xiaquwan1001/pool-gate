@@ -31,6 +31,11 @@ import {
 	SCHEMA,
 	trimRpmTimes,
 } from "../src/core.ts";
+import {
+	CONFIG_VERSION,
+	loadConfig,
+	validateConfigObject,
+} from "../src/config.ts";
 
 // ---------------------------------------------------------------------------
 // 纯函数用例
@@ -238,6 +243,106 @@ test("resolveBudgetUntil picks explicit bucket reset, h24 reset, or CST midnight
 	const k3 = makeKeyState("k3", "v");
 	assert.equal(resolveBudgetUntil(k3, now, "budget exceeded"), cstNextMidnightMs(now));
 	assert.ok(resolveBudgetUntil(k3, now, "") > now);
+});
+
+test("computeSignal aggregates per-upstream group status and available key counts", () => {
+	const now = Date.parse("2026-12-27T02:00:00Z");
+	const upstreams = [
+		{ name: "a", url: "http://a.test", weight: 1 },
+		{ name: "b", url: "http://b.test", weight: 1 },
+	];
+	const a1 = makeKeyState("a1", "v");
+	const a2 = makeKeyState("a2", "v");
+	a2.buckets["3h"] = { limit: 10, spend: 10, reset: now + 3_600_000, stale: false };
+	const b1 = makeKeyState("b1", "v");
+	const health = new Map([
+		["a", markUpstreamSuccess(undefined)],
+		["b", markUpstreamFailure(undefined, now, "ECONNREFUSED")],
+	]);
+	const keyGroups = new Map([
+		["a1", "a"],
+		["a2", "a"],
+		["b1", "b"],
+	]);
+	const s = computeSignal([a1, a2, b1], now, now, { upstreams, keyGroups, upstreamHealth: health });
+	assert.equal(s.schema, SCHEMA);
+	assert.equal(s.signal.upstream.groups.a.status, "degraded");
+	assert.equal(s.signal.upstream.groups.a.healthy, true);
+	assert.equal(s.signal.upstream.groups.a.available_keys, 1);
+	assert.equal(s.signal.upstream.groups.a.enabled_keys, 2);
+	assert.equal(s.signal.upstream.groups.b.status, "unavailable");
+	assert.equal(s.signal.upstream.groups.b.healthy, false);
+	assert.equal(s.signal.upstream.groups.b.available_keys, 1);
+	assert.equal(s.signal.upstream.groups.b.available_keys, 1);
+	assert.equal(s.signal.upstream.groups.b.fail_count, 1);
+	assert.equal(s.signal.upstream.groups.b.last_error, "ECONNREFUSED");
+	assert.ok(s.signal.upstream.groups.b.unavailable_until > Math.floor(now / 1000));
+	assert.deepEqual(s.signal.upstream.degraded_groups, ["b"]);
+	assert.equal(s.signal.rpm.available_keys, 2);
+
+	// 没有 context 时保持旧字段形态（groups 为空对象，向后兼容）
+	const legacy = computeSignal([a1, a2, b1], now, now);
+	assert.deepEqual(legacy.signal.upstream.groups, {});
+});
+
+test("config schema validates version and unknown fields while keeping legacy keys.json compatible", () => {
+	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pool-gate-config-"));
+	const file = path.join(tmp, "keys.json");
+	const prev = process.env.POOL_SIGNAL_CONFIG;
+	process.env.POOL_SIGNAL_CONFIG = file;
+	try {
+		const legacy = {
+			upstream: "http://legacy.test/",
+			listen: "127.0.0.1:4100",
+			models: ["deepseek-flash"],
+			keys: [{ name: "k1", value: "v1", group: "default" }],
+			disabledKeys: [],
+		};
+		fs.writeFileSync(file, JSON.stringify(legacy));
+		const cfg = loadConfig();
+		assert.equal(cfg.version, CONFIG_VERSION);
+		assert.equal(cfg.upstream, "http://legacy.test");
+		assert.equal(cfg.listen, "127.0.0.1:4100");
+		assert.equal(cfg.keys.length, 1);
+		assert.equal(cfg.keys[0].upstream, "default");
+
+		fs.writeFileSync(file, JSON.stringify({ version: CONFIG_VERSION, ...legacy }));
+		assert.equal(loadConfig().version, CONFIG_VERSION);
+
+		const badConfigs = [
+			[{ ...legacy, unknownTop: 1 }, /未知字段 "unknownTop"/],
+			[{ ...legacy, keys: [{ name: "k1", value: "v1", typoField: true }] }, /keys\[0\] 未知字段 "typoField"/],
+			[
+				{
+					upstreams: [{ name: "a", url: "http://a.test", typo: 1 }],
+					keys: [],
+				},
+				/upstreams\[0\] 未知字段 "typo"/,
+			],
+			[
+				{
+					upstreams: [
+						{ name: "a", url: "http://a.test", health_check: { interval_s: 10, typo: 1 } },
+					],
+					keys: [],
+				},
+				/health_check 未知字段 "typo"/,
+			],
+		];
+		for (const [bad, re] of badConfigs) {
+			fs.writeFileSync(file, JSON.stringify(bad));
+			assert.throws(() => loadConfig(), re);
+		}
+		assert.throws(
+			() => validateConfigObject({ version: 2, keys: [] }),
+			/不支持的 version=2/,
+		);
+		assert.throws(() => validateConfigObject([]), /顶层必须是 JSON 对象/);
+	} finally {
+		if (prev === undefined) delete process.env.POOL_SIGNAL_CONFIG;
+		else process.env.POOL_SIGNAL_CONFIG = prev;
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
 });
 
 // ---------------------------------------------------------------------------
@@ -695,6 +800,13 @@ test("single endpoint 5xx marks unhealthy and fails over to the other upstream",
 		assert.equal(healthA.healthy, false);
 		assert.equal(healthA.failCount, 1);
 		assert.ok(healthA.unavailableUntil > Date.now());
+		const sig = g.pool.computeSignal();
+		assert.equal(sig.signal.upstream.groups.a.status, "unavailable");
+		assert.equal(sig.signal.upstream.groups.a.available_keys, 0);
+		assert.equal(sig.signal.upstream.groups.a.enabled_keys, 1);
+		assert.equal(sig.signal.upstream.groups.b.status, "healthy");
+		assert.equal(sig.signal.upstream.groups.b.available_keys, 1);
+		assert.deepEqual(sig.signal.upstream.degraded_groups, ["a"]);
 
 		const r2 = await g.request("POST", "/v1/chat/completions", {
 			model: "deepseek-flash",

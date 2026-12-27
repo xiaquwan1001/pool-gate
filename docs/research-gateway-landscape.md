@@ -89,9 +89,9 @@
 
 ### P3 · 配置健壮性与信号契约
 
-- [ ] 配置 schema 增加 `version`，对未知字段报错（参考 `llm-gateway` 的严格解码），保持 `keys.json` 旧格式自动兼容。
-- [ ] `pool-signal/1` 增补多上游聚合（每组状态/可用 key 数），或在文档中明确单上游信号语义。
-- [ ] `npm run validate`（test + import smoke + typecheck）作为提交门槛。
+- [x] 配置 schema 增加 `version`，对未知字段报错（参考 `llm-gateway` 的严格解码），保持 `keys.json` 旧格式自动兼容。
+- [x] `pool-signal/1` 增补多上游聚合（每组状态/可用 key 数），或在文档中明确单上游信号语义。
+- [x] `npm run validate`（test + import smoke + typecheck）作为提交门槛。
 
 ### 明确不做
 

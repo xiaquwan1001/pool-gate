@@ -10,6 +10,7 @@ import {
 } from "./upstreams.ts";
 
 export { DEFAULT_UPSTREAM };
+export const CONFIG_VERSION = 1;
 export const DEFAULT_LISTEN = "127.0.0.1:4000";
 export const DEFAULT_MODELS = [
 	"deepseek-flash",
@@ -50,6 +51,90 @@ export function expandSecret(val: unknown): string {
 	return typeof val === "string" ? val : "";
 }
 
+const TOP_LEVEL_FIELDS = new Set([
+	"version",
+	"upstream",
+	"upstreams",
+	"listen",
+	"models",
+	"keys",
+	"disabledKeys",
+	"max_attempts",
+	"timeout_s",
+]);
+const KEY_FIELDS = new Set(["name", "value", "upstream", "group"]);
+const UPSTREAM_FIELDS = new Set(["name", "url", "base_url", "weight", "health_check"]);
+const HEALTH_CHECK_FIELDS = new Set([
+	"interval_s",
+	"interval_seconds",
+	"timeout_s",
+	"timeout_seconds",
+]);
+
+function isPlainObject(v: unknown): v is Record<string, any> {
+	return !!v && typeof v === "object" && !Array.isArray(v);
+}
+
+function rejectUnknownFields(
+	obj: Record<string, any>,
+	allowed: Set<string>,
+	where: string,
+	source: string,
+): void {
+	for (const key of Object.keys(obj)) {
+		if (!allowed.has(key)) {
+			throw new Error(`config ${source}: ${where} 未知字段 "${key}"`);
+		}
+	}
+}
+
+function validateKeyList(raw: unknown, field: string, source: string): void {
+	if (raw === undefined) return;
+	if (!Array.isArray(raw)) throw new Error(`config ${source}: ${field} 必须是数组`);
+	raw.forEach((item, idx) => {
+		if (!isPlainObject(item)) return;
+		rejectUnknownFields(item, KEY_FIELDS, `${field}[${idx}]`, source);
+	});
+}
+
+/**
+ * 严格配置解码：校验顶层/嵌套字段名与 schema version。
+ * 旧 keys.json 没有 version 自动按 version=1 兼容；未知字段直接报错（早于调度生效）。
+ */
+export function validateConfigObject(raw: unknown, source = configPath()): Record<string, any> {
+	if (!isPlainObject(raw)) throw new Error(`config ${source}: 顶层必须是 JSON 对象`);
+	rejectUnknownFields(raw, TOP_LEVEL_FIELDS, "顶层", source);
+	if (raw.version !== undefined && raw.version !== CONFIG_VERSION) {
+		throw new Error(
+			`config ${source}: 不支持的 version=${JSON.stringify(raw.version)}（当前支持 ${CONFIG_VERSION}）`,
+		);
+	}
+	validateKeyList(raw.keys, "keys", source);
+	validateKeyList(raw.disabledKeys, "disabledKeys", source);
+	if (raw.models !== undefined && !Array.isArray(raw.models)) {
+		throw new Error(`config ${source}: models 必须是数组`);
+	}
+	if (raw.upstreams !== undefined) {
+		if (!Array.isArray(raw.upstreams)) throw new Error(`config ${source}: upstreams 必须是数组`);
+		raw.upstreams.forEach((item, idx) => {
+			if (!isPlainObject(item)) return;
+			rejectUnknownFields(item, UPSTREAM_FIELDS, `upstreams[${idx}]`, source);
+			if (item.health_check !== undefined) {
+				if (!isPlainObject(item.health_check)) {
+					throw new Error(`config ${source}: upstreams[${idx}].health_check 必须是对象`);
+				}
+				rejectUnknownFields(
+					item.health_check,
+					HEALTH_CHECK_FIELDS,
+					`upstreams[${idx}].health_check`,
+					source,
+				);
+			}
+		});
+	}
+	return raw;
+}
+
 function normalizeEntries(group: unknown): KeyEntry[] {
 	const out: KeyEntry[] = [];
 	for (const item of Array.isArray(group) ? group : []) {
@@ -68,15 +153,17 @@ function normalizeEntries(group: unknown): KeyEntry[] {
 }
 
 export function loadConfig(): PoolConfig {
-	const raw: any = {};
+	let raw: any = {};
 	try {
-		Object.assign(raw, JSON.parse(fs.readFileSync(configPath(), "utf8")));
+		const parsed = JSON.parse(fs.readFileSync(configPath(), "utf8"));
+		raw = validateConfigObject(parsed, configPath());
 	} catch (e: any) {
 		if (e?.code !== "ENOENT") throw new Error(`config 读取失败 ${configPath()}: ${e.message}`);
 	}
 	const upstreams = normalizeUpstreams(raw.upstreams, String(raw.upstream || DEFAULT_UPSTREAM));
 	const defaultUpstream = upstreams.find((u) => u.name === "default") ?? upstreams[0];
 	const cfg: PoolConfig = {
+		version: CONFIG_VERSION,
 		upstream: defaultUpstream?.url ?? String(raw.upstream || DEFAULT_UPSTREAM).replace(/\/+$/, ""),
 		upstreams,
 		listen: String(raw.listen || DEFAULT_LISTEN),

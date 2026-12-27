@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- P3 配置健壮性与信号契约：配置 schema 新增可选 `version`（当前 `1`，旧 `keys.json` 无 version 自动兼容）；顶层、`keys[]`、`upstreams[]`、`health_check` 未知字段严格报错并指出字段路径，不支持的 `version` 直接拒绝（新增导出 `CONFIG_VERSION` / `validateConfigObject`）。
+- `pool-signal/1` 增补多上游聚合：`signal.upstream.groups[组名]` 输出每组 `status`（`healthy|degraded|exhausted|no_keys|unavailable`）、`healthy`、`available_keys`、`enabled_keys`、`inflight`、`fail_count`、`unavailable_until`、`last_error`；`degraded_groups` 按端点不可用/组内 key 上游冷却聚合，保持旧字段与无 context 时形态兼容。`computeSignal` / `SchedulerPolicy.computeSignal` 新增可选第四参数 `SignalContext`。
+- `npm run check` 的 import smoke 扩展到全部 `src/*.ts` 模块；`npm run validate`（test + check + typecheck）作为提交门槛全绿。
+- 新增配置严格校验/旧格式兼容测试、多上游信号聚合纯函数与端到端测试；更新 README、`docs/architecture.md`、`docs/extending.md`。
+
 - P2 失败分类精细化：`classifyResponse` 改为表驱动规则（`classifyFailure` 返回 `kind/reason/credential/requestScoped`），补充 `402→payment`、`404/410` 模型下架、`413`、`422`、context-too-large 等语义区分。
 - 区分凭证问题（`auth`/`payment`/`budget`/`rpm`/`upstream`，冷却/停用 key 并轮换）与请求问题（`request`/`passthrough`，`requestScoped`，原样返回且不冷却健康 key）；`402` 冷却 key 30 分钟。
 - 新增错误矩阵单测（400/402/404/410/413/422/429/5xx 与 context-too-large）及端到端用例验证请求类错误不会让健康 key 进入冷却；更新 `docs/architecture.md` 失败矩阵。

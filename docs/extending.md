@@ -14,7 +14,7 @@
 | `classifyResponse(status, bodyText)` | HTTP 失败 → 类别字符串（`budget/rpm/auth/upstream/passthrough`，未知类别按 `upstream` 处理） | `core.classifyResponse` |
 | `pickKey(keys, nowMs, exclude?)` | 选一把 key；`null` = 当前无可用 | `core.pickKey` |
 | `nextRetryAfter(keys, nowMs, includeQuota?)` | 全不可用时的 `Retry-After` 秒数 | `core.nextRetryAfter` |
-| `computeSignal(keys, lastRefresh, nowMs)` | 聚合信号（默认 `pool-signal/1`） | `core.computeSignal` |
+| `computeSignal(keys, lastRefresh, nowMs, context?)` | 聚合信号（默认 `pool-signal/1`）；可选 `context` 带多上游健康与 key 分组 | `core.computeSignal` |
 | `blockReason(k, nowMs)` | 单 key 阻塞原因（`null` = 可用） | `core.blockReason` |
 | `budgetExhaustedUntil(k, nowMs)` | 额度耗尽的截止时间（ms epoch） | `core.budgetExhaustedUntil` |
 
@@ -37,8 +37,8 @@ const policy = resolvePolicy({
     }
     return null;
   },
-  computeSignal(keys, lastRefresh, nowMs) {
-    const base = computeSignal(keys, lastRefresh, nowMs);
+  computeSignal(keys, lastRefresh, nowMs, context) {
+    const base = computeSignal(keys, lastRefresh, nowMs, context);
     return { ...base, custom: { pool: "local-test" } };
   },
 });
@@ -112,7 +112,7 @@ const gateway = createGatewayServer(pool, {
 3. `createGatewayServer(pool, options)` 及其 `GatewayServerOptions` 钩子：`routes`、`onRequest`、`transformRequest`、`transformResponse`；`GatewayPool` 窄接口与 `RequestContext` / `ResponseContext`。
 4. `pool-gate/core`、`pool-gate/policy`、`pool-gate/config` 的导出函数/常量；`pool-gate/loader` 的 `registerTsStrip`。
 5. `pool-signal/1` 信号契约：现有字段不删不改义；新增字段只做增量，破坏性变更走 `pool-signal/2`。
-6. 配置文件兼容：旧 `upstream` 单上游字段与 `upstreams[]` 并存；`keys.json` 旧格式继续可读。
+6. 配置文件兼容：旧 `upstream` 单上游字段与 `upstreams[]` 并存；`keys.json` 旧格式（无 `version`）继续可读并按 version=1 处理；未知字段/不支持的 `version` 严格报错。
 
 **版本策略：**
 
@@ -130,10 +130,10 @@ const gateway = createGatewayServer(pool, {
 - 状态判断：`budgetExhaustedUntil`、`rpmBlocked`、`trimRpmTimes`、`blockReason`、`remainingRatio`、`resetAtEpoch`
 - 调度：`pickKey`、`nextRetryAfter`
 - 失败处理纯计算：`classifyResponse`、`parseRetryAfterSeconds`、`failureCooldownMs`、`resolveBudgetUntil`、`cstNextMidnightMs`
-- 信号：`computeSignal`
+- 信号：`computeSignal`、`SignalContext`
 - 状态构造：`makeKeyState`、`applyInfo`
 
-`pool-gate/config` 导出路径/配置 helper（`loadConfig`、`configPath`、`signalPath` 等）；`pool-gate/policy` 导出策略接口。
+`pool-gate/config` 导出路径/配置 helper（`loadConfig`、`validateConfigObject`、`CONFIG_VERSION`、`configPath`、`signalPath` 等）；`pool-gate/policy` 导出策略接口。
 
 ## 关于 `.ts` 导入
 

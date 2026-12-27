@@ -5,7 +5,13 @@
  * 所有 IO（配置、探测、落盘、HTTP）在 src/pool.ts、src/server.ts、src/config.ts。
  */
 
-import type { KeyEntry, UpstreamConfig } from "./upstreams.ts";
+import {
+	defaultUpstreamName,
+	isUpstreamAvailable,
+	type KeyEntry,
+	type UpstreamConfig,
+	type UpstreamHealth,
+} from "./upstreams.ts";
 
 export const SCHEMA = "pool-signal/1" as const;
 export const CST_OFFSET_MS = 8 * 3600 * 1000;
@@ -80,6 +86,8 @@ export interface KeyState {
 }
 
 export interface PoolConfig {
+	/** 配置 schema 版本；旧 keys.json 缺省按 1 兼容。 */
+	version?: number;
 	upstream: string;
 	/** 归一化后的上游端点列表；旧 `upstream` 配置等价于单元素 default 组。 */
 	upstreams?: UpstreamConfig[];
@@ -530,10 +538,28 @@ export function isRequestScopedFailure(kind: string): boolean {
 // 信号聚合（pool-signal/1，与旧版网关输出字段一致）
 // ---------------------------------------------------------------------------
 
+export interface SignalContext {
+	upstreams: readonly UpstreamConfig[];
+	keyGroups?: ReadonlyMap<string, string> | Record<string, string>;
+	upstreamHealth?: ReadonlyMap<string, UpstreamHealth> | Record<string, UpstreamHealth>;
+}
+
+function contextLookup<T>(
+	src: ReadonlyMap<string, T> | Record<string, T> | undefined,
+	name: string,
+): T | undefined {
+	if (!src) return undefined;
+	if (typeof (src as Map<string, T>).get === "function") {
+		return (src as Map<string, T>).get(name);
+	}
+	return (src as Record<string, T>)[name];
+}
+
 export function computeSignal(
 	keys: Iterable<KeyState>,
 	lastRefresh: number,
 	nowMs: number,
+	context?: SignalContext,
 ): Record<string, any> {
 	const states = [...keys];
 	const inf = states.filter((k) => !k.disabled);
@@ -662,6 +688,50 @@ export function computeSignal(
 		retry = { meaningful: true, after_s: 0, until: null, until_in_s: null, reason: "none" };
 	}
 
+	let upstreamGroups: Record<string, any> = {};
+	let degradedGroups: string[] = degradedUpstream ? ["default"] : [];
+	if (context && Array.isArray(context.upstreams) && context.upstreams.length) {
+		upstreamGroups = {};
+		degradedGroups = [];
+		const fallbackGroup = defaultUpstreamName(context.upstreams);
+		for (const u of context.upstreams) {
+			const health = contextLookup(context.upstreamHealth, u.name);
+			const healthy = isUpstreamAvailable(health, nowMs);
+			let enabled = 0;
+			let available = 0;
+			let groupInflight = 0;
+			let keyDegraded = false;
+			for (const k of states) {
+				const group = contextLookup(context.keyGroups, k.name) ?? fallbackGroup;
+				if (group !== u.name) continue;
+				groupInflight += k.inflight;
+				if (k.disabled) continue;
+				enabled += 1;
+				const reason = blockReason(k, nowMs);
+				if (reason === null) available += 1;
+				if (reason === "cooldown" && k.lastError === "upstream") keyDegraded = true;
+			}
+			let status: string;
+			if (!healthy) status = "unavailable";
+			else if (enabled === 0) status = "no_keys";
+			else if (available === 0) status = "exhausted";
+			else if (available < enabled) status = "degraded";
+			else status = "healthy";
+			if (!healthy || keyDegraded) degradedGroups.push(u.name);
+			upstreamGroups[u.name] = {
+				status,
+				healthy,
+				available_keys: available,
+				enabled_keys: enabled,
+				inflight: groupInflight,
+				fail_count: health?.failCount ?? 0,
+				unavailable_until:
+					health && health.unavailableUntil > nowMs ? Math.floor(health.unavailableUntil / 1000) : null,
+				last_error: health?.lastError || null,
+			};
+		}
+	}
+
 	return {
 		schema: SCHEMA,
 		ts: Math.floor(nowS),
@@ -686,8 +756,8 @@ export function computeSignal(
 				available_keys: availableKeys,
 			},
 			upstream: {
-				groups: {},
-				degraded_groups: degradedUpstream ? ["default"] : [],
+				groups: upstreamGroups,
+				degraded_groups: degradedGroups,
 				inflight,
 			},
 		},

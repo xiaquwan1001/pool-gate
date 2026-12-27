@@ -17,7 +17,7 @@
 | `src/pool.ts` | 每 key 可变状态、`/key/info` 刷新循环、失败状态落盘、信号文件原子写 |
 | `src/server.ts` | `node:http` 反代、SSE 流式透传、失败轮换、429 汇总；只依赖窄接口 `GatewayPool`（`acquireKey`/`acquireRoute`/`noteFailure`/`computeSignal` 等），并提供可选请求生命周期钩子 `routes`/`onRequest`/`transformRequest`/`transformResponse`（不传时行为不变） |
 | `src/cli.ts` | `serve` / `budget` / `keys` / `signal`、SIGHUP 热重载 |
-| `src/config.ts` | 路径（环境变量覆盖）、原子 JSON 写、`$ENV` 展开、配置归一化（兼容旧 `upstream` 与 `upstreams[]`） |
+| `src/config.ts` | 路径（环境变量覆盖）、原子 JSON 写、`$ENV` 展开、严格配置 schema 校验（`version`/未知字段报错，旧 `keys.json` 无 version 自动兼容）、配置归一化（兼容旧 `upstream` 与 `upstreams[]`） |
 | `src/upstream.ts` | 目标上游 URL/路径前缀解析与直连 `/key/info` 拉取（不走系统代理） |
 | `src/upstreams.ts` | 多上游配置归一化、`weight` 加权槽位、被动健康退避纯函数（状态容器在 `Pool`） |
 | `bin/` | npm bin 包装器 + TS 擦类型 loader（解决 node_modules 下 `.ts` 被 Node 拒绝的问题） |
@@ -54,7 +54,7 @@ HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选
 - `classifyFailure(status, bodyText)`：表驱动失败规则，返回 `{ kind, reason, credential, requestScoped }`；`classifyResponse` 返回其 `kind`。`401/403→auth`、`402→payment`、`429` 含预算文本→`budget` 否则 `rpm`、`422` 含预算文本→`budget`、`5xx→upstream` 为凭证/上游问题；`400/404/410/413/422/context-too-large` 等为 `request`（`requestScoped`，原样返回、不冷却健康 key）。`isRequestScopedFailure(kind)` 供外壳判定是否透传。
 - `parseRetryAfterSeconds` / `failureCooldownMs` / `resolveBudgetUntil` / `cstNextMidnightMs`：失败后的延迟与 exhaustedUntil 计算，供 `Pool.noteFailure` 使用。
 - `trimRpmTimes` / `rpmBlocked`：60s RPM 窗口判断，不修改入参数组。
-- `computeSignal(keys, lastRefresh, nowMs)`：输出 `pool-signal/1`。
+- `computeSignal(keys, lastRefresh, nowMs, context?)`：输出 `pool-signal/1`。可选 `context`（`{ upstreams, keyGroups, upstreamHealth }`）用于按上游组聚合 `signal.upstream.groups`；不传时保持旧形态（`groups: {}`）。
 
 `src/upstreams.ts`（多上游纯函数，`core.ts` 不感知上游）：
 
@@ -96,8 +96,8 @@ HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选
 - `retry`: `{ meaningful, after_s, until, until_in_s, reason }`
 - `signal.quota`: `binding`、`pool_pct.{3h,12h,24h}`、`exhausted_keys`、`cooling_keys`、`next_reset_in_s`
 - `signal.rpm`: `window_s=60`、`saturated`、`saturated_keys`、`available_keys`
-- `signal.upstream`: `groups`、`degraded_groups`、`inflight`
+- `signal.upstream`: `groups`、`degraded_groups`、`inflight`。`groups[组名]` 包含 `{ status, healthy, available_keys, enabled_keys, inflight, fail_count, unavailable_until, last_error }`；`status` 为 `healthy | degraded | exhausted | no_keys | unavailable`（`unavailable` 表示端点被动健康退避中，`exhausted` 表示组内启用 key 均不可用）。`degraded_groups` 列出端点不可用或组内 key 因 upstream 错误冷却的组名；无多上游上下文时保持空 `groups` 与旧 `degraded_groups` 语义。
 - `data_sources`: key 数、启用数、刷新年龄
 - `keys[]`: 每 key 状态摘要（不含 key 明文；`signal --json` CLI 输出会删掉 `keys`）
 
-扩展或替换 `computeSignal` 时，如需兼容服务端 429 判定与现有消费者，建议保留上述同形字段（至少 `schema` / `state` / `severity` / `summary` / `retry` / `signal.rpm.available_keys`）。
+扩展或替换 `computeSignal` 时，如需兼容服务端 429 判定与现有消费者，建议保留上述同形字段（至少 `schema` / `state` / `severity` / `summary` / `retry` / `signal.rpm.available_keys`）；多上游聚合是增量字段，缺失或未知字段不应破坏旧消费者。

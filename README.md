@@ -49,10 +49,13 @@ pool-gate signal [--json]    # 输出 pool-signal/1 契约信号
 
 配置文件：`~/.config/pool-signal/keys.json`（可用 `POOL_SIGNAL_CONFIG` 覆盖）。
 
+配置支持可选的 `version`（当前为 `1`）；没有 `version` 的旧 `keys.json` 自动按 version=1 兼容。加载时会做严格解码：顶层、`keys[]`、`upstreams[]`、`health_check` 的未知字段或不受支持的 `version` 会直接报错并指出字段路径，避免拼写错误静默生效。
+
 单上游（旧格式，兼容）或默认单组：
 
 ```json
 {
+  "version": 1,
   "upstream": "https://api.llm.ustc.edu.cn",
   "listen": "127.0.0.1:4000",
   "models": ["deepseek-flash"],
@@ -70,6 +73,7 @@ pool-gate signal [--json]    # 输出 pool-signal/1 契约信号
 
 ```json
 {
+  "version": 1,
   "upstreams": [
     { "name": "primary", "url": "https://api-a.example.com", "weight": 3 },
     { "name": "backup", "url": "https://api-b.example.com", "weight": 1,
@@ -93,6 +97,7 @@ pool-gate signal [--json]    # 输出 pool-signal/1 契约信号
 - `value` 支持 `$ENV` / `${ENV}` 引用；配置加载时展开。
 - `keys` 命令修改后向网关 pid 发 `SIGHUP` 热重载；手动编辑文件后发 `kill -HUP $(...)` 或重启服务。
 - `max_attempts` 默认 6（单请求最多轮换几个 key）；`timeout_s` 默认 1200 秒。
+- schema 严格校验：`version` 仅支持 `1`（缺省兼容旧文件）；上述字段之外的未知字段（含 `keys[]` 项、`upstreams[]` 项、`health_check` 子字段）加载即报错。
 
 路径与环境变量：
 
@@ -129,7 +134,7 @@ pool-gate signal [--json]    # 输出 pool-signal/1 契约信号
 - 全不可用 → `429` + `Retry-After` + `x-pool-state`。
 - 只监听回环；日志不含 key 明文。
 
-`pool-signal/1` 的字段、状态机与 24h 推导细节见 [docs/architecture.md](docs/architecture.md)。
+`pool-signal/1` 的 `signal.upstream.groups` 按上游组聚合状态与可用 key 数（`status`、`healthy`、`available_keys`、`enabled_keys`、`inflight`、`fail_count`、`unavailable_until`、`last_error`），并保留 `degraded_groups` / `inflight` 兼容字段。字段、状态机与 24h 推导细节见 [docs/architecture.md](docs/architecture.md)。
 
 ## 扩展 / 替换调度策略（编程 API）
 

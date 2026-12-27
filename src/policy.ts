@@ -13,6 +13,7 @@ import {
 	nextRetryAfter,
 	pickKey,
 	type KeyState,
+	type SignalContext,
 } from "./core.ts";
 
 export interface SchedulerPolicy {
@@ -22,8 +23,13 @@ export interface SchedulerPolicy {
 	pickKey(keys: Iterable<KeyState>, nowMs: number, exclude?: Set<string>): KeyState | null;
 	/** 全不可用时给出 Retry-After 秒数。 */
 	nextRetryAfter(keys: Iterable<KeyState>, nowMs: number, includeQuota?: boolean): number;
-	/** 聚合成 pool-signal/1 信号（或自定义同形结构）。 */
-	computeSignal(keys: Iterable<KeyState>, lastRefresh: number, nowMs: number): Record<string, any>;
+	/** 聚合成 pool-signal/1 信号（或自定义同形结构）。可选 context 携带多上游健康与 key 分组。 */
+	computeSignal(
+		keys: Iterable<KeyState>,
+		lastRefresh: number,
+		nowMs: number,
+		context?: SignalContext,
+	): Record<string, any>;
 	/** 单 key 阻塞原因（null 表示可用）。 */
 	blockReason(k: KeyState, nowMs: number): string | null;
 	/** 额度桶耗尽时间（ms epoch，0 表示未耗尽）。 */

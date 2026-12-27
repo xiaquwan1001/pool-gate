@@ -342,7 +342,12 @@ export class Pool {
 	}
 
 	computeSignal(nowMs?: number): Record<string, any> {
-		return this.policy.computeSignal(this.keys.values(), this.lastRefresh, nowMs ?? this.now());
+		const now = nowMs ?? this.now();
+		return this.policy.computeSignal(this.keys.values(), this.lastRefresh, now, {
+			upstreams: this.upstreams,
+			upstreamHealth: this.upstreamHealth,
+			keyGroups: this.keyGroup,
+		});
 	}
 
 	writeSignal(nowMs?: number): Record<string, any> {
