@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 2026-12-27
 
 - P3 配置健壮性与信号契约：配置 schema 新增可选 `version`（当前 `1`，旧 `keys.json` 无 version 自动兼容）；顶层、`keys[]`、`upstreams[]`、`health_check` 未知字段严格报错并指出字段路径，不支持的 `version` 直接拒绝（新增导出 `CONFIG_VERSION` / `validateConfigObject`）。
 - `pool-signal/1` 增补多上游聚合：`signal.upstream.groups[组名]` 输出每组 `status`（`healthy|degraded|exhausted|no_keys|unavailable`）、`healthy`、`available_keys`、`enabled_keys`、`inflight`、`fail_count`、`unavailable_until`、`last_error`；`degraded_groups` 按端点不可用/组内 key 上游冷却聚合，保持旧字段与无 context 时形态兼容。`computeSignal` / `SchedulerPolicy.computeSignal` 新增可选第四参数 `SignalContext`。
@@ -16,6 +16,8 @@
 - 文档 `docs/extending.md` 明确承诺的扩展面与 SemVer 版本策略；`docs/architecture.md` 更新文件职责说明。
 - 新增测试：自定义路由/`onRequest`、`transformRequest` 请求改写与 `transformResponse` 响应流改写；原有不传 options 的测试无差异。
 
+- README/GitHub/npm 文档同步：失败矩阵细化为凭证问题 vs 请求问题（requestScoped）、补充请求生命周期钩子与窄接口说明、导入 smoke 覆盖全部模块。
+
 - P0 多上游端点（接入点扩展）：配置新增 `upstreams: [{ name, url, weight?, health_check?: { interval_s, timeout_s } }]`，保留旧 `upstream` 字段兼容（等价单元素 `default` 组）。
 - key 归组：key 配置支持 `upstream` / `group` 字段归属到对应端点，未指定落到默认上游；转发与 `/key/info` 刷新按目标端点解析 URL。
 - 加权轮询 + 被动健康标记：网络错误/5xx 标记端点不可用并按指数退避（2/4/8/16/32/60s）恢复，自动故障转移；应用层 400/404 等不切换上游、不记端点失败；`core.ts` 纯函数不感知上游。
@@ -27,8 +29,6 @@
 - 新增可注入策略 `SchedulerPolicy` + `resolvePolicy()`（`pool-gate/policy`）：选 key / 失败分类 / 重试间隔 / 信号聚合可按函数覆盖；`Pool` 与 HTTP 外壳只依赖策略接口。
 - 新增包根编程 API `src/api.ts` 与 `pool-gate/loader` 导出；`package.json` 暴露 `./core`、`./policy`、`./config`、`./loader`。
 - 新增文档：`README.md`（npm/GitHub 主页）、`docs/architecture.md`、`docs/extending.md`、`docs/systemd.md`；systemd 模板改为占位符并补 `RestartPreventExitStatus=2` 与可选 `EnvironmentFile`；新增 GitHub Actions CI。
-
-# Changelog
 
 ## 0.1.0 — 2026-12-27
 

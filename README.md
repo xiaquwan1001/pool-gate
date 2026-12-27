@@ -125,12 +125,15 @@ pool-gate signal [--json]    # 输出 pool-signal/1 契约信号
 - 启动时和每 60s 按每把 key 归属的目标上游拉取 `/key/info`，解析 3h/12h/24h 额度桶；24h 用户级上限按 12h 桶本地拼接估计。
 - 选上游：在健康端点中按 `weight` 加权轮询；选中的端点再按 key 组挑 key。
 - 选 key：可用 key 中剩余比例最大者；平手看 inflight 最小、最久未用。
-- 失败矩阵：
-  - `422` / `429` 额度文本 → 该 key 标 exhausted 到 reset（无 reset 时按 12h/24h 桶或 CST 次日零点兜底）。
-  - `429` RPM 文本 → 按 `Retry-After` 或 2s 短冷却，上限 60s。
-  - `401/403` → 本进程内停用该 key。
-  - `5xx` / 连接断开 → 该 key 指数短冷却（2/4/8/16/30s），同时把该上游端点标为不可用，按指数退避（2/4/8/16/32/60s）恢复，请求自动转移到其他健康端点。
-  - `400/404` 等应用层错误 → 原样透传，不轮换 key，不切换上游、不标记上游不可用。
+- 失败矩阵（表驱动分类，区分凭证问题与请求问题）：
+  - **凭证问题**（`credential: true`，冷却/停用 key 并轮换）：
+    - `422` 含预算文本 / `429` 额度文本 → 该 key 标 exhausted 到 reset（无 reset 时按 12h/24h 桶或 CST 次日零点兜底）。
+    - `429` RPM 文本 → 按 `Retry-After` 或 2s 短冷却，上限 60s。
+    - `401/403` → 本进程内停用该 key。
+    - `402` → 该 key 冷却 30 分钟（`payment`）。
+    - `5xx` / 连接断开 → 该 key 指数短冷却（2/4/8/16/30s），同时把该上游端点标为不可用，按指数退避（2/4/8/16/32/60s）恢复，请求自动转移到其他健康端点。
+  - **请求问题**（`requestScoped: true`，原样返回，不冷却健康 key、不轮换 key、不切换上游、不标记上游不可用）：
+    - `400`（`invalid_request`）、`404`/`410`（模型下架）、`413`（`payload_too_large`）、`422` 非额度（`unprocessable_entity`）、`400/413/422` 且含 context-too-large 文本（`context_too_large`）等语义均保留上游响应。
 - 全不可用 → `429` + `Retry-After` + `x-pool-state`。
 - 只监听回环；日志不含 key 明文。
 
@@ -164,7 +167,9 @@ const gateway = createGatewayServer(pool);
 gateway.server.listen(4000, "127.0.0.1");
 ```
 
-完整策略接口、可注入的纯函数清单和测试方法见 [docs/extending.md](docs/extending.md)。
+请求生命周期挂载点：`createGatewayServer(pool, options)` 支持可选 `routes`（自定义路由）、`onRequest`、`transformRequest(body, ctx)`、`transformResponse(stream, ctx)` 四个钩子，不传 `options` 时行为完全不变；`server.ts` 只依赖窄接口 `GatewayPool`（`acquireKey` / `noteFailure` / `computeSignal` 等），不直接访问 `Pool` 内部字段。
+
+完整策略接口、钩子签名、可注入的纯函数清单、承诺的扩展面与版本策略见 [docs/extending.md](docs/extending.md)。
 
 ## systemd（用户单元）
 
@@ -191,7 +196,7 @@ curl http://127.0.0.1:4000/healthz
 
 ```bash
 npm test          # node:test：纯函数用例 + 假上游 e2e（轮换 / 透传 / 429 / SSE / 多上游加权轮询 / 故障转移 / 自定义策略）
-npm run check     # 导入 smoke
+npm run check     # 导入 smoke（全部 src/*.ts）
 npm run typecheck # tsc --noEmit（需 npm install 装 devDependencies）
 npm run validate  # 以上三者
 ```
