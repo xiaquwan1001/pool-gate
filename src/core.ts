@@ -5,6 +5,8 @@
  * 所有 IO（配置、探测、落盘、HTTP）在 src/pool.ts、src/server.ts、src/config.ts。
  */
 
+import type { KeyEntry, UpstreamConfig } from "./upstreams.ts";
+
 export const SCHEMA = "pool-signal/1" as const;
 export const CST_OFFSET_MS = 8 * 3600 * 1000;
 export const STATES = [
@@ -61,10 +63,12 @@ export interface KeyState {
 
 export interface PoolConfig {
 	upstream: string;
+	/** 归一化后的上游端点列表；旧 `upstream` 配置等价于单元素 default 组。 */
+	upstreams?: UpstreamConfig[];
 	listen: string;
 	models: string[];
-	keys: Array<{ name: string; value: string }>;
-	disabledKeys: Array<{ name: string; value: string }>;
+	keys: KeyEntry[];
+	disabledKeys: KeyEntry[];
 	max_attempts?: number;
 	timeout_s?: number;
 }

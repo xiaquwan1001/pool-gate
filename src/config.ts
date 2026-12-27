@@ -3,8 +3,13 @@ import os from "node:os";
 import path from "node:path";
 
 import type { PoolConfig } from "./core.ts";
+import {
+	DEFAULT_UPSTREAM,
+	normalizeUpstreams,
+	type KeyEntry,
+} from "./upstreams.ts";
 
-export const DEFAULT_UPSTREAM = "https://api.llm.ustc.edu.cn";
+export { DEFAULT_UPSTREAM };
 export const DEFAULT_LISTEN = "127.0.0.1:4000";
 export const DEFAULT_MODELS = [
 	"deepseek-flash",
@@ -45,13 +50,19 @@ export function expandSecret(val: unknown): string {
 	return typeof val === "string" ? val : "";
 }
 
-function normalizeEntries(group: unknown): Array<{ name: string; value: string }> {
-	const out: Array<{ name: string; value: string }> = [];
+function normalizeEntries(group: unknown): KeyEntry[] {
+	const out: KeyEntry[] = [];
 	for (const item of Array.isArray(group) ? group : []) {
 		if (!item || typeof item !== "object") continue;
 		const value = expandSecret((item as any).value);
 		if (!value) continue;
-		out.push({ name: String((item as any).name || `key${out.length + 1}`), value });
+		const entry: KeyEntry = {
+			name: String((item as any).name || `key${out.length + 1}`),
+			value,
+		};
+		const upstream = (item as any).upstream ?? (item as any).group;
+		if (typeof upstream === "string" && upstream.trim()) entry.upstream = upstream.trim();
+		out.push(entry);
 	}
 	return out;
 }
@@ -63,8 +74,11 @@ export function loadConfig(): PoolConfig {
 	} catch (e: any) {
 		if (e?.code !== "ENOENT") throw new Error(`config 读取失败 ${configPath()}: ${e.message}`);
 	}
+	const upstreams = normalizeUpstreams(raw.upstreams, String(raw.upstream || DEFAULT_UPSTREAM));
+	const defaultUpstream = upstreams.find((u) => u.name === "default") ?? upstreams[0];
 	const cfg: PoolConfig = {
-		upstream: String(raw.upstream || DEFAULT_UPSTREAM).replace(/\/+$/, ""),
+		upstream: defaultUpstream?.url ?? String(raw.upstream || DEFAULT_UPSTREAM).replace(/\/+$/, ""),
+		upstreams,
 		listen: String(raw.listen || DEFAULT_LISTEN),
 		models: Array.isArray(raw.models) ? raw.models.map(String) : [...DEFAULT_MODELS],
 		keys: normalizeEntries(raw.keys),

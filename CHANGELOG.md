@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- P0 多上游端点（接入点扩展）：配置新增 `upstreams: [{ name, url, weight?, health_check?: { interval_s, timeout_s } }]`，保留旧 `upstream` 字段兼容（等价单元素 `default` 组）。
+- key 归组：key 配置支持 `upstream` / `group` 字段归属到对应端点，未指定落到默认上游；转发与 `/key/info` 刷新按目标端点解析 URL。
+- 加权轮询 + 被动健康标记：网络错误/5xx 标记端点不可用并按指数退避（2/4/8/16/32/60s）恢复，自动故障转移；应用层 400/404 等不切换上游、不记端点失败；`core.ts` 纯函数不感知上游。
+- 新增 `src/upstreams.ts` 纯函数（配置归一化、加权槽位、健康退避）与对应测试：两端点轮询、权重分布、5xx/网络故障转移、应用错误不重试、旧单上游配置兼容。
+
 ## 0.2.0 — 2026-12-27
 
 - 纯函数内核补齐失败处理（`parseRetryAfterSeconds` / `failureCooldownMs` / `resolveBudgetUntil` / `cstNextMidnightMs`）与不修改入参的 RPM 窗口工具（`trimRpmTimes` / `rpmBlocked`）。

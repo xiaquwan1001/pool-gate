@@ -1,6 +1,8 @@
 import http from "node:http";
 import https from "node:https";
 
+import { DEFAULT_UPSTREAM } from "./upstreams.ts";
+
 export interface UpstreamParts {
 	scheme: "http" | "https";
 	host: string;
@@ -9,8 +11,15 @@ export interface UpstreamParts {
 	prefix: string;
 }
 
-export function upstreamParts(cfg: { upstream?: string }): UpstreamParts {
-	const u = new URL(cfg.upstream || "https://api.llm.ustc.edu.cn");
+export type UpstreamTarget = string | { upstream?: string; url?: string };
+
+function targetUrl(target: UpstreamTarget): string {
+	if (typeof target === "string") return target || DEFAULT_UPSTREAM;
+	return target?.url || target?.upstream || DEFAULT_UPSTREAM;
+}
+
+export function upstreamParts(cfg: UpstreamTarget): UpstreamParts {
+	const u = new URL(targetUrl(cfg));
 	const scheme = u.protocol === "http:" ? "http" : "https";
 	const port = u.port ? Number(u.port) : scheme === "https" ? 443 : 80;
 	const p = (u.pathname || "").replace(/\/+$/, "");
@@ -18,7 +27,7 @@ export function upstreamParts(cfg: { upstream?: string }): UpstreamParts {
 	return { scheme, host: u.hostname, port, root: p, prefix: `${p}/v1` };
 }
 
-export function keyInfoUrl(cfg: { upstream?: string }): string {
+export function keyInfoUrl(cfg: UpstreamTarget): string {
 	const up = upstreamParts(cfg);
 	const netloc =
 		(up.port === 80 && up.scheme === "http") || (up.port === 443 && up.scheme === "https")
@@ -33,16 +42,17 @@ export interface KeyInfoResult {
 	error?: string;
 }
 
-/** 拉取 /key/info（不经过系统代理，直连上游）。 */
+/** 拉取 /key/info（不经过系统代理，直连目标上游）。 */
 export function fetchKeyInfo(
-	cfg: { upstream?: string },
+	cfg: UpstreamTarget,
 	key: string,
 	timeout = 8,
+	endpoint?: { url?: string },
 ): Promise<KeyInfoResult> {
 	return new Promise((resolve) => {
 		let url: URL;
 		try {
-			url = new URL(keyInfoUrl(cfg));
+			url = new URL(keyInfoUrl(endpoint?.url ? { url: endpoint.url } : cfg));
 		} catch (e: any) {
 			resolve({ ok: false, error: String(e?.message || e) });
 			return;

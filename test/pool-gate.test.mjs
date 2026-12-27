@@ -6,6 +6,13 @@ import path from "node:path";
 import test from "node:test";
 
 import {
+	isUpstreamAvailable,
+	markUpstreamFailure,
+	markUpstreamSuccess,
+	normalizeUpstreams,
+	upstreamBackoffMs,
+} from "../src/upstreams.ts";
+import {
 	classifyResponse,
 	computeSignal,
 	cstNextMidnightMs,
@@ -262,6 +269,14 @@ class FakeUpstream {
 				this.json(res, 400, { error: { message: "context window exceeded" } });
 				return;
 			}
+			if (mode === "not_found") {
+				this.json(res, 404, { error: { message: "model not found" } });
+				return;
+			}
+			if (mode === "server_error") {
+				this.json(res, 503, { error: { message: "upstream overloaded" } });
+				return;
+			}
 			if (mode === "sse") {
 				res.writeHead(200, { "Content-Type": "text/event-stream", Connection: "close" });
 				res.write('data: {"delta":"hi"}\n\n');
@@ -288,7 +303,7 @@ class FakeUpstream {
 }
 
 class GatewayHarness {
-	constructor(upstreamPort, keys, policy) {
+	constructor(upstreamPort, keys, policy, overrides = {}) {
 		const { Pool } = this._mods.pool;
 		const { createGatewayServer } = this._mods.server;
 		this.tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pool-gate-test-"));
@@ -307,6 +322,7 @@ class GatewayHarness {
 				keys,
 				disabledKeys: [],
 				timeout_s: 5,
+				...overrides,
 			}),
 		);
 		process.env.POOL_SIGNAL_CONFIG = this.cfgPath;
@@ -457,6 +473,280 @@ test("models and healthz endpoints", async () => {
 	} finally {
 		await g.stop();
 		await up.stop();
+	}
+});
+
+test("multi-upstream config normalization, legacy compat and health backoff", () => {
+	const legacy = normalizeUpstreams(undefined, "http://example.test/");
+	assert.deepEqual(legacy, [{ name: "default", url: "http://example.test", weight: 1 }]);
+
+	const multi = normalizeUpstreams(
+		[
+			{ name: "a", url: "http://a.test/", weight: 3, health_check: { interval_s: 30, timeout_s: 5 } },
+			{ name: "b", url: "http://b.test" },
+			{ name: "bad", url: "" },
+		],
+		"http://legacy.test",
+	);
+	assert.equal(multi.length, 2);
+	assert.equal(multi[0].name, "a");
+	assert.equal(multi[0].weight, 3);
+	assert.deepEqual(multi[0].health_check, { interval_s: 30, timeout_s: 5 });
+	assert.equal(multi[1].weight, 1);
+
+	assert.equal(upstreamBackoffMs(0), 2000);
+	assert.equal(upstreamBackoffMs(1), 4000);
+	assert.equal(upstreamBackoffMs(99), 60_000);
+	assert.equal(isUpstreamAvailable(undefined, 1000), true);
+	let h = markUpstreamFailure(undefined, 1000, "ECONNREFUSED");
+	assert.equal(h.healthy, false);
+	assert.equal(h.unavailableUntil, 3000);
+	assert.equal(isUpstreamAvailable(h, 2999), false);
+	assert.equal(isUpstreamAvailable(h, 3000), true, "expired backoff allows half-open retry");
+	h = markUpstreamFailure(h, 3000, "ECONNREFUSED");
+	assert.equal(h.failCount, 2);
+	assert.equal(h.unavailableUntil, 7000);
+	h = markUpstreamSuccess(h);
+	assert.equal(h.healthy, true);
+	assert.equal(h.failCount, 0);
+	assert.equal(isUpstreamAvailable(h, 3000), true);
+});
+
+test("legacy single-upstream config still behaves as one default group", async () => {
+	const up = new FakeUpstream();
+	up.mode = "ok";
+	await up.start();
+	const g = await new GatewayHarness(up.port).start();
+	try {
+		assert.equal(g.pool.upstreams.length, 1);
+		assert.equal(g.pool.upstreams[0].name, "default");
+		assert.equal(g.pool.upstreams[0].url, `http://127.0.0.1:${up.port}`);
+		assert.equal(g.pool.upstreamForKey("k1").name, "default");
+		const r = await g.request("POST", "/v1/chat/completions", {
+			model: "deepseek-flash",
+			messages: [{ role: "user", content: "hi" }],
+		});
+		assert.equal(r.status, 200);
+		assert.equal(up.chatCalls().length, 1);
+	} finally {
+		await g.stop();
+		await up.stop();
+	}
+});
+
+test("two upstreams round-robin, group keys, and refresh /key/info by target upstream", async () => {
+	const a = new FakeUpstream();
+	const b = new FakeUpstream();
+	a.mode = "ok";
+	b.mode = "ok";
+	await a.start();
+	await b.start();
+	const g = await new GatewayHarness(
+		0,
+		[
+			{ name: "k1", value: "v1", upstream: "a" },
+			{ name: "k2", value: "v2", group: "b" },
+		],
+		undefined,
+		{
+			upstreams: [
+				{ name: "a", url: `http://127.0.0.1:${a.port}`, weight: 1 },
+				{ name: "b", url: `http://127.0.0.1:${b.port}`, weight: 1 },
+			],
+		},
+	).start();
+	try {
+		for (let i = 0; i < 4; i++) {
+			const r = await g.request("POST", "/v1/chat/completions", {
+				model: "deepseek-flash",
+				messages: [{ role: "user", content: "hi" }],
+			});
+			assert.equal(r.status, 200);
+		}
+		assert.equal(a.chatCalls().length, 2);
+		assert.equal(b.chatCalls().length, 2);
+		assert.ok(a.chatCalls().every((c) => c[1] === "v1"));
+		assert.ok(b.chatCalls().every((c) => c[1] === "v2"));
+
+		await g.pool.refreshAll();
+		const infoA = a.calls.filter((c) => c[0] === "keyinfo");
+		const infoB = b.calls.filter((c) => c[0] === "keyinfo");
+		assert.equal(infoA.length, 1);
+		assert.equal(infoB.length, 1);
+		assert.equal(infoA[0][1], "v1");
+		assert.equal(infoB[0][1], "v2");
+	} finally {
+		await g.stop();
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("weighted round-robin distributes traffic by weight", async () => {
+	const a = new FakeUpstream();
+	const b = new FakeUpstream();
+	a.mode = "ok";
+	b.mode = "ok";
+	await a.start();
+	await b.start();
+	const g = await new GatewayHarness(
+		0,
+		[
+			{ name: "k1", value: "v1", upstream: "a" },
+			{ name: "k2", value: "v2", upstream: "b" },
+		],
+		undefined,
+		{
+			upstreams: [
+				{ name: "a", url: `http://127.0.0.1:${a.port}`, weight: 3 },
+				{ name: "b", url: `http://127.0.0.1:${b.port}`, weight: 1 },
+			],
+		},
+	).start();
+	try {
+		for (let i = 0; i < 8; i++) {
+			const r = await g.request("POST", "/v1/chat/completions", {
+				model: "deepseek-flash",
+				messages: [{ role: "user", content: "hi" }],
+			});
+			assert.equal(r.status, 200);
+		}
+		assert.equal(a.chatCalls().length, 6);
+		assert.equal(b.chatCalls().length, 2);
+	} finally {
+		await g.stop();
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("single endpoint 5xx marks unhealthy and fails over to the other upstream", async () => {
+	const a = new FakeUpstream();
+	const b = new FakeUpstream();
+	a.mode = "server_error";
+	b.mode = "ok";
+	await a.start();
+	await b.start();
+	const g = await new GatewayHarness(
+		0,
+		[
+			{ name: "k1", value: "v1", upstream: "a" },
+			{ name: "k2", value: "v2", upstream: "b" },
+		],
+		undefined,
+		{
+			upstreams: [
+				{ name: "a", url: `http://127.0.0.1:${a.port}`, weight: 1 },
+				{ name: "b", url: `http://127.0.0.1:${b.port}`, weight: 1 },
+			],
+		},
+	).start();
+	try {
+		const r1 = await g.request("POST", "/v1/chat/completions", {
+			model: "deepseek-flash",
+			messages: [{ role: "user", content: "hi" }],
+		});
+		assert.equal(r1.status, 200);
+		assert.equal(a.chatCalls().length, 1);
+		assert.equal(b.chatCalls().length, 1);
+		const healthA = g.pool.upstreamState("a");
+		assert.equal(healthA.healthy, false);
+		assert.equal(healthA.failCount, 1);
+		assert.ok(healthA.unavailableUntil > Date.now());
+
+		const r2 = await g.request("POST", "/v1/chat/completions", {
+			model: "deepseek-flash",
+			messages: [{ role: "user", content: "hi" }],
+		});
+		assert.equal(r2.status, 200);
+		assert.equal(a.chatCalls().length, 1, "unhealthy upstream is skipped during backoff");
+		assert.equal(b.chatCalls().length, 2);
+	} finally {
+		await g.stop();
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("network error fails over to the other upstream", async () => {
+	const dead = new FakeUpstream();
+	const live = new FakeUpstream();
+	live.mode = "ok";
+	await dead.start();
+	const deadPort = dead.port;
+	await dead.stop();
+	await live.start();
+	const g = await new GatewayHarness(
+		0,
+		[
+			{ name: "k1", value: "v1", upstream: "dead" },
+			{ name: "k2", value: "v2", upstream: "live" },
+		],
+		undefined,
+		{
+			upstreams: [
+				{ name: "dead", url: `http://127.0.0.1:${deadPort}`, weight: 1 },
+				{ name: "live", url: `http://127.0.0.1:${live.port}`, weight: 1 },
+			],
+		},
+	).start();
+	try {
+		const r = await g.request("POST", "/v1/chat/completions", {
+			model: "deepseek-flash",
+			messages: [{ role: "user", content: "hi" }],
+		});
+		assert.equal(r.status, 200);
+		assert.equal(live.chatCalls().length, 1);
+		const health = g.pool.upstreamState("dead");
+		assert.equal(health.healthy, false);
+		assert.equal(health.failCount, 1);
+	} finally {
+		await g.stop();
+		await live.stop();
+	}
+});
+
+test("application 400/404 do not retry or switch upstream", async () => {
+	for (const [mode, status] of [
+		["passthrough_400", 400],
+		["not_found", 404],
+	]) {
+		const a = new FakeUpstream();
+		const b = new FakeUpstream();
+		a.mode = mode;
+		b.mode = "ok";
+		await a.start();
+		await b.start();
+		const g = await new GatewayHarness(
+			0,
+			[
+				{ name: "k1", value: "v1", upstream: "a" },
+				{ name: "k2", value: "v2", upstream: "b" },
+			],
+			undefined,
+			{
+				upstreams: [
+					{ name: "a", url: `http://127.0.0.1:${a.port}`, weight: 1 },
+					{ name: "b", url: `http://127.0.0.1:${b.port}`, weight: 1 },
+				],
+			},
+		).start();
+		try {
+			const r = await g.request("POST", "/v1/chat/completions", {
+				model: "deepseek-flash",
+				messages: [{ role: "user", content: "hi" }],
+			});
+			assert.equal(r.status, status);
+			assert.equal(a.chatCalls().length, 1);
+			assert.equal(b.chatCalls().length, 0, `HTTP ${status} must not switch upstream`);
+			const health = g.pool.upstreamState("a");
+			assert.equal(health.healthy, true);
+			assert.equal(health.failCount, 0);
+		} finally {
+			await g.stop();
+			await a.stop();
+			await b.stop();
+		}
 	}
 });
 

@@ -18,8 +18,24 @@ import {
 } from "./config.ts";
 import { resolvePolicy, type SchedulerPolicy } from "./policy.ts";
 import { fetchKeyInfo, type KeyInfoResult } from "./upstream.ts";
+import {
+	defaultUpstreamName,
+	initialUpstreamHealth,
+	isUpstreamAvailable,
+	markUpstreamFailure,
+	markUpstreamSuccess,
+	normalizeUpstreams,
+	weightedSlots,
+	type UpstreamConfig,
+	type UpstreamHealth,
+} from "./upstreams.ts";
 
-type FetchKeyInfo = (cfg: PoolConfig, key: string, timeout?: number) => Promise<KeyInfoResult>;
+type FetchKeyInfo = (
+	cfg: PoolConfig,
+	key: string,
+	timeout?: number,
+	endpoint?: UpstreamConfig,
+) => Promise<KeyInfoResult>;
 
 export interface PoolOptions {
 	fetchKeyInfo?: FetchKeyInfo;
@@ -30,9 +46,13 @@ export interface PoolOptions {
 
 export class Pool {
 	cfg: PoolConfig;
+	upstreams: UpstreamConfig[] = [];
+	upstreamHealth = new Map<string, UpstreamHealth>();
 	keys = new Map<string, KeyState>();
 	lastRefresh = 0;
 	readonly policy: SchedulerPolicy;
+	private keyGroup = new Map<string, string>();
+	private rrCounter = 0;
 	private cache: Record<string, Record<string, number>>;
 	private fetchImpl: FetchKeyInfo;
 	private now: () => number;
@@ -46,11 +66,37 @@ export class Pool {
 		this.fetchImpl = opts.fetchKeyInfo ?? fetchKeyInfo;
 		this.now = opts.now ?? (() => Date.now());
 		this.cache = readJson(cachePath(), {});
+		this.applyUpstreams(cfg);
 		this.buildKeys(cfg, new Map());
+	}
+
+	private applyUpstreams(cfg: PoolConfig): void {
+		const old = this.upstreamHealth;
+		const upstreams = normalizeUpstreams(cfg.upstreams, cfg.upstream);
+		const next = new Map<string, UpstreamHealth>();
+		for (const u of upstreams) {
+			const prev = old.get(u.name);
+			next.set(u.name, prev ? { ...prev } : initialUpstreamHealth());
+		}
+		this.upstreams = upstreams;
+		this.upstreamHealth = next;
+		this.rrCounter = 0;
+	}
+
+	private upstreamByName(name?: string): UpstreamConfig {
+		const def = defaultUpstreamName(this.upstreams);
+		if (!name) return this.upstreams.find((u) => u.name === def) ?? this.upstreams[0];
+		const hit = this.upstreams.find((u) => u.name === name);
+		if (hit) return hit;
+		const fallback = this.upstreams.find((u) => u.name === def) ?? this.upstreams[0];
+		console.warn(`[pool-gate] key 指向未知 upstream=${name}，回退到 ${fallback.name}`);
+		return fallback;
 	}
 
 	private buildKeys(cfg: PoolConfig, old: Map<string, KeyState>): void {
 		const keys = new Map<string, KeyState>();
+		const groups = new Map<string, string>();
+		const def = defaultUpstreamName(this.upstreams);
 		for (const item of cfg.keys || []) {
 			const prev = old.get(item.name);
 			if (prev) {
@@ -60,6 +106,7 @@ export class Pool {
 			} else {
 				keys.set(item.name, makeKeyState(item.name, item.value, false));
 			}
+			groups.set(item.name, this.upstreamByName(item.upstream ?? item.group ?? def).name);
 		}
 		for (const item of cfg.disabledKeys || []) {
 			const prev = old.get(item.name);
@@ -70,19 +117,28 @@ export class Pool {
 			} else {
 				keys.set(item.name, makeKeyState(item.name, item.value, true));
 			}
+			groups.set(item.name, this.upstreamByName(item.upstream ?? item.group ?? def).name);
 		}
 		this.keys = keys;
+		this.keyGroup = groups;
 	}
 
 	reload(): void {
 		const cfg = loadConfig();
 		this.cfg = cfg;
+		this.applyUpstreams(cfg);
 		this.buildKeys(cfg, this.keys);
 		this.lastRefresh = 0;
 	}
 
+	upstreamForKey(k: KeyState | string): UpstreamConfig {
+		const name = typeof k === "string" ? k : k.name;
+		return this.upstreamByName(this.keyGroup.get(name));
+	}
+
 	async refreshKey(k: KeyState, timeout = 8): Promise<KeyInfoResult> {
-		const res = await this.fetchImpl(this.cfg, k.value, timeout);
+		const endpoint = this.upstreamForKey(k);
+		const res = await this.fetchImpl(this.cfg, k.value, timeout, endpoint);
 		const now = this.now();
 		if (res.ok && res.info) {
 			try {
@@ -121,14 +177,97 @@ export class Pool {
 		return this.refreshPromise;
 	}
 
-	acquireKey(exclude: Set<string> = new Set()): KeyState | null {
-		const now = this.now();
-		const k = this.policy.pickKey(this.keys.values(), now, exclude);
-		if (!k) return null;
+	private takeKey(k: KeyState, now: number): KeyState {
 		k.inflight += 1;
 		k.rpmTimes = trimRpmTimes([...k.rpmTimes, now], now);
 		k.lastUsed = now;
 		return k;
+	}
+
+	acquireKey(exclude: Set<string> = new Set()): KeyState | null {
+		const now = this.now();
+		const k = this.policy.pickKey(this.keys.values(), now, exclude);
+		if (!k) return null;
+		return this.takeKey(k, now);
+	}
+
+	private pickKeyForUpstream(
+		upstream: UpstreamConfig,
+		nowMs: number,
+		exclude: Set<string>,
+	): KeyState | null {
+		const candidates: KeyState[] = [];
+		for (const k of this.keys.values()) {
+			if (this.keyGroup.get(k.name) === upstream.name) candidates.push(k);
+		}
+		const k = this.policy.pickKey(candidates, nowMs, exclude);
+		return k ? this.takeKey(k, nowMs) : null;
+	}
+
+	/**
+	 * 按加权轮询 + 被动健康选择下一个 (upstream, key)。
+	 * 优先健康端点；全部不可用（或健康端点都无可用 key）时退回退避最短的端点做尽力重试，
+	 * 以保留旧单上游配置在 5xx 时继续轮换 key 的行为。
+	 */
+	acquireRoute(exclude: Set<string> = new Set()): { key: KeyState; upstream: UpstreamConfig } | null {
+		const now = this.now();
+		const healthy: UpstreamConfig[] = [];
+		const degraded: UpstreamConfig[] = [];
+		for (const u of this.upstreams) {
+			if (isUpstreamAvailable(this.upstreamHealth.get(u.name), now)) healthy.push(u);
+			else degraded.push(u);
+		}
+		if (healthy.length) {
+			const slots = weightedSlots(healthy);
+			const start = this.rrCounter % slots.length;
+			this.rrCounter += 1;
+			const seen = new Set<string>();
+			for (let i = 0; i < slots.length; i++) {
+				const u = slots[(start + i) % slots.length];
+				if (seen.has(u.name)) continue;
+				seen.add(u.name);
+				const k = this.pickKeyForUpstream(u, now, exclude);
+				if (k) return { key: k, upstream: u };
+			}
+		}
+		degraded.sort((a, b) => {
+			const ua = this.upstreamHealth.get(a.name)?.unavailableUntil ?? 0;
+			const ub = this.upstreamHealth.get(b.name)?.unavailableUntil ?? 0;
+			return ua - ub;
+		});
+		for (const u of degraded) {
+			const k = this.pickKeyForUpstream(u, now, exclude);
+			if (k) return { key: k, upstream: u };
+		}
+		return null;
+	}
+
+	markUpstreamFailure(upstream: UpstreamConfig, error = ""): void {
+		const now = this.now();
+		const prev = this.upstreamHealth.get(upstream.name);
+		const wasAvailable = isUpstreamAvailable(prev, now);
+		const next = markUpstreamFailure(prev, now, error);
+		this.upstreamHealth.set(upstream.name, next);
+		if (wasAvailable) {
+			console.log(
+				`[pool-gate] upstream=${upstream.name} marked unavailable backoff=${Math.round(
+					Math.max(0, next.unavailableUntil - now) / 1000,
+				)}s error=${error || "upstream"}`,
+			);
+		}
+	}
+
+	markUpstreamSuccess(upstream: UpstreamConfig): void {
+		const now = this.now();
+		const prev = this.upstreamHealth.get(upstream.name);
+		if (prev && (!prev.healthy || prev.failCount > 0 || !isUpstreamAvailable(prev, now))) {
+			console.log(`[pool-gate] upstream=${upstream.name} recovered`);
+		}
+		this.upstreamHealth.set(upstream.name, markUpstreamSuccess(prev));
+	}
+
+	upstreamState(name: string): UpstreamHealth {
+		return this.upstreamHealth.get(name) ?? initialUpstreamHealth();
 	}
 
 	classifyResponse(status: number, bodyText: string): string {

@@ -122,6 +122,7 @@ interface UpstreamResponse {
 
 function sendUpstream(
 	cfg: Pool["cfg"],
+	upstreamUrl: string,
 	method: string,
 	upstreamPath: string,
 	body: Buffer,
@@ -129,7 +130,7 @@ function sendUpstream(
 	key: string,
 ): Promise<UpstreamResponse> {
 	return new Promise((resolve, reject) => {
-		const up = upstreamParts(cfg);
+		const up = upstreamParts({ url: upstreamUrl });
 		const mod = up.scheme === "https" ? https : http;
 		const hdrs = { ...headers, Authorization: `Bearer ${key}`, "Content-Length": String(body.length) };
 		const creq = mod.request(
@@ -176,8 +177,6 @@ async function proxy(
 	body: Buffer,
 ): Promise<void> {
 	const cfg = pool.cfg;
-	const up = upstreamParts(cfg);
-	const upstreamPath = up.prefix + path.slice("/v1".length);
 	const baseHeaders: Record<string, string> = {};
 	for (const [k, v] of Object.entries(req.headers)) {
 		const lk = k.toLowerCase();
@@ -198,13 +197,25 @@ async function proxy(
 
 	while (attempts < maxAttempts) {
 		attempts += 1;
-		const k = pool.acquireKey(excluded);
-		if (!k) break;
+		const route = pool.acquireRoute(excluded);
+		if (!route) break;
+		const { key: k, upstream } = route;
+		const upParts = upstreamParts({ url: upstream.url });
+		const upstreamPath = upParts.prefix + path.slice("/v1".length);
 		try {
-			const upRes = await sendUpstream(cfg, req.method || "POST", upstreamPath, body, baseHeaders, k.value);
+			const upRes = await sendUpstream(
+				cfg,
+				upstream.url,
+				req.method || "POST",
+				upstreamPath,
+				body,
+				baseHeaders,
+				k.value,
+			);
 			const status = upRes.status;
+			if (status < 500) pool.markUpstreamSuccess(upstream);
 			if (status >= 200 && status < 300) {
-				console.log(`[pool-gate] key=${k.name} status=${status} action=serve path=${path}`);
+				console.log(`[pool-gate] upstream=${upstream.name} key=${k.name} status=${status} action=serve path=${path}`);
 				pool.releaseKey(k, true);
 				streamSuccess(res, upRes);
 				return;
@@ -218,7 +229,10 @@ async function proxy(
 				sendUpstreamError(res, status, upRes.headers, errBody);
 				return;
 			}
-			console.log(`[pool-gate] key=${k.name} status=${status} kind=${kind} action=rotate path=${path}`);
+			if (status >= 500) pool.markUpstreamFailure(upstream, `HTTP ${status}`);
+			console.log(
+				`[pool-gate] upstream=${upstream.name} key=${k.name} status=${status} kind=${kind} action=rotate path=${path}`,
+			);
 			await pool.noteFailure(k, kind, {
 				retryAfter: Array.isArray(retryAfter) ? retryAfter[0] : retryAfter,
 				body: text,
@@ -230,7 +244,10 @@ async function proxy(
 				pool.releaseKey(k, false);
 				return;
 			}
-			console.log(`[pool-gate] key=${k.name} error=${e?.name || "Error"} action=rotate path=${path}`);
+			pool.markUpstreamFailure(upstream, e?.name || "Error");
+			console.log(
+				`[pool-gate] upstream=${upstream.name} key=${k.name} error=${e?.name || "Error"} action=rotate path=${path}`,
+			);
 			await pool.noteFailure(k, "upstream", { body: "" });
 			last = {
 				status: 502,

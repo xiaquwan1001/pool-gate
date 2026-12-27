@@ -1,0 +1,153 @@
+/**
+ * 多上游端点：配置归一化、加权轮询顺序、被动健康状态纯函数。
+ *
+ * 约束：纯函数部分不读时钟（nowMs 一律注入）、不做 IO；
+ * 状态容器（health map / 轮询计数器）由 src/pool.ts 持有并调用这里的纯函数转移。
+ */
+
+export const DEFAULT_UPSTREAM = "https://api.llm.ustc.edu.cn";
+
+export interface HealthCheckConfig {
+	interval_s?: number;
+	timeout_s?: number;
+}
+
+export interface UpstreamConfig {
+	name: string;
+	url: string;
+	weight?: number;
+	health_check?: HealthCheckConfig;
+}
+
+export interface KeyEntry {
+	name: string;
+	value: string;
+	upstream?: string;
+	group?: string;
+}
+
+export interface UpstreamHealth {
+	healthy: boolean;
+	failCount: number;
+	unavailableUntil: number; // ms epoch；到点后允许半开重试
+	lastError: string;
+}
+
+const MAX_WEIGHT = 1000;
+const MAX_BACKOFF_S = 60;
+
+function positiveNumber(v: unknown): number | undefined {
+	const n = Number(v);
+	return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+function normalizeHealthCheck(raw: unknown): HealthCheckConfig | undefined {
+	if (!raw || typeof raw !== "object") return undefined;
+	const r = raw as Record<string, unknown>;
+	const interval_s = positiveNumber(r.interval_s ?? r.interval_seconds);
+	const timeout_s = positiveNumber(r.timeout_s ?? r.timeout_seconds);
+	if (interval_s == null && timeout_s == null) return undefined;
+	return {
+		...(interval_s != null ? { interval_s } : {}),
+		...(timeout_s != null ? { timeout_s } : {}),
+	};
+}
+
+function normalizeUrl(raw: unknown): string {
+	return String(raw ?? "")
+		.trim()
+		.replace(/\/+$/, "");
+}
+
+/**
+ * 归一化 `upstreams` 配置；缺省时退回旧 `upstream` 单字段（等价单元素 `default` 组）。
+ * 无效/缺失 url 的条目被跳过；重名条目追加序号保证唯一。weight 缺省 1，限制到 1..1000。
+ */
+export function normalizeUpstreams(rawUpstreams: unknown, legacyUpstream?: string): UpstreamConfig[] {
+	const out: UpstreamConfig[] = [];
+	const seen = new Set<string>();
+	const add = (raw: any, idx: number, fallbackName: string) => {
+		const url = normalizeUrl(raw?.url ?? raw?.base_url);
+		if (!url) return;
+		let name = String(raw?.name ?? "").trim() || fallbackName;
+		if (seen.has(name)) name = `${name}-${idx + 1}`;
+		while (seen.has(name)) name = `${name}-x`;
+		seen.add(name);
+		const weightRaw = Number(raw?.weight);
+		const weight = Number.isFinite(weightRaw) && weightRaw > 0
+			? Math.max(1, Math.min(MAX_WEIGHT, Math.round(weightRaw)))
+			: 1;
+		const hc = normalizeHealthCheck(raw?.health_check);
+		out.push({
+			name,
+			url,
+			weight,
+			...(hc ? { health_check: hc } : {}),
+		});
+	};
+
+	if (Array.isArray(rawUpstreams)) {
+		rawUpstreams.forEach((item, idx) => add(item, idx, idx === 0 ? "default" : `upstream-${idx + 1}`));
+	}
+	if (!out.length) {
+		const url = normalizeUrl(legacyUpstream) || DEFAULT_UPSTREAM;
+		out.push({ name: "default", url, weight: 1 });
+	}
+	return out;
+}
+
+/** 未指定 `upstream`/`group` 的 key 落到默认上游：名为 `default` 的条目，否则第一个条目。 */
+export function defaultUpstreamName(upstreams: readonly UpstreamConfig[]): string {
+	return upstreams.find((u) => u.name === "default")?.name ?? upstreams[0]?.name ?? "default";
+}
+
+/** 端点被动健康退避（毫秒）：2,4,8,16,32,60s，封顶 60s。 */
+export function upstreamBackoffMs(failCount: number): number {
+	return Math.min(MAX_BACKOFF_S, 2 * 2 ** Math.min(Math.max(0, failCount), 5)) * 1000;
+}
+
+export function initialUpstreamHealth(): UpstreamHealth {
+	return { healthy: true, failCount: 0, unavailableUntil: 0, lastError: "" };
+}
+
+/** 被动健康判断：未记录过视为可用；标记失败后在退避截止前不可用，到点后半开恢复。 */
+export function isUpstreamAvailable(
+	health: UpstreamHealth | undefined,
+	nowMs: number,
+): boolean {
+	if (!health) return true;
+	return nowMs >= health.unavailableUntil;
+}
+
+/** 记录一次网络错误/5xx：标记不可用并按指数退避设置恢复时间（纯函数，返回新对象）。 */
+export function markUpstreamFailure(
+	prev: UpstreamHealth | undefined,
+	nowMs: number,
+	error = "",
+): UpstreamHealth {
+	const base = prev ?? initialUpstreamHealth();
+	const failCount = base.failCount + 1;
+	return {
+		healthy: false,
+		failCount,
+		unavailableUntil: nowMs + upstreamBackoffMs(failCount - 1),
+		lastError: error,
+	};
+}
+
+/** 端点成功响应（或非 5xx 应用响应）：清零失败计数并恢复可用（纯函数，返回新对象）。 */
+export function markUpstreamSuccess(_prev?: UpstreamHealth): UpstreamHealth {
+	return initialUpstreamHealth();
+}
+
+/** 按 weight 展开的加权轮询槽位（用于从任意起点扫描，weight 已归一化到 1..1000）。 */
+export function weightedSlots(upstreams: readonly UpstreamConfig[]): UpstreamConfig[] {
+	const slots: UpstreamConfig[] = [];
+	for (const u of upstreams) {
+		const w = Number.isFinite(Number(u.weight)) && Number(u.weight) > 0
+			? Math.max(1, Math.min(MAX_WEIGHT, Math.round(Number(u.weight))))
+			: 1;
+		for (let i = 0; i < w; i++) slots.push(u);
+	}
+	return slots;
+}

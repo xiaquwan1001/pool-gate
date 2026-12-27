@@ -94,8 +94,12 @@ async function cmdServe(args: string[]): Promise<number> {
 		}
 	});
 
+	const upstreamDesc =
+		pool.upstreams.length <= 1
+			? pool.upstreams[0]?.url || cfg.upstream
+			: pool.upstreams.map((u) => `${u.name}(${u.weight ?? 1})`).join(",");
 	console.log(
-		`[pool-gate] listening on ${boundHost}:${boundPort} upstream=${cfg.upstream} keys=${pool.enabledCount()}`,
+		`[pool-gate] listening on ${boundHost}:${boundPort} upstreams=${upstreamDesc} keys=${pool.enabledCount()}`,
 	);
 	// 保持进程存活直到收到信号
 	await new Promise<void>(() => {});
@@ -237,8 +241,12 @@ async function cmdKeys(args: string[]): Promise<number> {
 	const action = (args[0] || "list").toLowerCase();
 	if (action === "ls" || action === "list") {
 		const cfg = loadConfig();
-		for (const k of cfg.keys) console.log(`${k.name.padEnd(5)} enabled`);
-		for (const k of cfg.disabledKeys) console.log(`${k.name.padEnd(5)} disabled`);
+		const fmt = (k: { name: string; upstream?: string; group?: string }, state: string) => {
+			const grp = k.upstream ?? k.group;
+			console.log(`${k.name.padEnd(5)} ${state}${grp ? ` group=${grp}` : ""}`);
+		};
+		for (const k of cfg.keys) fmt(k, "enabled");
+		for (const k of cfg.disabledKeys) fmt(k, "disabled");
 		return 0;
 	}
 	if (!["add", "enable", "disable", "rm", "remove", "del"].includes(action)) {

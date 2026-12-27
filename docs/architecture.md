@@ -17,25 +17,28 @@
 | `src/pool.ts` | 每 key 可变状态、`/key/info` 刷新循环、失败状态落盘、信号文件原子写 |
 | `src/server.ts` | `node:http` 反代、SSE 流式透传、失败轮换、429 汇总 |
 | `src/cli.ts` | `serve` / `budget` / `keys` / `signal`、SIGHUP 热重载 |
-| `src/config.ts` | 路径（环境变量覆盖）、原子 JSON 写、`$ENV` 展开 |
-| `src/upstream.ts` | 上游 URL 解析与直连 `/key/info` 拉取（不走系统代理） |
+| `src/config.ts` | 路径（环境变量覆盖）、原子 JSON 写、`$ENV` 展开、配置归一化（兼容旧 `upstream` 与 `upstreams[]`） |
+| `src/upstream.ts` | 目标上游 URL/路径前缀解析与直连 `/key/info` 拉取（不走系统代理） |
+| `src/upstreams.ts` | 多上游配置归一化、`weight` 加权槽位、被动健康退避纯函数（状态容器在 `Pool`） |
 | `bin/` | npm bin 包装器 + TS 擦类型 loader（解决 node_modules 下 `.ts` 被 Node 拒绝的问题） |
 
 ## 数据流
 
 ```
-上游 /key/info ──(每 60s/Pool.refreshAll)──> normalizeInfo(纯)
-                                                 │
-HTTP POST /v1/* ──> Pool.acquireKey ──> policy.pickKey(纯) ──> 上游请求
-                         │                                      │
-                         │                      成功：透传流；失败：classifyResponse(纯)
-                         │                                      │
-                         └──── noteFailure（根据纯计算结果落状态）<┘
-                                                 │
-                                   computeSignal(纯) ──> signal.json / /pool/status
+各目标上游 /key/info ──(每 60s/Pool.refreshAll，按 key 组解析 URL)──> normalizeInfo(纯)
+                                                                    │
+HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选端点 ──> policy.pickKey(纯) 选该组 key ──> 上游请求
+                         │                                                                                │
+                         │                                      成功：透传流；失败：classifyResponse(纯)
+                         │                                                                                │
+                         └──── noteFailure + markUpstreamFailure/Success（根据纯计算结果落状态）<─────────┘
+                                                                    │
+                                                   computeSignal(纯) ──> signal.json / /pool/status
 ```
 
-- `Pool` 的 key 状态（额度桶、冷却、exhausted、inflight、rpm 窗口）在进程内存中维护；12h 桶缓存写 `buckets.json` 用于 24h 估算。
+- `Pool` 的 key 状态（额度桶、冷却、exhausted、inflight、rpm 窗口）、key→上游组映射、端点健康状态在进程内存中维护；12h 桶缓存写 `buckets.json` 用于 24h 估算。
+- 多上游配置：`upstreams: [{ name, url, weight?, health_check? }]`；旧 `upstream` 字段归一化为单元素 `default` 组。key 的 `upstream`/`group` 字段指定所属组，未指定落入默认上游；转发与 `/key/info` 刷新都按目标端点解析 URL。
+- 加权轮询把端点按 `weight` 展开为槽位并按计数器轮转；网络错误/5xx 将该端点标为不可用（指数退避 2/4/8/16/32/60s，到点后半开重试，成功清零）；应用层 4xx 不切换上游。`core.ts` 纯函数仍不感知上游，端点选择与健康转移都在 `upstreams.ts` / `Pool` 层。
 - 信号每次状态变更写 `signal.json`（原子 rename，0644），后台循环每 5s 刷一次；`signal` 子命令优先 HTTP `/pool/status`，失败回退读文件。
 
 ## 纯函数边界
@@ -52,6 +55,12 @@ HTTP POST /v1/* ──> Pool.acquireKey ──> policy.pickKey(纯) ──> 上�
 - `trimRpmTimes` / `rpmBlocked`：60s RPM 窗口判断，不修改入参数组。
 - `computeSignal(keys, lastRefresh, nowMs)`：输出 `pool-signal/1`。
 
+`src/upstreams.ts`（多上游纯函数，`core.ts` 不感知上游）：
+
+- `normalizeUpstreams(rawUpstreams, legacyUpstream)`：归一化 `upstreams[]`（weight 1..1000、去重、可选 health_check），缺省退回旧 `upstream` 单元素 `default` 组。
+- `weightedSlots(upstreams)`：按权重展开加权轮询槽位。
+- `isUpstreamAvailable` / `markUpstreamFailure` / `markUpstreamSuccess` / `upstreamBackoffMs`：被动健康退避（2/4/8/16/32/60s；到点后半开恢复，成功清零）。
+
 ## 失败矩阵
 
 | 上游结果 | 分类 | 状态变化 | 是否换 key |
@@ -60,8 +69,8 @@ HTTP POST /v1/* ──> Pool.acquireKey ──> policy.pickKey(纯) ──> 上�
 | `429` + 预算关键词 | `budget` | 同上 | 是 |
 | `429` + 其他（RPM） | `rpm` | `cooldownUntil = now + clamp(Retry-After||2s, 1..60s)`，`failCount++` | 是 |
 | `401/403` | `auth` | 本进程内 `disabled=true` | 是 |
-| `5xx` / 连接失败/超时 | `upstream` | `cooldownUntil = now + min(30, 2*2^min(failCount,4))s` | 是 |
-| `400/404` 等 | `passthrough` | 不记失败 | 否，原样返回 |
+| `5xx` / 连接失败/超时 | `upstream` | key 冷却 `cooldownUntil = now + min(30, 2*2^min(failCount,4))s`；端点标记不可用并指数退避（2/4/8/16/32/60s） | 是（key 与端点均轮换） |
+| `400/404` 等 | `passthrough` | 不记失败，不标记端点不可用 | 否，原样返回且不切换上游 |
 
 `budget` 的 reset 优先级：已刷新额度桶正在耗尽 → 错误体里出现的 `3h/12h/24h` 对应桶 reset → `h24.reset` → CST 次日零点；最终不早于 `now + 300s`（若前面没有更晚的 reset）。全不可用且符合条件时返回 `429 + Retry-After + x-pool-state`。
 
