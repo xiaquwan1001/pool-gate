@@ -1,0 +1,413 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import {
+	classifyResponse,
+	computeSignal,
+	derive24h,
+	makeKeyState,
+	normalizeInfo,
+	parseBuckets,
+	pickKey,
+	parseIsoMs,
+	SCHEMA,
+} from "../src/core.ts";
+
+// ---------------------------------------------------------------------------
+// 纯函数用例
+// ---------------------------------------------------------------------------
+
+test("classifyResponse matches legacy matrix", () => {
+	assert.equal(classifyResponse(422, "anything"), "budget");
+	assert.equal(classifyResponse(429, "ExceededBudget over 12h"), "budget");
+	assert.equal(classifyResponse(429, "Rate limit exceeded for api_key"), "rpm");
+	assert.equal(classifyResponse(401, ""), "auth");
+	assert.equal(classifyResponse(403, ""), "auth");
+	assert.equal(classifyResponse(400, "context"), "passthrough");
+	assert.equal(classifyResponse(404, ""), "passthrough");
+	assert.equal(classifyResponse(503, ""), "upstream");
+});
+
+test("parseBuckets marks stale windows and normalizes spend", () => {
+	const now = Date.parse("2026-12-27T02:00:00Z");
+	const info = {
+		budget_limits: [
+			{ budget_duration: "3h", max_budget: 10, reset_at: "2026-12-27T12:00:00+08:00" },
+			{ budget_duration: "12h", max_budget: 70, reset_at: "2026-12-26T00:00:00+08:00" },
+		],
+		budget_limits_usage: {
+			"3h": { current_spend: 4.5 },
+			"12h": { current_spend: 70 },
+		},
+	};
+	const buckets = parseBuckets(info, now);
+	assert.equal(buckets["3h"].spend, 4.5);
+	assert.equal(buckets["3h"].stale, false);
+	assert.equal(buckets["12h"].spend, 0);
+	assert.equal(buckets["12h"].rawSpend, 70);
+	assert.equal(buckets["12h"].stale, true);
+});
+
+test("derive24h stitches previous 12h windows within CST day", () => {
+	const now = Date.parse("2026-12-27T02:00:00Z"); // 10:00 CST
+	const buckets = {
+		"12h": {
+			limit: 70,
+			spend: 10,
+			rawSpend: 10,
+			reset: parseIsoMs("2026-12-27T20:00:00+08:00"),
+			stale: false,
+		},
+	};
+	const cache = {
+		// 与当前窗口重叠 CST 当天凌晨
+		"2026-12-27T08:00:00+08:00": 5,
+		// 昨天的窗口不重叠
+		"2026-12-25T08:00:00+08:00": 100,
+	};
+	const total = derive24h(buckets, cache, now);
+	assert.equal(total, 15);
+});
+
+test("normalizeInfo uses max_budget when present, else derived 24h", () => {
+	const now = Date.parse("2026-12-27T02:00:00Z");
+	const info = {
+		budget_limits: [{ budget_duration: "12h", max_budget: 70, reset_at: "2026-12-27T20:00:00+08:00" }],
+		budget_limits_usage: { "12h": { current_spend: 12.5 } },
+		rpm_limit: 20,
+		max_parallel_requests: 10,
+	};
+	const norm = normalizeInfo(info, "k1", {}, now);
+	assert.equal(norm.rpm, 20);
+	assert.equal(norm.parallel, 10);
+	assert.equal(norm.h24.derived, true);
+	assert.equal(norm.h24.limit, null);
+	assert.equal(norm.h24.spend, 12.5);
+	assert.equal(norm.cacheEntry.k1["2026-12-27T20:00:00+08:00"], 12.5);
+});
+
+test("pickKey prefers remaining ratio, then lower inflight, then least recently used", () => {
+	const now = Date.now();
+	const mk = (name, spend, inflight, lastUsed) => {
+		const k = makeKeyState(name, name);
+		k.buckets["3h"] = { limit: 10, spend, reset: now + 3600_000, stale: false };
+		k.inflight = inflight;
+		k.lastUsed = lastUsed;
+		return k;
+	};
+	const a = mk("a", 8, 0, 1); // ratio .2
+	const b = mk("b", 2, 1, 1); // ratio .8, inflight 1
+	const c = mk("c", 2, 0, 5); // ratio .8, inflight 0, more recent
+	const d = mk("d", 2, 0, 2); // ratio .8, inflight 0, older
+	const picked = pickKey([a, b, c, d], now);
+	assert.equal(picked.name, "d");
+
+	const excluded = pickKey([a, b, c, d], now, new Set(["d"]));
+	assert.equal(excluded.name, "c");
+
+	const disabled = mk("e", 0, 0, 0);
+	disabled.disabled = true;
+	assert.notEqual(pickKey([disabled], now)?.name, "e");
+});
+
+test("computeSignal covers healthy / exhausted / disabled states", () => {
+	const now = Date.now();
+	const k1 = makeKeyState("k1", "v");
+	k1.buckets["3h"] = { limit: 10, spend: 2, reset: now + 3600_000, stale: false };
+	const k2 = makeKeyState("k2", "v");
+	k2.buckets["3h"] = { limit: 10, spend: 2, reset: now + 3600_000, stale: false };
+	let s = computeSignal([k1, k2], now, now);
+	assert.equal(s.schema, SCHEMA);
+	assert.equal(s.state, "healthy");
+	assert.equal(s.signal.quota.binding, "3h");
+	assert.equal(s.data_sources.enabled, 2);
+
+	k2.buckets["3h"].spend = 10;
+	s = computeSignal([k1, k2], now, now);
+	assert.equal(s.state, "flaky");
+	assert.deepEqual(s.signal.quota.exhausted_keys, ["k2"]);
+
+	k1.buckets["3h"].spend = 10;
+	s = computeSignal([k1, k2], now, now);
+	assert.equal(s.state, "quota_cooldown");
+	assert.equal(s.retry.reason, "quota-reset");
+
+	k1.disabled = true;
+	k2.disabled = true;
+	s = computeSignal([k1, k2], now, now);
+	assert.equal(s.state, "quota_cooldown");
+	assert.equal(s.summary, "all keys disabled");
+
+	s = computeSignal([], now, now);
+	assert.equal(s.state, "unknown");
+	assert.equal(s.confidence, "degraded");
+});
+
+// ---------------------------------------------------------------------------
+// 网关 e2e（假上游）
+// ---------------------------------------------------------------------------
+
+class FakeUpstream {
+	constructor() {
+		this.calls = [];
+		this.mode = "budget_then_ok";
+		this.server = http.createServer((req, res) => this.handle(req, res));
+	}
+	start() {
+		return new Promise((resolve) => {
+			this.server.listen(0, "127.0.0.1", () => {
+				this.port = this.server.address().port;
+				resolve(this.port);
+			});
+		});
+	}
+	keySpend(key) {
+		return key.endsWith("k1value") ? 70.0 : 10.0;
+	}
+	chatCalls() {
+		return this.calls.filter((c) => c[0] === "chat");
+	}
+	handle(req, res) {
+		if (req.method === "GET" && req.url.startsWith("/key/info")) {
+			const key = (req.headers.authorization || "").replace("Bearer ", "");
+			this.calls.push(["keyinfo", key, null]);
+			const info = {
+				budget_limits: [
+					{
+						budget_duration: "12h",
+						max_budget: 70.0,
+						reset_at: "2030-01-01T00:00:00+08:00",
+					},
+				],
+				budget_limits_usage: { "12h": { current_spend: this.keySpend(key) } },
+				max_budget: 70.0,
+				spend: this.keySpend(key),
+				budget_reset_at: "2030-01-01T00:00:00+08:00",
+				rpm_limit: 20,
+				max_parallel_requests: 10,
+			};
+			const body = Buffer.from(JSON.stringify({ info }));
+			res.writeHead(200, { "Content-Type": "application/json", "Content-Length": body.length });
+			res.end(body);
+			return;
+		}
+		const chunks = [];
+		req.on("data", (c) => chunks.push(c));
+		req.on("end", () => {
+			const body = Buffer.concat(chunks);
+			const key = (req.headers.authorization || "").replace("Bearer ", "");
+			this.calls.push(["chat", key, body]);
+			const idx = this.chatCalls().length;
+			const mode = this.mode;
+			if (mode === "budget_then_ok" && idx === 1) {
+				this.json(res, 422, {
+					message: "ExceededBudget: Key over 12h budget. Spend=$70.00, Limit=$70.00",
+					type: "budget_exceeded",
+				});
+				return;
+			}
+			if (mode === "passthrough_400") {
+				this.json(res, 400, { error: { message: "context window exceeded" } });
+				return;
+			}
+			if (mode === "sse") {
+				res.writeHead(200, { "Content-Type": "text/event-stream", Connection: "close" });
+				res.write('data: {"delta":"hi"}\n\n');
+				setTimeout(() => {
+					res.end('data: {"done":true}\n\n');
+				}, 30);
+				return;
+			}
+			this.json(res, 200, {
+				id: "cmpl-test",
+				object: "chat.completion",
+				choices: [{ index: 0, message: { role: "assistant", content: "ok" } }],
+			});
+		});
+	}
+	json(res, status, obj) {
+		const body = Buffer.from(JSON.stringify(obj));
+		res.writeHead(status, { "Content-Type": "application/json", "Content-Length": body.length });
+		res.end(body);
+	}
+	stop() {
+		return new Promise((resolve) => this.server.close(() => resolve()));
+	}
+}
+
+class GatewayHarness {
+	constructor(upstreamPort, keys) {
+		const { Pool } = this._mods.pool;
+		const { createGatewayServer } = this._mods.server;
+		this.tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pool-signal-test-"));
+		this.cfgPath = path.join(this.tmp, "keys.json");
+		this.stateDir = path.join(this.tmp, "state");
+		keys = keys || [
+			{ name: "k1", value: "k1value" },
+			{ name: "k2", value: "k2value" },
+		];
+		fs.writeFileSync(
+			this.cfgPath,
+			JSON.stringify({
+				upstream: `http://127.0.0.1:${upstreamPort}`,
+				listen: "127.0.0.1:0",
+				models: ["deepseek-flash"],
+				keys,
+				disabledKeys: [],
+				timeout_s: 5,
+			}),
+		);
+		process.env.POOL_SIGNAL_CONFIG = this.cfgPath;
+		process.env.POOL_SIGNAL_STATE_DIR = this.stateDir;
+		process.env.POOL_SIGNAL_CACHE = path.join(this.tmp, "buckets.json");
+		this.pool = new Pool(this._mods.config.loadConfig());
+		this.gateway = createGatewayServer(this.pool);
+		this.server = this.gateway.server;
+	}
+	async start() {
+		await new Promise((resolve) => this.server.listen(0, "127.0.0.1", resolve));
+		this.port = this.server.address().port;
+		return this;
+	}
+	request(method, reqPath, body, headers = {}) {
+		return new Promise((resolve, reject) => {
+			const data = body !== undefined ? Buffer.from(JSON.stringify(body)) : null;
+			const req = http.request(
+				{
+					hostname: "127.0.0.1",
+					port: this.port,
+					path: reqPath,
+					method,
+					headers: { "Content-Type": "application/json", ...headers },
+				},
+				(res) => {
+					const chunks = [];
+					res.on("data", (c) => chunks.push(c));
+					res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+				},
+			);
+			req.on("error", reject);
+			if (data) req.write(data);
+			req.end();
+		});
+	}
+	async stop() {
+		this.pool.stop();
+		await new Promise((resolve) => this.server.close(resolve));
+		fs.rmSync(this.tmp, { recursive: true, force: true });
+	}
+}
+
+// 延迟加载 src/*.ts（在环境变量设置前不碰 IO）
+GatewayHarness.prototype._mods = {
+	pool: await import("../src/pool.ts"),
+	server: await import("../src/server.ts"),
+	config: await import("../src/config.ts"),
+};
+
+test("budget 422 rotates key and writes pool-signal/1 signal", async () => {
+	const up = new FakeUpstream();
+	await up.start();
+	const g = await new GatewayHarness(up.port).start();
+	try {
+		const r = await g.request("POST", "/v1/chat/completions", {
+			model: "deepseek-flash",
+			messages: [{ role: "user", content: "hi" }],
+		});
+		assert.equal(r.status, 200);
+		assert.equal(JSON.parse(r.body.toString()).choices[0].message.content, "ok");
+		const calls = up.chatCalls();
+		assert.equal(calls.length, 2);
+		assert.notEqual(calls[0][1], calls[1][1]);
+		const sigPath = path.join(process.env.POOL_SIGNAL_STATE_DIR, "signal.json");
+		const payload = JSON.parse(fs.readFileSync(sigPath, "utf8"));
+		assert.equal(payload.schema, "pool-signal/1");
+		assert.ok(payload.signal.quota.exhausted_keys.length > 0);
+	} finally {
+		await g.stop();
+		await up.stop();
+	}
+});
+
+test("400 passthrough does not rotate", async () => {
+	const up = new FakeUpstream();
+	up.mode = "passthrough_400";
+	await up.start();
+	const g = await new GatewayHarness(up.port).start();
+	try {
+		const r = await g.request("POST", "/v1/chat/completions", {
+			model: "deepseek-flash",
+			messages: [{ role: "user", content: "hi" }],
+		});
+		assert.equal(r.status, 400);
+		assert.match(r.body.toString(), /context window exceeded/);
+		assert.equal(up.chatCalls().length, 1);
+	} finally {
+		await g.stop();
+		await up.stop();
+	}
+});
+
+test("all exhausted returns 429 + Retry-After + x-pool-state", async () => {
+	const up = new FakeUpstream();
+	await up.start();
+	const g = await new GatewayHarness(up.port, [{ name: "k1", value: "k1value" }]).start();
+	try {
+		await g.pool.refreshAll();
+		const r = await g.request("POST", "/v1/chat/completions", {
+			model: "deepseek-flash",
+			messages: [{ role: "user", content: "hi" }],
+		});
+		assert.equal(r.status, 429);
+		assert.equal(r.headers["x-pool-state"], "quota_cooldown");
+		assert.ok(Number(r.headers["retry-after"]) >= 1);
+		assert.equal(JSON.parse(r.body.toString()).error.type, "pool_unavailable");
+	} finally {
+		await g.stop();
+		await up.stop();
+	}
+});
+
+test("SSE streaming is passed through", async () => {
+	const up = new FakeUpstream();
+	up.mode = "sse";
+	await up.start();
+	const g = await new GatewayHarness(up.port).start();
+	try {
+		const r = await g.request("POST", "/v1/chat/completions", {
+			model: "deepseek-flash",
+			stream: true,
+			messages: [{ role: "user", content: "hi" }],
+		});
+		assert.equal(r.status, 200);
+		const text = r.body.toString();
+		assert.match(text, /"delta":"hi"/);
+		assert.match(text, /"done":true/);
+	} finally {
+		await g.stop();
+		await up.stop();
+	}
+});
+
+test("models and healthz endpoints", async () => {
+	const up = new FakeUpstream();
+	await up.start();
+	const g = await new GatewayHarness(up.port).start();
+	try {
+		const models = await g.request("GET", "/v1/models");
+		assert.equal(models.status, 200);
+		assert.equal(JSON.parse(models.body.toString()).data[0].id, "deepseek-flash");
+		const health = await g.request("GET", "/healthz");
+		assert.equal(health.status, 200);
+		assert.equal(JSON.parse(health.body.toString()).ok, true);
+		const status = await g.request("GET", "/pool/status");
+		assert.equal(JSON.parse(status.body.toString()).schema, "pool-signal/1");
+	} finally {
+		await g.stop();
+		await up.stop();
+	}
+});

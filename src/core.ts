@@ -1,0 +1,586 @@
+/**
+ * 纯函数内核：解析 / 分类 / 选 key / 状态聚合 / 信号生成。
+ *
+ * 约束：不读时钟（now 一律传 ms epoch）、不读文件、不发网络、不打印。
+ * 所有 IO（配置、探测、落盘、HTTP）在 src/pool.ts、src/server.ts、src/config.ts。
+ */
+
+export const SCHEMA = "pool-signal/1" as const;
+export const CST_OFFSET_MS = 8 * 3600 * 1000;
+export const STATES = [
+	"healthy",
+	"flaky",
+	"rpm_throttled",
+	"quota_cooldown",
+	"upstream_blocked",
+	"unknown",
+] as const;
+export type SignalState = (typeof STATES)[number];
+
+export type FailureKind = "budget" | "rpm" | "auth" | "upstream" | "passthrough";
+
+export interface Bucket {
+	limit: number | null;
+	spend: number | null;
+	rawSpend?: number | null;
+	reset: number | null; // ms epoch
+	stale: boolean;
+	derived?: boolean;
+}
+
+export interface KeyInfo {
+	buckets: Record<string, Bucket>;
+	h24: Bucket;
+	rpm: number | null;
+	parallel: number | null;
+}
+
+export interface NormalizedInfo extends KeyInfo {
+	cacheEntry: Record<string, Record<string, number>>;
+}
+
+export interface KeyState {
+	name: string;
+	value: string;
+	disabled: boolean;
+	buckets: Record<string, Bucket>;
+	h24: Bucket;
+	rpmLimit: number | null;
+	maxParallel: number | null;
+	cooldownUntil: number;
+	exhaustedUntil: number;
+	failCount: number;
+	rpmTimes: number[];
+	inflight: number;
+	lastUsed: number;
+	lastStatus: string;
+	lastError: string;
+	infoError: string;
+	infoUpdated: number;
+}
+
+export interface PoolConfig {
+	upstream: string;
+	listen: string;
+	models: string[];
+	keys: Array<{ name: string; value: string }>;
+	disabledKeys: Array<{ name: string; value: string }>;
+	max_attempts?: number;
+	timeout_s?: number;
+}
+
+export const BUDGET_RE =
+	/budget_exceeded|ExceededBudget|Budget has been exceeded|over budget|pool out of budget|Spend=.*Limit|Current cost.*Max budget|超过预算|额度/i;
+export const RPM_RE = /per-key rate limit|rate limit exceeded|too many requests|\brpm\b/i;
+
+export const HOP_HEADERS = new Set([
+	"connection",
+	"keep-alive",
+	"proxy-authenticate",
+	"proxy-authorization",
+	"te",
+	"trailers",
+	"transfer-encoding",
+	"upgrade",
+	"host",
+	"content-length",
+]);
+
+export function parseIsoMs(s: unknown): number | null {
+	if (typeof s !== "string" || !s) return null;
+	const ms = Date.parse(s);
+	return Number.isFinite(ms) ? ms : null;
+}
+
+export function isoFromMs(ms: number | null): string | null {
+	if (ms == null) return null;
+	// 与旧 Python 端 / 上游口径一致：CST (+08:00) 秒级 ISO，无毫秒、无 Z。
+	return `${new Date(ms + CST_OFFSET_MS).toISOString().slice(0, 19)}+08:00`;
+}
+
+// ---------------------------------------------------------------------------
+// /key/info 解析与额度计算
+// ---------------------------------------------------------------------------
+
+export function parseBuckets(info: any, nowMs: number): Record<string, Bucket> {
+	const usage = info?.budget_limits_usage ?? {};
+	const out: Record<string, Bucket> = {};
+	for (const lim of info?.budget_limits ?? []) {
+		const dur = lim?.budget_duration;
+		if (!dur) continue;
+		const resetMs = parseIsoMs(lim.reset_at);
+		const stale = resetMs != null && resetMs <= nowMs;
+		const u = usage[dur] ?? {};
+		const spend = u.current_spend ?? null;
+		out[dur] = {
+			limit: lim.max_budget ?? null,
+			spend: stale ? 0.0 : spend,
+			rawSpend: spend,
+			reset: resetMs,
+			stale,
+		};
+	}
+	return out;
+}
+
+/** 合并 12h 桶缓存（纯函数，返回新 cache）；cache 形状与旧版 buckets.json 一致。 */
+export function mergeBucketCache(
+	cache: Record<string, Record<string, number>>,
+	name: string,
+	buckets: Record<string, Bucket>,
+	nowMs: number,
+): Record<string, Record<string, number>> {
+	const next: Record<string, Record<string, number>> = { ...cache };
+	// 先按时刻去重（同一 reset 可能同时存在 +08:00 / +00:00 两种写法），保留最大值。
+	const byMs = new Map<number, { iso: string; spend: number }>();
+	for (const [endIso, spend] of Object.entries(next[name] ?? {})) {
+		const ms = parseIsoMs(endIso);
+		if (ms == null) continue;
+		const prev = byMs.get(ms);
+		byMs.set(ms, { iso: prev?.iso ?? endIso, spend: Math.max(prev?.spend ?? 0, Number(spend)) });
+	}
+	const b = buckets["12h"];
+	if (b && b.reset != null && b.rawSpend != null) {
+		const endIso = isoFromMs(b.reset)!;
+		const prev = byMs.get(b.reset);
+		byMs.set(b.reset, { iso: endIso, spend: Math.max(prev?.spend ?? 0, Number(b.rawSpend)) });
+	}
+	const cutoff = nowMs - 2 * 86400 * 1000;
+	const cur: Record<string, number> = {};
+	for (const [ms, v] of byMs) {
+		if (ms < cutoff) continue;
+		cur[v.iso] = v.spend;
+	}
+	next[name] = cur;
+	return next;
+}
+
+export function derive24h(
+	buckets: Record<string, Bucket>,
+	cacheEntry: Record<string, number> | undefined,
+	nowMs: number,
+): number | null {
+	const shifted = new Date(nowMs + CST_OFFSET_MS);
+	const dayStart =
+		Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate()) - CST_OFFSET_MS;
+	const dayEnd = dayStart + 86400 * 1000;
+	let total = 0;
+	let haveAny = false;
+	const add = (endMs: number | null, spend: unknown) => {
+		if (endMs == null || spend == null) return;
+		const start = endMs - 12 * 3600 * 1000;
+		if (endMs <= dayStart || start >= dayEnd) return;
+		total += Number(spend);
+		haveAny = true;
+	};
+	const cur12 = buckets["12h"];
+	const curEnd = cur12?.reset ?? null;
+	const byMs = new Map<number, number>();
+	for (const [endIso, spend] of Object.entries(cacheEntry ?? {})) {
+		const endMs = parseIsoMs(endIso);
+		if (endMs == null) continue;
+		byMs.set(endMs, Math.max(byMs.get(endMs) ?? 0, Number(spend)));
+	}
+	for (const [endMs, spend] of byMs) {
+		if (curEnd != null && endMs === curEnd) continue;
+		add(endMs, spend);
+	}
+	if (cur12?.spend != null && cur12?.reset != null) add(cur12.reset, cur12.spend);
+	return haveAny ? total : null;
+}
+
+export function normalizeInfo(
+	info: any,
+	name: string,
+	cache: Record<string, Record<string, number>>,
+	nowMs: number,
+): NormalizedInfo {
+	const buckets = parseBuckets(info, nowMs);
+	const nextCache = mergeBucketCache(cache, name, buckets, nowMs);
+	const cacheEntry = nextCache[name] ?? {};
+	const maxBudget = info?.max_budget ?? null;
+	const spend24 = info?.spend ?? null;
+	const reset24 = parseIsoMs(info?.budget_reset_at);
+	const stale24 = Boolean(reset24 != null && reset24 <= nowMs);
+	const h24: Bucket =
+		maxBudget == null
+			? {
+					limit: null,
+					spend: derive24h(buckets, cacheEntry, nowMs),
+					reset: reset24,
+					derived: true,
+					stale: stale24,
+				}
+			: {
+					limit: maxBudget,
+					spend: stale24 ? 0.0 : spend24,
+					rawSpend: spend24,
+					reset: reset24,
+					stale: stale24,
+				};
+	return {
+		buckets,
+		h24,
+		rpm: info?.rpm_limit ?? null,
+		parallel: info?.max_parallel_requests ?? null,
+		cacheEntry: nextCache,
+	};
+}
+
+// ---------------------------------------------------------------------------
+// Key 状态：纯查询
+// ---------------------------------------------------------------------------
+
+export function budgetExhaustedUntil(k: KeyState, nowMs: number): number {
+	const resets: number[] = [];
+	for (const dur of ["3h", "12h", "24h"]) {
+		let b: Bucket | undefined;
+		if (dur === "24h") {
+			if (k.h24?.limit == null) continue;
+			b = k.h24;
+		} else {
+			b = k.buckets?.[dur];
+			if (!b) continue;
+		}
+		const lim = b.limit;
+		const spend = b.spend;
+		if (lim && lim > 0 && spend != null && spend >= lim) {
+			if (b.reset != null) {
+				if (b.reset > nowMs) resets.push(b.reset);
+			} else {
+				resets.push(nowMs + 300 * 1000);
+			}
+		}
+	}
+	return resets.length ? Math.max(...resets) : 0;
+}
+
+export function rpmBlocked(k: KeyState, nowMs: number): boolean {
+	while (k.rpmTimes.length && nowMs - k.rpmTimes[0] >= 60_000) k.rpmTimes.shift();
+	return k.rpmLimit != null && k.rpmTimes.length >= k.rpmLimit;
+}
+
+export function blockReason(k: KeyState, nowMs: number): string | null {
+	if (k.disabled) return "disabled";
+	if (k.exhaustedUntil > nowMs) return "exhausted";
+	if (budgetExhaustedUntil(k, nowMs) > nowMs) return "budget";
+	if (k.cooldownUntil > nowMs) return "cooldown";
+	if (rpmBlocked(k, nowMs)) return "rpm";
+	if (k.maxParallel != null && k.inflight >= k.maxParallel) return "parallel";
+	return null;
+}
+
+export function remainingRatio(k: KeyState): number {
+	const ratios: number[] = [];
+	for (const dur of ["3h", "12h"]) {
+		const b = k.buckets?.[dur];
+		const lim = b?.limit;
+		const spend = b?.spend;
+		if (lim && lim > 0) ratios.push(Math.max(0, Math.min(1, (lim - (spend ?? 0)) / lim)));
+	}
+	if (k.h24?.limit) {
+		const lim = k.h24.limit;
+		ratios.push(Math.max(0, Math.min(1, (lim - (k.h24.spend ?? 0)) / lim)));
+	}
+	return ratios.length ? Math.min(...ratios) : 1;
+}
+
+export function resetAtEpoch(k: KeyState): number | null {
+	const eps: number[] = [];
+	for (const b of [...Object.values(k.buckets ?? {}), k.h24]) {
+		const r = b?.reset;
+		if (r != null) eps.push(r);
+	}
+	return eps.length ? Math.min(...eps) : null;
+}
+
+/** 选 key：可用者中剩余比例最大，平手 inflight 最小、最久未用；全不可用返回 null。 */
+export function pickKey(
+	keys: Iterable<KeyState>,
+	nowMs: number,
+	exclude: Set<string> = new Set(),
+): KeyState | null {
+	const candidates: KeyState[] = [];
+	for (const k of keys) {
+		if (exclude.has(k.name)) continue;
+		if (blockReason(k, nowMs) !== null) continue;
+		candidates.push(k);
+	}
+	if (!candidates.length) return null;
+	candidates.sort((a, b) => {
+		const ra = remainingRatio(a);
+		const rb = remainingRatio(b);
+		if (ra !== rb) return ra - rb;
+		if (a.inflight !== b.inflight) return b.inflight - a.inflight;
+		return b.lastUsed - a.lastUsed;
+	});
+	return candidates[candidates.length - 1];
+}
+
+export function nextRetryAfter(
+	keys: Iterable<KeyState>,
+	nowMs: number,
+	includeQuota = true,
+): number {
+	const waits: number[] = [];
+	for (const k of keys) {
+		if (k.disabled) continue;
+		const eps = [k.cooldownUntil];
+		if (includeQuota) eps.push(k.exhaustedUntil, budgetExhaustedUntil(k, nowMs));
+		for (const ep of eps) {
+			if (ep && ep > nowMs) waits.push(ep - nowMs);
+		}
+		if (rpmBlocked(k, nowMs)) waits.push(5000);
+	}
+	if (!waits.length) return 5;
+	return Math.max(1, Math.round(Math.min(...waits) / 1000));
+}
+
+// ---------------------------------------------------------------------------
+// 失败分类
+// ---------------------------------------------------------------------------
+
+export function classifyResponse(status: number, bodyText: string): FailureKind {
+	if (status === 401 || status === 403) return "auth";
+	if (status === 422) return "budget";
+	if (status === 429) {
+		if (BUDGET_RE.test(bodyText ?? "")) return "budget";
+		return "rpm";
+	}
+	if (status >= 500) return "upstream";
+	return "passthrough";
+}
+
+// ---------------------------------------------------------------------------
+// 信号聚合（pool-signal/1，与旧版网关输出字段一致）
+// ---------------------------------------------------------------------------
+
+export function computeSignal(
+	keys: Iterable<KeyState>,
+	lastRefresh: number,
+	nowMs: number,
+): Record<string, any> {
+	const states = [...keys];
+	const inf = states.filter((k) => !k.disabled);
+	const exhaustedKeys: string[] = [];
+	const coolingKeys: Record<string, number> = {};
+	const rpmSatKeys: string[] = [];
+	let availableKeys = 0;
+	let degradedUpstream = false;
+	let inflight = 0;
+	for (const k of inf) {
+		const reason = blockReason(k, nowMs);
+		inflight += k.inflight;
+		if (
+			reason === "budget" ||
+			reason === "exhausted" ||
+			budgetExhaustedUntil(k, nowMs) > nowMs ||
+			k.exhaustedUntil > nowMs
+		) {
+			exhaustedKeys.push(k.name);
+		}
+		if (reason === "rpm") rpmSatKeys.push(k.name);
+		if (reason === "cooldown") {
+			coolingKeys[k.name] = Math.round(Math.max(0, k.cooldownUntil - nowMs) / 100) / 10;
+			if (k.lastError === "upstream") degradedUpstream = true;
+		}
+		if (reason === null) availableKeys += 1;
+	}
+
+	const poolPct: Record<string, number | null> = {};
+	let binding = "none";
+	let bestPct = -1;
+	for (const dur of ["3h", "12h", "24h"]) {
+		let sumSpend = 0;
+		let sumLimit = 0;
+		for (const k of inf) {
+			const b = dur === "24h" ? k.h24 : k.buckets?.[dur];
+			const lim = b?.limit;
+			const spend = b?.spend;
+			if (lim && lim > 0 && spend != null) {
+				sumLimit += Number(lim);
+				sumSpend += Number(spend);
+			}
+		}
+		if (sumLimit > 0) {
+			const pct = Math.round((1000 * sumSpend) / sumLimit) / 10;
+			poolPct[dur] = pct;
+			if (pct > bestPct) {
+				bestPct = pct;
+				binding = dur;
+			}
+		} else {
+			poolPct[dur] = null;
+		}
+	}
+
+	const nextResets: number[] = [];
+	for (const k of inf) {
+		const ep = resetAtEpoch(k);
+		if (ep != null) nextResets.push(ep);
+	}
+	const nextResetEpoch = nextResets.length ? Math.min(...nextResets) : null;
+	const nextResetIn =
+		nextResetEpoch != null ? Math.max(0, Math.round((nextResetEpoch - nowMs) / 1000)) : null;
+	const nowS = nowMs / 1000;
+
+	let state: SignalState;
+	let severity: string;
+	let confidence: string;
+	let summary: string;
+	let retry: Record<string, any>;
+	if (!states.length) {
+		state = "unknown";
+		severity = "warn";
+		confidence = "degraded";
+		summary = "no keys configured";
+		retry = { meaningful: true, after_s: 0, until: null, until_in_s: null, reason: "no-keys" };
+	} else if (!inf.length) {
+		state = "quota_cooldown";
+		severity = "critical";
+		confidence = "authoritative";
+		summary = "all keys disabled";
+		retry = {
+			meaningful: false,
+			after_s: 0,
+			until: nextResetEpoch != null ? Math.floor(nextResetEpoch / 1000) : null,
+			until_in_s: nextResetIn,
+			reason: "no-keys",
+		};
+	} else if (exhaustedKeys.length >= inf.length) {
+		state = "quota_cooldown";
+		severity = "critical";
+		confidence = "authoritative";
+		summary = `all keys out of budget (${exhaustedKeys.length}/${inf.length}); next reset in ${nextResetIn}s`;
+		retry = {
+			meaningful: false,
+			after_s: 0,
+			until: nextResetEpoch != null ? Math.floor(nextResetEpoch / 1000) : null,
+			until_in_s: nextResetIn,
+			reason: "quota-reset",
+		};
+	} else if (availableKeys === 0 && rpmSatKeys.length >= inf.length) {
+		state = "rpm_throttled";
+		severity = "warn";
+		confidence = "authoritative";
+		const after = nextRetryAfter(inf, nowMs, false);
+		summary = `per-key rate limit: all ${inf.length} keys at rpm ceiling`;
+		retry = { meaningful: true, after_s: after, until: null, until_in_s: null, reason: "rpm" };
+	} else if (availableKeys === 0 && degradedUpstream) {
+		state = "upstream_blocked";
+		severity = "error";
+		confidence = "authoritative";
+		const after = nextRetryAfter(inf, nowMs, false);
+		summary = "all keys cooling after upstream errors";
+		retry = { meaningful: true, after_s: after, until: null, until_in_s: null, reason: "upstream" };
+	} else if (availableKeys < inf.length) {
+		state = "flaky";
+		severity = "warn";
+		confidence = "authoritative";
+		summary = `${availableKeys}/${inf.length} keys available; some cooling/exhausted`;
+		retry = { meaningful: true, after_s: 0, until: null, until_in_s: null, reason: "flaky" };
+	} else {
+		state = "healthy";
+		severity = "info";
+		confidence = "authoritative";
+		summary = `${availableKeys}/${inf.length} keys available; binding=${binding}`;
+		retry = { meaningful: true, after_s: 0, until: null, until_in_s: null, reason: "none" };
+	}
+
+	return {
+		schema: SCHEMA,
+		ts: Math.floor(nowS),
+		state,
+		severity,
+		confidence,
+		summary,
+		retry,
+		signal: {
+			quota: {
+				binding,
+				pool_pct: poolPct,
+				exhausted_keys: exhaustedKeys,
+				cooling_keys: coolingKeys,
+				next_reset_in_s: nextResetIn,
+			},
+			rpm: {
+				limit: null,
+				window_s: 60,
+				saturated: state === "rpm_throttled",
+				saturated_keys: rpmSatKeys,
+				available_keys: availableKeys,
+			},
+			upstream: {
+				groups: {},
+				degraded_groups: degradedUpstream ? ["default"] : [],
+				inflight,
+			},
+		},
+		data_sources: {
+			keys: states.length,
+			enabled: inf.length,
+			last_refresh_age_s:
+				lastRefresh > 0 ? Math.round(Math.max(0, nowMs - lastRefresh) / 100) / 10 : null,
+		},
+		keys: states.map((k) => ({
+			name: k.name,
+			state: blockReason(k, nowMs) ?? "ok",
+			disabled: k.disabled,
+			cooldown_until: k.cooldownUntil > nowMs ? Math.floor(k.cooldownUntil / 1000) : null,
+			exhausted_until: k.exhaustedUntil > nowMs ? Math.floor(k.exhaustedUntil / 1000) : null,
+			inflight: k.inflight,
+			last_error: k.lastError || null,
+			info_error: k.infoError || null,
+			buckets: Object.fromEntries(
+				[...Object.entries(k.buckets ?? {}), ["24h", k.h24] as const]
+					.filter(([, b]) => b)
+					.map(([dur, b]) => [
+						dur,
+						{
+							spend: b.spend,
+							limit: b.limit,
+							reset: isoFromMs(b.reset),
+						},
+					]),
+			),
+		})),
+	};
+}
+
+// ---------------------------------------------------------------------------
+// Key 状态构造与转移（纯操作：给定对象直接更新，测试可克隆后验证）
+// ---------------------------------------------------------------------------
+
+export function makeKeyState(name: string, value: string, disabled = false): KeyState {
+	return {
+		name,
+		value,
+		disabled,
+		buckets: {},
+		h24: { limit: null, spend: null, reset: null, stale: false },
+		rpmLimit: null,
+		maxParallel: null,
+		cooldownUntil: 0,
+		exhaustedUntil: 0,
+		failCount: 0,
+		rpmTimes: [],
+		inflight: 0,
+		lastUsed: 0,
+		lastStatus: "unknown",
+		lastError: "",
+		infoError: "",
+		infoUpdated: 0,
+	};
+}
+
+export function applyInfo(k: KeyState, norm: KeyInfo, nowMs: number): void {
+	k.buckets = norm.buckets;
+	k.h24 = norm.h24;
+	k.rpmLimit = norm.rpm;
+	k.maxParallel = norm.parallel;
+	k.infoError = "";
+	k.infoUpdated = nowMs;
+	if (k.lastStatus === "" || k.lastStatus === "unknown" || k.lastStatus === "error") {
+		k.lastStatus = "ok";
+	}
+}

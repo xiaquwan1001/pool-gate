@@ -1,0 +1,56 @@
+{
+  "name": "pool-signal",
+  "version": "0.1.0",
+  "description": "Lightweight local model-pool gateway: OpenAI-compatible reverse proxy that schedules API keys by upstream quota/rate-limit state, plus a pure-function core and the pool-signal/1 signal contract. Zero runtime dependencies.",
+  "keywords": [
+    "ai-gateway",
+    "llm",
+    "openai-compatible",
+    "reverse-proxy",
+    "quota",
+    "rate-limit",
+    "api-key-pool",
+    "load-balancing"
+  ],
+  "type": "module",
+  "license": "MIT",
+  "author": "Qianhui Xu",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "bin": {
+    "pool-signal": "bin/pool-signal.mjs"
+  },
+  "exports": {
+    ".": "./src/core.ts",
+    "./config": "./src/config.ts",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "bin",
+    "src",
+    "systemd",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --test --test-concurrency=1 'test/*.test.mjs'",
+    "check": "node --input-type=module -e \"await import('./src/core.ts'); await import('./src/cli.ts'); console.log('import smoke ok')\"",
+    "validate": "npm test && npm run check && npm run typecheck",
+    "pack:dry": "npm pack --dry-run"
+  },
+  "devDependencies": {
+    "@types/node": "^22.16.0",
+    "typescript": "^5.8.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xiaquwan1001/pool-signal.git"
+  },
+  "homepage": "https://github.com/xiaquwan1001/pool-signal#readme",
+  "bugs": {
+    "url": "https://github.com/xiaquwan1001/pool-signal/issues"
+  }
+}
