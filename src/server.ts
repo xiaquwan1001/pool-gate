@@ -1,15 +1,96 @@
 import http from "node:http";
 import https from "node:https";
 
-import { HOP_HEADERS } from "./core.ts";
+import type { Readable } from "node:stream";
+
+import { HOP_HEADERS, type KeyState } from "./core.ts";
 import { upstreamParts } from "./upstream.ts";
-import type { Pool } from "./pool.ts";
+import type { UpstreamConfig } from "./upstreams.ts";
 
 export interface GatewayServer {
 	server: http.Server;
 	host: string;
 	port: number;
 	close(): Promise<void>;
+}
+
+/**
+ * server.ts 只依赖 Pool 的窄接口，不直接触碰 key 表、上游健康表等内部字段。
+ * `acquireKey` / `noteFailure` / `computeSignal` 是核心调度面；其余方法用于多上游转发。
+ */
+export interface GatewayPool {
+	readonly cfg: {
+		models?: string[];
+		timeout_s?: number;
+		max_attempts?: number;
+	};
+	enabledCount(): number;
+	acquireKey(exclude?: Set<string>): KeyState | null;
+	acquireRoute(exclude?: Set<string>): { key: KeyState; upstream: UpstreamConfig } | null;
+	releaseKey(k: KeyState, success?: boolean): void;
+	noteFailure(
+		k: KeyState,
+		kind: string,
+		opts?: { retryAfter?: string | null; body?: string },
+	): Promise<void>;
+	computeSignal(nowMs?: number): Record<string, any>;
+	nextRetryAfter(nowMs?: number, includeQuota?: boolean): number;
+	classifyResponse(status: number, bodyText: string): string;
+	markUpstreamSuccess(upstream: UpstreamConfig): void;
+	markUpstreamFailure(upstream: UpstreamConfig, error?: string): void;
+}
+
+export type RouteHandler = (
+	req: http.IncomingMessage,
+	res: http.ServerResponse,
+	ctx: RequestContext,
+) => void | Promise<void>;
+
+export type MaybePromise<T> = T | Promise<T>;
+
+/** 请求钩子上下文；transformResponse 额外带 key/upstream/status。 */
+export interface RequestContext {
+	method: string;
+	path: string;
+	url: URL;
+	req: http.IncomingMessage;
+	res: http.ServerResponse;
+	body?: Buffer;
+}
+
+export interface ResponseContext extends RequestContext {
+	key?: KeyState;
+	upstream?: UpstreamConfig;
+	status?: number;
+	upstreamHeaders?: http.IncomingHttpHeaders;
+}
+
+export type TransformRequest = (
+	body: Buffer,
+	ctx: RequestContext,
+) => MaybePromise<Buffer | Uint8Array | string | Record<string, any>>;
+
+export type TransformResponse = (
+	stream: Readable,
+	ctx: ResponseContext,
+) => MaybePromise<Readable | void>;
+
+export interface GatewayServerOptions {
+	/**
+	 * 自定义路由：键为 `"METHOD /path"`（如 `"GET /metrics"`），或仅 `"/path"` 匹配任意方法。
+	 * 在 onRequest 之后、内置路由之前匹配；处理器自行响应（可用 `sendJson` 外的标准 res API）。
+	 */
+	routes?: Record<string, RouteHandler>;
+	/** 每个 HTTP 请求进入时调用；返回 false 或已结束响应可短路后续处理。 */
+	onRequest?: (
+		req: http.IncomingMessage,
+		res: http.ServerResponse,
+		ctx: RequestContext,
+	) => MaybePromise<void | boolean>;
+	/** POST /v1/* 读取请求体后、转发前改写请求体；可返回 Buffer/Uint8Array/string/对象。 */
+	transformRequest?: TransformRequest;
+	/** 上游成功响应流透传前改写；返回新可读流（或 undefined 保持原流）。 */
+	transformResponse?: TransformResponse;
 }
 
 function sendJson(
@@ -44,9 +125,12 @@ function copyHeaders(src: http.IncomingHttpHeaders, skipContentLength: boolean):
 	return out;
 }
 
-export function createGatewayServer(pool: Pool): GatewayServer {
+export function createGatewayServer(
+	pool: GatewayPool,
+	options: GatewayServerOptions = {},
+): GatewayServer {
 	const server = http.createServer((req, res) => {
-		handleRequest(pool, req, res).catch((e) => {
+		handleRequest(pool, options, req, res).catch((e) => {
 			console.error(`[pool-gate] request error: ${e?.stack || e}`);
 			if (!res.headersSent) {
 				sendJson(res, 502, { error: { message: "internal gateway error", type: "upstream_error" } });
@@ -66,9 +150,55 @@ export function createGatewayServer(pool: Pool): GatewayServer {
 	};
 }
 
-async function handleRequest(pool: Pool, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+function makeContext(
+	req: http.IncomingMessage,
+	res: http.ServerResponse,
+	url: URL,
+	body?: Buffer,
+): RequestContext {
+	return {
+		method: req.method || "GET",
+		path: url.pathname,
+		url,
+		req,
+		res,
+		...(body !== undefined ? { body } : {}),
+	};
+}
+
+function matchRoute(
+	routes: Record<string, RouteHandler> | undefined,
+	method: string,
+	path: string,
+): RouteHandler | undefined {
+	if (!routes) return undefined;
+	const upper = method.toUpperCase();
+	const exact = routes[`${upper} ${path}`];
+	if (exact) return exact;
+	return routes[path];
+}
+
+async function handleRequest(
+	pool: GatewayPool,
+	options: GatewayServerOptions,
+	req: http.IncomingMessage,
+	res: http.ServerResponse,
+): Promise<void> {
 	const url = new URL(req.url || "/", "http://localhost");
 	const path = url.pathname;
+	const method = (req.method || "GET").toUpperCase();
+	const ctx = makeContext(req, res, url);
+
+	if (options.onRequest) {
+		const cont = await options.onRequest(req, res, ctx);
+		if (cont === false || res.writableEnded) return;
+	}
+
+	const route = matchRoute(options.routes, method, path);
+	if (route) {
+		await route(req, res, ctx);
+		return;
+	}
 
 	if (req.method === "GET") {
 		if (path === "/healthz") {
@@ -96,12 +226,25 @@ async function handleRequest(pool: Pool, req: http.IncomingMessage, res: http.Se
 			sendJson(res, 404, { error: { message: `not found: ${path}`, type: "not_found" } });
 			return;
 		}
-		const body = await readBody(req);
-		await proxy(pool, req, res, path, body);
+		let body = await readBody(req);
+		const bodyCtx = makeContext(req, res, url, body);
+		if (options.transformRequest) {
+			const transformed = await options.transformRequest(body, bodyCtx);
+			body = normalizeRequestBody(transformed);
+			bodyCtx.body = body;
+		}
+		await proxy(pool, options, req, res, url, bodyCtx, body);
 		return;
 	}
 
 	sendJson(res, 404, { error: { message: `not found: ${path}`, type: "not_found" } });
+}
+
+function normalizeRequestBody(body: Buffer | Uint8Array | string | Record<string, any>): Buffer {
+	if (Buffer.isBuffer(body)) return body;
+	if (body instanceof Uint8Array) return Buffer.from(body);
+	if (typeof body === "string") return Buffer.from(body);
+	return Buffer.from(JSON.stringify(body ?? {}), "utf8");
 }
 
 function readBody(req: http.IncomingMessage): Promise<Buffer> {
@@ -121,7 +264,7 @@ interface UpstreamResponse {
 }
 
 function sendUpstream(
-	cfg: Pool["cfg"],
+	cfg: GatewayPool["cfg"],
 	upstreamUrl: string,
 	method: string,
 	upstreamPath: string,
@@ -170,12 +313,15 @@ function readErrorBody(res: http.IncomingMessage, limit = 1024 * 1024): Promise<
 }
 
 async function proxy(
-	pool: Pool,
+	pool: GatewayPool,
+	options: GatewayServerOptions,
 	req: http.IncomingMessage,
 	res: http.ServerResponse,
-	path: string,
+	url: URL,
+	ctx: RequestContext,
 	body: Buffer,
 ): Promise<void> {
+	const path = url.pathname;
 	const cfg = pool.cfg;
 	const baseHeaders: Record<string, string> = {};
 	for (const [k, v] of Object.entries(req.headers)) {
@@ -217,7 +363,24 @@ async function proxy(
 			if (status >= 200 && status < 300) {
 				console.log(`[pool-gate] upstream=${upstream.name} key=${k.name} status=${status} action=serve path=${path}`);
 				pool.releaseKey(k, true);
-				streamSuccess(res, upRes);
+				let outStream: Readable = upRes.res;
+				let transformed = false;
+				if (options.transformResponse) {
+					const rctx: ResponseContext = {
+						...ctx,
+						key: k,
+						upstream,
+						status,
+						upstreamHeaders: upRes.headers,
+						body,
+					};
+					const next = await options.transformResponse(upRes.res, rctx);
+					if (next && next !== upRes.res) {
+						outStream = next;
+						transformed = true;
+					}
+				}
+				streamSuccess(res, upRes, outStream, transformed);
 				return;
 			}
 			const errBody = await readErrorBody(upRes.res);
@@ -293,13 +456,18 @@ async function proxy(
 	);
 }
 
-function streamSuccess(res: http.ServerResponse, upRes: UpstreamResponse): void {
+function streamSuccess(
+	res: http.ServerResponse,
+	upRes: UpstreamResponse,
+	outStream: Readable = upRes.res,
+	transformed = false,
+): void {
 	const headers = copyHeaders(upRes.headers, true);
 	const cl = upRes.headers["content-length"];
-	if (cl) headers["Content-Length"] = Array.isArray(cl) ? cl[0] : cl;
+	if (cl && !transformed) headers["Content-Length"] = Array.isArray(cl) ? cl[0] : cl;
 	res.writeHead(upRes.status, headers);
-	upRes.res.pipe(res);
-	upRes.res.on("error", () => {
+	outStream.pipe(res);
+	outStream.on("error", () => {
 		try {
 			res.destroy();
 		} catch {
@@ -309,6 +477,7 @@ function streamSuccess(res: http.ServerResponse, upRes: UpstreamResponse): void 
 	res.on("close", () => {
 		try {
 			upRes.req.destroy();
+			if (transformed) outStream.destroy();
 		} catch {
 			/* ignore */
 		}

@@ -4,6 +4,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { Transform } from "node:stream";
 
 import {
 	isUpstreamAvailable,
@@ -303,7 +304,7 @@ class FakeUpstream {
 }
 
 class GatewayHarness {
-	constructor(upstreamPort, keys, policy, overrides = {}) {
+	constructor(upstreamPort, keys, policy, overrides = {}, serverOptions = {}) {
 		const { Pool } = this._mods.pool;
 		const { createGatewayServer } = this._mods.server;
 		this.tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pool-gate-test-"));
@@ -329,7 +330,7 @@ class GatewayHarness {
 		process.env.POOL_SIGNAL_STATE_DIR = this.stateDir;
 		process.env.POOL_SIGNAL_CACHE = path.join(this.tmp, "buckets.json");
 		this.pool = new Pool(this._mods.config.loadConfig(), policy ? { policy } : {});
-		this.gateway = createGatewayServer(this.pool);
+		this.gateway = createGatewayServer(this.pool, serverOptions);
 		this.server = this.gateway.server;
 	}
 	async start() {
@@ -779,6 +780,105 @@ test("custom policy overrides scheduling functions without touching the shell", 
 		const payload = JSON.parse(status.body.toString());
 		assert.equal(payload.schema, "custom/1");
 		assert.equal(payload.custom, true);
+	} finally {
+		await g.stop();
+		await up.stop();
+	}
+});
+
+test("custom routes and onRequest hook work alongside built-in routes", async () => {
+	const up = new FakeUpstream();
+	up.mode = "ok";
+	await up.start();
+	const seen = [];
+	const g = await new GatewayHarness(
+		up.port,
+		undefined,
+		undefined,
+		{},
+		{
+			onRequest(req, res, ctx) {
+				seen.push(`${ctx.method} ${ctx.path}`);
+			},
+			routes: {
+				"GET /metrics": (req, res, ctx) => {
+					const body = Buffer.from(JSON.stringify({ route: "metrics", path: ctx.path, method: ctx.method }));
+					res.writeHead(200, { "Content-Type": "application/json", "Content-Length": body.length });
+					res.end(body);
+				},
+				"/custom-echo": (req, res, ctx) => {
+					res.end(`echo:${ctx.path}`);
+				},
+			},
+		},
+	).start();
+	try {
+		const metrics = await g.request("GET", "/metrics");
+		assert.equal(metrics.status, 200);
+		assert.deepEqual(JSON.parse(metrics.body.toString()), {
+			route: "metrics",
+			path: "/metrics",
+			method: "GET",
+		});
+		const echo = await g.request("GET", "/custom-echo");
+		assert.equal(echo.status, 200);
+		assert.equal(echo.body.toString(), "echo:/custom-echo");
+		const health = await g.request("GET", "/healthz");
+		assert.equal(health.status, 200);
+		assert.deepEqual(seen, ["GET /metrics", "GET /custom-echo", "GET /healthz"]);
+	} finally {
+		await g.stop();
+		await up.stop();
+	}
+});
+
+test("transformRequest rewrites one proxied request and transformResponse rewrites response stream", async () => {
+	const up = new FakeUpstream();
+	up.mode = "ok";
+	await up.start();
+	let reqCalls = 0;
+	let resCalls = 0;
+	let resCtx;
+	const g = await new GatewayHarness(
+		up.port,
+		undefined,
+		undefined,
+		{},
+		{
+			transformRequest(body, ctx) {
+				reqCalls += 1;
+				assert.equal(ctx.path, "/v1/chat/completions");
+				const obj = JSON.parse(body.toString());
+				obj.gateway_rewritten = true;
+				return obj;
+			},
+			transformResponse(stream, ctx) {
+				resCalls += 1;
+				resCtx = ctx;
+				const out = new Transform({
+					transform(chunk, _enc, cb) {
+						cb(null, Buffer.from(chunk.toString().replace('"ok"', '"rewritten-by-hook"')));
+					},
+				});
+				stream.pipe(out);
+				return out;
+			},
+		},
+	).start();
+	try {
+		const r = await g.request("POST", "/v1/chat/completions", {
+			model: "deepseek-flash",
+			messages: [{ role: "user", content: "hi" }],
+		});
+		assert.equal(r.status, 200);
+		assert.equal(JSON.parse(r.body.toString()).choices[0].message.content, "rewritten-by-hook");
+		assert.equal(reqCalls, 1);
+		assert.equal(resCalls, 1);
+		const sent = JSON.parse(up.chatCalls()[0][2].toString());
+		assert.equal(sent.gateway_rewritten, true);
+		assert.equal(resCtx.status, 200);
+		assert.equal(resCtx.key.value, up.chatCalls()[0][1]);
+		assert.equal(resCtx.upstream.name, "default");
 	} finally {
 		await g.stop();
 		await up.stop();

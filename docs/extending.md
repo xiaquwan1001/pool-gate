@@ -52,6 +52,75 @@ pool.startBackground();
 
 > 注意：`Pool` 默认从 `configPath()` 读缓存文件；测试里可用 `POOL_SIGNAL_CACHE` / `POOL_SIGNAL_STATE_DIR` 指向临时目录。使用 `pickKey` 覆盖时记得自己尊重 `blockReason`（额度耗尽、冷却中、RPM 上限等），或先过滤 `k` 再应用自定义排序。
 
+## 请求生命周期挂载点（P1）
+
+`createGatewayServer(pool, options)` 支持四个可选钩子；**不传 options 时行为与原版完全一致**。所有钩子都可返回 Promise。
+
+| 选项 | 签名 | 触发时机 / 语义 |
+| --- | --- | --- |
+| `routes` | `Record<string, RouteHandler>` | 自定义路由表。键为 `"GET /metrics"` 或仅 `"/metrics"`（匹配任意方法）；在 `onRequest` 之后、内置路由之前匹配，处理器用标准 `req`/`res` 自行响应。 |
+| `onRequest` | `(req, res, ctx) => void \| boolean \| Promise<...>` | 每个请求进入时调用（含自定义路由与内置路由）。返回 `false` 或已结束响应（`res.writableEnded`）可短路后续处理。 |
+| `transformRequest` | `(body, ctx) => Buffer \| Uint8Array \| string \| object` | 仅 `POST /v1/*`：读完请求体后、转发上游前调用，可改写一次请求内容；返回对象会按 JSON 序列化。 |
+| `transformResponse` | `(stream, ctx) => Readable \| undefined` | 上游 2xx 成功响应透传前调用；接收上游响应可读流，返回新流（如 `Transform`）即可改写 SSE/普通响应体；返回 `undefined` 保持原流。改写后不再沿用上游 `Content-Length`。 |
+
+上下文类型（也从包根导出）：
+
+- `RequestContext`：`{ method, path, url, req, res, body? }`；`body` 在请求体读取/改写后可用。
+- `ResponseContext`：在 `RequestContext` 上增加 `{ key?, upstream?, status?, upstreamHeaders? }`，用于日志、审计或按目标上游改写响应。
+
+```js
+import { Transform } from "node:stream";
+import { registerTsStrip } from "pool-gate/loader";
+registerTsStrip(import.meta.url);
+const { Pool, createGatewayServer } = await import("pool-gate");
+
+const gateway = createGatewayServer(pool, {
+  onRequest(req, res, ctx) {
+    res.setHeader("x-gateway", "pool-gate");
+  },
+  routes: {
+    "GET /metrics": (req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ custom: true }));
+    },
+  },
+  transformRequest(body, ctx) {
+    const obj = JSON.parse(body.toString("utf8"));
+    obj.metadata = { ...(obj.metadata || {}), via: "pool-gate" };
+    return obj;
+  },
+  transformResponse(stream, ctx) {
+    const out = new Transform({
+      transform(chunk, _enc, cb) {
+        cb(null, chunk.toString().replace("\"ok\"", "\"rewritten\""));
+      },
+    });
+    stream.pipe(out);
+    return out;
+  },
+});
+```
+
+`server.ts` 只依赖导出的窄接口 `GatewayPool`（核心为 `acquireKey` / `noteFailure` / `computeSignal`，另含多上游转发所需的 `acquireRoute` / `releaseKey` / `markUpstream*` / `classifyResponse` / `nextRetryAfter` / `enabledCount` 与只读 `cfg.{models,timeout_s,max_attempts}`），不直接读写 `Pool` 的 key 表、健康表等内部字段；测试可传入满足该接口的对象。
+
+## 承诺的扩展面与版本策略
+
+**承诺为公共扩展面（遵循 SemVer，变更会写进 CHANGELOG）：**
+
+1. `SchedulerPolicy` 六个方法的签名与语义，以及 `resolvePolicy(overrides)`。
+2. `Pool` / `PoolOptions`（`policy`、`fetchKeyInfo`、`now`）与 `Pool` 供外壳使用的方法（`acquireKey`、`acquireRoute`、`noteFailure`、`releaseKey`、`computeSignal`、`refreshAll`、`reload` 等）。
+3. `createGatewayServer(pool, options)` 及其 `GatewayServerOptions` 钩子：`routes`、`onRequest`、`transformRequest`、`transformResponse`；`GatewayPool` 窄接口与 `RequestContext` / `ResponseContext`。
+4. `pool-gate/core`、`pool-gate/policy`、`pool-gate/config` 的导出函数/常量；`pool-gate/loader` 的 `registerTsStrip`。
+5. `pool-signal/1` 信号契约：现有字段不删不改义；新增字段只做增量，破坏性变更走 `pool-signal/2`。
+6. 配置文件兼容：旧 `upstream` 单上游字段与 `upstreams[]` 并存；`keys.json` 旧格式继续可读。
+
+**版本策略：**
+
+- 当前处于 `0.x`：破坏扩展面的变更提升次版本号（`0.Y+1`）并在 CHANGELOG 显著标注；仅新增可选钩子、可选上下文字段、可选配置字段视为兼容变更。
+- 进入 `1.0` 后按标准 SemVer：破坏扩展面才升主版本；新增可选能力升次版本；修复/文档升修订版本。
+- 不承诺内部实现细节（未在包根导出或上述列表中出现的类型/字段/日志格式、文件内部布局）。不引入动态插件 ABI、数据库/Redis、Web UI 或 provider 协议翻译矩阵。
+
+
 ## 纯函数清单（可直接导入复用）
 
 `pool-gate/core` 导出：

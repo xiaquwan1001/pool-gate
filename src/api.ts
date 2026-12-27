@@ -9,4 +9,14 @@
 export * from "./core.ts";
 export * from "./policy.ts";
 export { Pool } from "./pool.ts";
-export { createGatewayServer, type GatewayServer } from "./server.ts";
+export {
+	createGatewayServer,
+	type GatewayPool,
+	type GatewayServer,
+	type GatewayServerOptions,
+	type RequestContext,
+	type ResponseContext,
+	type RouteHandler,
+	type TransformRequest,
+	type TransformResponse,
+} from "./server.ts";

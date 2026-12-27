@@ -15,7 +15,7 @@
 | `src/policy.ts` | `SchedulerPolicy` 接口、`DEFAULT_POLICY`、`resolvePolicy(overrides)` |
 | `src/api.ts` | 包根公开导出（core + policy + Pool + createGatewayServer） |
 | `src/pool.ts` | 每 key 可变状态、`/key/info` 刷新循环、失败状态落盘、信号文件原子写 |
-| `src/server.ts` | `node:http` 反代、SSE 流式透传、失败轮换、429 汇总 |
+| `src/server.ts` | `node:http` 反代、SSE 流式透传、失败轮换、429 汇总；只依赖窄接口 `GatewayPool`（`acquireKey`/`acquireRoute`/`noteFailure`/`computeSignal` 等），并提供可选请求生命周期钩子 `routes`/`onRequest`/`transformRequest`/`transformResponse`（不传时行为不变） |
 | `src/cli.ts` | `serve` / `budget` / `keys` / `signal`、SIGHUP 热重载 |
 | `src/config.ts` | 路径（环境变量覆盖）、原子 JSON 写、`$ENV` 展开、配置归一化（兼容旧 `upstream` 与 `upstreams[]`） |
 | `src/upstream.ts` | 目标上游 URL/路径前缀解析与直连 `/key/info` 拉取（不走系统代理） |
@@ -37,6 +37,7 @@ HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选
 ```
 
 - `Pool` 的 key 状态（额度桶、冷却、exhausted、inflight、rpm 窗口）、key→上游组映射、端点健康状态在进程内存中维护；12h 桶缓存写 `buckets.json` 用于 24h 估算。
+- `server.ts` 通过 `GatewayServerOptions` 提供请求生命周期挂载点：`onRequest` 进入时、`routes` 在自定义路由匹配时、`transformRequest` 在 `POST /v1/*` 转发前改写请求体、`transformResponse` 在上游 2xx 响应流透传前改写响应流；均只作为可选接入点，不改变核心纯函数与 Pool 状态机。
 - 多上游配置：`upstreams: [{ name, url, weight?, health_check? }]`；旧 `upstream` 字段归一化为单元素 `default` 组。key 的 `upstream`/`group` 字段指定所属组，未指定落入默认上游；转发与 `/key/info` 刷新都按目标端点解析 URL。
 - 加权轮询把端点按 `weight` 展开为槽位并按计数器轮转；网络错误/5xx 将该端点标为不可用（指数退避 2/4/8/16/32/60s，到点后半开重试，成功清零）；应用层 4xx 不切换上游。`core.ts` 纯函数仍不感知上游，端点选择与健康转移都在 `upstreams.ts` / `Pool` 层。
 - 信号每次状态变更写 `signal.json`（原子 rename，0644），后台循环每 5s 刷一次；`signal` 子命令优先 HTTP `/pool/status`，失败回退读文件。

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- P1 请求生命周期挂载点：`createGatewayServer(pool, options)` 新增可选 `routes`、`onRequest`、`transformRequest(body, ctx)`、`transformResponse(stream, ctx)`；不传 options 时行为完全不变。
+- `src/server.ts` 改为依赖窄接口 `GatewayPool`（`acquireKey` / `noteFailure` / `computeSignal` 及多上游转发所需方法），不再直接依赖 `Pool` 类内部字段；包根导出钩子与上下文类型。
+- 文档 `docs/extending.md` 明确承诺的扩展面与 SemVer 版本策略；`docs/architecture.md` 更新文件职责说明。
+- 新增测试：自定义路由/`onRequest`、`transformRequest` 请求改写与 `transformResponse` 响应流改写；原有不传 options 的测试无差异。
+
 - P0 多上游端点（接入点扩展）：配置新增 `upstreams: [{ name, url, weight?, health_check?: { interval_s, timeout_s } }]`，保留旧 `upstream` 字段兼容（等价单元素 `default` 组）。
 - key 归组：key 配置支持 `upstream` / `group` 字段归属到对应端点，未指定落到默认上游；转发与 `/key/info` 刷新按目标端点解析 URL。
 - 加权轮询 + 被动健康标记：网络错误/5xx 标记端点不可用并按指数退避（2/4/8/16/32/60s）恢复，自动故障转移；应用层 400/404 等不切换上游、不记端点失败；`core.ts` 纯函数不感知上游。
