@@ -243,7 +243,7 @@ class GatewayHarness {
 	constructor(upstreamPort, keys) {
 		const { Pool } = this._mods.pool;
 		const { createGatewayServer } = this._mods.server;
-		this.tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pool-signal-test-"));
+		this.tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pool-gate-test-"));
 		this.cfgPath = path.join(this.tmp, "keys.json");
 		this.stateDir = path.join(this.tmp, "state");
 		keys = keys || [

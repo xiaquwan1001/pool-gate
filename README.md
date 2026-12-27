@@ -1,4 +1,4 @@
-# pool-signal
+# pool-gate
 
 **轻量本地模型池网关**：OpenAI 兼容反向代理 + 按上游额度/key 状态调度 + `pool-signal/1` 信号输出。
 独立 npm 包，**零运行时依赖**（Node >= 22.19，源码直接擦类型运行，无构建步骤）。
@@ -10,19 +10,21 @@
 ## 安装
 
 ```bash
-npm i -g pool-signal     # 需要官方 Node >= 22.19（内置 TypeScript 支持）
+npm i -g pool-gate       # 需要官方 Node >= 22.19（内置 TypeScript 支持）
 ```
 
-或直接从本仓运行：`./bin/pool-signal.mjs <cmd>`。
+或直接从本仓运行：`./bin/pool-gate.mjs <cmd>`。
 
 ## 用法
 
 ```bash
-pool-signal                  # 默认同 budget（看额度表）
-pool-signal serve            # 启动网关（默认 127.0.0.1:4000；端口被占会友好提示）
-pool-signal budget [--json]  # 打表看每把 key 额度
-pool-signal keys list|add <name> [value]|enable <name>|disable <name>|rm <name>
-pool-signal signal [--json]  # 输出 pool-signal/1 信号
+pool-gate                    # 默认同 budget（看额度表）
+pool-gate serve              # 启动网关（默认 127.0.0.1:4000；端口被占会友好提示）
+pool-gate budget [--json]    # 打表看每把 key 额度
+pool-gate keys list|add <name> [value]|enable <name>|disable <name>|rm <name>
+pool-gate signal [--json]    # 输出 pool-signal/1 契约信号
+
+# 兼容别名：npm 同时安装 `pool-signal` bin（pi-pool-signal 扩展用），配置/状态路径与契约 schema 仍为 pool-signal 旧名。
 ```
 
 ## 路径（与旧 Python 版兼容）
@@ -75,9 +77,9 @@ npm run validate  # 以上三者
 
 ## systemd（用户单元）
 
-`systemd/pool-signal-gateway.service` 是模板；按本机 node 绝对路径与安装位置调整 `ExecStart`，然后：
+`systemd/pool-gate-gateway.service` 是模板；按本机 node 绝对路径与安装位置调整 `ExecStart`，然后：
 
 ```bash
 systemctl --user daemon-reload
-systemctl --user enable --now pool-signal-gateway.service
+systemctl --user enable --now pool-gate-gateway.service
 ```

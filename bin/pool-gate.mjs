@@ -8,7 +8,7 @@ try {
 } catch (error) {
 	if (isTypeScriptUnsupported(error)) {
 		console.error(
-			"pool-signal: 当前 Node 没有内置 TypeScript 支持（ERR_NO_TYPESCRIPT）。\n" +
+			"pool-gate: 当前 Node 没有内置 TypeScript 支持（ERR_NO_TYPESCRIPT）。\n" +
 				"请用官方 Node 构建（nodejs.org / fnm / pi 自带）运行。\n" +
 				`当前可执行文件：${process.execPath}（${process.version}）`,
 		);

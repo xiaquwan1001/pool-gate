@@ -223,7 +223,7 @@ export class Pool {
 		try {
 			writeJsonAtomic(signalPath(), payload, 0o644);
 		} catch (e: any) {
-			console.error(`[pool-signal] write signal failed: ${e?.message || e}`);
+			console.error(`[pool-gate] write signal failed: ${e?.message || e}`);
 		}
 		return payload;
 	}
@@ -236,7 +236,7 @@ export class Pool {
 			if (now - this.lastRefresh >= 60_000) {
 				void this.refreshAll()
 					.then(() => this.writeSignal())
-					.catch((e) => console.error(`[pool-signal] background error: ${e?.message || e}`));
+					.catch((e) => console.error(`[pool-gate] background error: ${e?.message || e}`));
 			} else {
 				this.writeSignal();
 			}

@@ -50,7 +50,7 @@ async function cmdServe(args: string[]): Promise<number> {
 	if (listenError) {
 		if (listenError.code === "EADDRINUSE") {
 			console.error(
-				`pool-signal: 监听地址 ${host}:${port} 已被占用（网关可能已在运行；看状态用 pool-signal signal，看额度用 pool-signal budget）`,
+				`pool-gate: 监听地址 ${host}:${port} 已被占用（网关可能已在运行；看状态用 pool-gate signal，看额度用 pool-gate budget）`,
 			);
 			return 2;
 		}
@@ -70,7 +70,7 @@ async function cmdServe(args: string[]): Promise<number> {
 	pool.startBackground();
 
 	const shutdown = (sig: string) => {
-		console.log(`[pool-signal] signal ${sig}, shutting down`);
+		console.log(`[pool-gate] signal ${sig}, shutting down`);
 		pool.stop();
 		void gateway.close().then(() => {
 			try {
@@ -85,17 +85,17 @@ async function cmdServe(args: string[]): Promise<number> {
 	process.on("SIGTERM", () => shutdown("SIGTERM"));
 	process.on("SIGINT", () => shutdown("SIGINT"));
 	process.on("SIGHUP", () => {
-		console.log("[pool-signal] SIGHUP reload config");
+		console.log("[pool-gate] SIGHUP reload config");
 		try {
 			pool.reload();
 			void pool.refreshAll().then(() => pool.writeSignal());
 		} catch (e: any) {
-			console.error(`[pool-signal] reload failed: ${e?.message || e}`);
+			console.error(`[pool-gate] reload failed: ${e?.message || e}`);
 		}
 	});
 
 	console.log(
-		`[pool-signal] listening on ${boundHost}:${boundPort} upstream=${cfg.upstream} keys=${pool.enabledCount()}`,
+		`[pool-gate] listening on ${boundHost}:${boundPort} upstream=${cfg.upstream} keys=${pool.enabledCount()}`,
 	);
 	// 保持进程存活直到收到信号
 	await new Promise<void>(() => {});
@@ -259,7 +259,7 @@ async function cmdKeys(args: string[]): Promise<number> {
 
 	if (action === "add") {
 		if (args.length < 2) {
-			console.error("用法：pool-signal keys add <name> [<value>]");
+			console.error("用法：pool-gate keys add <name> [<value>]");
 			return 2;
 		}
 		const name = args[1];
@@ -289,7 +289,7 @@ async function cmdKeys(args: string[]): Promise<number> {
 	}
 	if (action === "rm" || action === "remove" || action === "del") {
 		if (args.length < 2) {
-			console.error("用法：pool-signal keys rm <name>");
+			console.error("用法：pool-gate keys rm <name>");
 			return 2;
 		}
 		const hitA = findNamed(active, args[1]);
@@ -307,7 +307,7 @@ async function cmdKeys(args: string[]): Promise<number> {
 	}
 	// enable / disable
 	if (args.length < 2) {
-		console.error(`用法：pool-signal keys ${action} <name>`);
+		console.error(`用法：pool-gate keys ${action} <name>`);
 		return 2;
 	}
 	const hitA = findNamed(active, args[1]);

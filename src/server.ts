@@ -47,7 +47,7 @@ function copyHeaders(src: http.IncomingHttpHeaders, skipContentLength: boolean):
 export function createGatewayServer(pool: Pool): GatewayServer {
 	const server = http.createServer((req, res) => {
 		handleRequest(pool, req, res).catch((e) => {
-			console.error(`[pool-signal] request error: ${e?.stack || e}`);
+			console.error(`[pool-gate] request error: ${e?.stack || e}`);
 			if (!res.headersSent) {
 				sendJson(res, 502, { error: { message: "internal gateway error", type: "upstream_error" } });
 			} else {
@@ -72,7 +72,7 @@ async function handleRequest(pool: Pool, req: http.IncomingMessage, res: http.Se
 
 	if (req.method === "GET") {
 		if (path === "/healthz") {
-			sendJson(res, 200, { ok: true, service: "pool-signal" });
+			sendJson(res, 200, { ok: true, service: "pool-gate" });
 			return;
 		}
 		if (path === "/pool/status" || path === "/pool/signal") {
@@ -204,7 +204,7 @@ async function proxy(
 			const upRes = await sendUpstream(cfg, req.method || "POST", upstreamPath, body, baseHeaders, k.value);
 			const status = upRes.status;
 			if (status >= 200 && status < 300) {
-				console.log(`[pool-signal] key=${k.name} status=${status} action=serve path=${path}`);
+				console.log(`[pool-gate] key=${k.name} status=${status} action=serve path=${path}`);
 				pool.releaseKey(k, true);
 				streamSuccess(res, upRes);
 				return;
@@ -218,7 +218,7 @@ async function proxy(
 				sendUpstreamError(res, status, upRes.headers, errBody);
 				return;
 			}
-			console.log(`[pool-signal] key=${k.name} status=${status} kind=${kind} action=rotate path=${path}`);
+			console.log(`[pool-gate] key=${k.name} status=${status} kind=${kind} action=rotate path=${path}`);
 			await pool.noteFailure(k, kind, {
 				retryAfter: Array.isArray(retryAfter) ? retryAfter[0] : retryAfter,
 				body: text,
@@ -230,7 +230,7 @@ async function proxy(
 				pool.releaseKey(k, false);
 				return;
 			}
-			console.log(`[pool-signal] key=${k.name} error=${e?.name || "Error"} action=rotate path=${path}`);
+			console.log(`[pool-gate] key=${k.name} error=${e?.name || "Error"} action=rotate path=${path}`);
 			await pool.noteFailure(k, "upstream", { body: "" });
 			last = {
 				status: 502,
@@ -260,7 +260,7 @@ async function proxy(
 	}
 	const state = payload.state;
 	const after = pool.nextRetryAfter();
-	console.log(`[pool-signal] unavailable state=${state} retry_after=${after} path=${path}`);
+	console.log(`[pool-gate] unavailable state=${state} retry_after=${after} path=${path}`);
 	sendJson(
 		res,
 		429,

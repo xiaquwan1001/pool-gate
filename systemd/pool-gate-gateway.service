@@ -1,14 +1,13 @@
 [Unit]
-Description=Local model pool gateway (pool-signal)
+Description=Local model pool gateway (pool-gate)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/pool-signal serve
+ExecStart=%h/.local/bin/pool-gate serve
 Restart=on-failure
 RestartSec=3
-Environment=PYTHONUNBUFFERED=1
 
 [Install]
 WantedBy=default.target
