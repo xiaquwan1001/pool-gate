@@ -1,85 +1,171 @@
 # pool-gate
 
-**轻量本地模型池网关**：OpenAI 兼容反向代理 + 按上游额度/key 状态调度 + `pool-signal/1` 信号输出。
-独立 npm 包，**零运行时依赖**（Node >= 22.19，源码直接擦类型运行，无构建步骤）。
+**轻量本地模型池网关**：OpenAI 兼容反向代理 + 按上游额度/ key 状态调度 + `pool-signal/1` 信号输出。
 
-- **纯函数内核**（`src/core.ts`）：解析 `/key/info` 额度桶、12h→24h 估算、失败分类（budget / rpm / auth / upstream / passthrough）、选 key、信号聚合；时间与 IO 全部参数注入，可离线单测。
-- **薄外壳**：状态与刷新循环（`src/pool.ts`）、HTTP 反代（`src/server.ts`）、CLI（`src/cli.ts`）。
-- **可复用的契约**：`pool-signal/1`（`pool-signal signal --json` + `~/.local/state/pool-signal/signal.json`），pi 侧 `pi-pool-signal` 扩展只读消费。
+独立 npm 包，**零运行时依赖**（Node >= 22.19，源码直接擦类型运行，无构建步骤），打包约 23 kB。
+
+- **纯函数内核**（[`src/core.ts`](src/core.ts)）：额度桶解析、12h→24h 估算、失败分类、选 key、退避/预算截止时间计算、信号聚合。时间与 IO 全部参数注入，可离线单测。
+- **可替换策略**（[`src/policy.ts`](src/policy.ts)）：`SchedulerPolicy` 接口 + `resolvePolicy()`；默认实现就是纯函数内核，可只覆盖选 key / 分类 / 信号等单个函数。
+- **薄外壳**：状态与刷新循环（[`src/pool.ts`](src/pool.ts)）、HTTP 反代与 SSE 透传（[`src/server.ts`](src/server.ts)）、CLI（[`src/cli.ts`](src/cli.ts)）。
+- **稳定契约**：`pool-signal/1`（`pool-gate signal --json` + `~/.local/state/pool-signal/signal.json`），pi 侧 `pi-pool-signal` 扩展只读消费。
+
+文档：[架构与契约](docs/architecture.md) · [扩展调度策略](docs/extending.md) · [systemd 部署](docs/systemd.md)
 
 ## 安装
 
 ```bash
 npm i -g pool-gate       # 需要官方 Node >= 22.19（内置 TypeScript 支持）
+pool-gate keys list      # 验证安装；常用命令见下
 ```
 
-或直接从本仓运行：`./bin/pool-gate.mjs <cmd>`。
+或直接从源码运行：`./bin/pool-gate.mjs <cmd>`。
+
+> 运行时只监听本机回环地址，日志不打印 key 明文；key 配置以 `0600` 原子写入。
+
+## 快速开始
+
+```bash
+pool-gate keys add k1 sk-xxx      # 写入 ~/.config/pool-signal/keys.json（0600）
+pool-gate budget                  # 拉 /key/info，打印每把 key 的 3h/12h/24h 额度表
+pool-gate serve                   # 启动网关，默认 127.0.0.1:4000
+curl http://127.0.0.1:4000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"deepseek-flash","messages":[{"role":"user","content":"hi"}]}'
+```
 
 ## 用法
 
 ```bash
 pool-gate                    # 默认同 budget（看额度表）
-pool-gate serve              # 启动网关（默认 127.0.0.1:4000；端口被占会友好提示）
-pool-gate budget [--json]    # 打表看每把 key 额度
+pool-gate serve [--host H] [--port P]
+pool-gate budget [--json]    # 打表看每把 key 额度（--json 输出结构化数据）
 pool-gate keys list|add <name> [value]|enable <name>|disable <name>|rm <name>
 pool-gate signal [--json]    # 输出 pool-signal/1 契约信号
-
-# 兼容别名：npm 同时安装 `pool-signal` bin（pi-pool-signal 扩展用），配置/状态路径与契约 schema 仍为 pool-signal 旧名。
 ```
 
-## 路径（与旧 Python 版兼容）
+兼容别名：npm 同时安装 `pool-signal` bin（pi-pool-signal 扩展仍调用它）；配置/状态路径与契约 schema 保持 `pool-signal` 旧名。
 
-| 项 | 路径（可用环境变量覆盖） |
-| --- | --- |
-| key 配置（0600） | `~/.config/pool-signal/keys.json`（`POOL_SIGNAL_CONFIG`） |
-| 信号契约文件 | `~/.local/state/pool-signal/signal.json`（`POOL_SIGNAL_STATE_DIR`） |
-| 12h 桶缓存 | `~/.cache/pool-signal/buckets.json`（`POOL_SIGNAL_CACHE`） |
-| pid | `~/.local/state/pool-signal/gateway.pid` |
+## 配置
 
-配置示例：
+配置文件：`~/.config/pool-signal/keys.json`（可用 `POOL_SIGNAL_CONFIG` 覆盖）。
 
 ```json
 {
   "upstream": "https://api.llm.ustc.edu.cn",
   "listen": "127.0.0.1:4000",
   "models": ["deepseek-flash"],
-  "keys": [{ "name": "k1", "value": "$MY_KEY_ENV" }],
-  "disabledKeys": []
+  "keys": [
+    { "name": "k1", "value": "$MY_KEY_ENV" },
+    { "name": "k2", "value": "sk-..." }
+  ],
+  "disabledKeys": [],
+  "max_attempts": 6,
+  "timeout_s": 1200
 }
 ```
 
-`value` 支持 `$ENV` 引用；`keys` 命令修改配置后向网关 pid 发 SIGHUP 热重载。
+- `value` 支持 `$ENV` / `${ENV}` 引用；配置加载时展开。
+- `keys` 命令修改后向网关 pid 发 `SIGHUP` 热重载；手动编辑文件后发 `kill -HUP $(...)` 或重启服务。
+- `max_attempts` 默认 6（单请求最多轮换几个 key）；`timeout_s` 默认 1200 秒。
 
-## 调度口径
+路径与环境变量：
 
-- 启动/每 60s 拉取上游 `/key/info`，解析 3h/12h/24h 桶；24h 用户级上限按 12h 桶本地拼接。
-- 选 key：优先可用 key 中剩余比例最大者，平手看 inflight 最小、最久未用。
-- 失败矩阵：422/quota → 该 key 标 exhausted 到 reset；429 quota 同上；429 rpm → 2~60s 短冷却；
-  401/403 → 停用；5xx/断流 → 指数短冷却；400/404 等原样透传不轮换。
-- 全不可用 → `429` + `Retry-After` + `x-pool-state`。
-- 只监听本机回环；日志不含 key 明文。
+| 项 | 默认路径 | 环境变量 |
+| --- | --- | --- |
+| key 配置（0600） | `~/.config/pool-signal/keys.json` | `POOL_SIGNAL_CONFIG` |
+| 信号契约文件 | `~/.local/state/pool-signal/signal.json` | `POOL_SIGNAL_STATE_DIR` |
+| 12h 桶缓存 | `~/.cache/pool-signal/buckets.json` | `POOL_SIGNAL_CACHE` |
+| pid | `~/.local/state/pool-signal/gateway.pid` | `POOL_SIGNAL_STATE_DIR` |
+| 监听地址覆盖 | 配置内 `listen` | `POOL_SIGNAL_LISTEN` |
 
 ## HTTP 面
 
-- `POST /v1/*` → 上游 `/v1/*`（OpenAI 兼容，SSE 流式透传）
-- `GET /v1/models`
-- `GET /healthz`
-- `GET /pool/status` / `GET /pool/signal` → `pool-signal/1`
+| 方法与路径 | 行为 |
+| --- | --- |
+| `POST /v1/*` | 透传到上游 `/v1/*`（OpenAI 兼容，SSE 流式透传），失败按矩阵换 key |
+| `GET /v1/models` | 返回配置里的 `models` |
+| `GET /healthz` | `{"ok":true,"service":"pool-gate"}` |
+| `GET /pool/status` / `GET /pool/signal` | 当前 `pool-signal/1` 信号 |
 
-## 测试与校验
+全池不可用时返回 `429` + `Retry-After` + `x-pool-state`，JSON 错误 `type: "pool_unavailable"`。
 
-```bash
-npm test          # node:test，假上游 e2e + 纯函数用例
-npm run check     # 导入 smoke
-npm run typecheck # tsc --noEmit（需要 npm install 装 devDependencies）
-npm run validate  # 以上三者
+## 调度口径
+
+- 启动时和每 60s 拉取上游 `/key/info`，解析 3h/12h/24h 额度桶；24h 用户级上限按 12h 桶本地拼接估计。
+- 选 key：可用 key 中剩余比例最大者；平手看 inflight 最小、最久未用。
+- 失败矩阵：
+  - `422` / `429` 额度文本 → 该 key 标 exhausted 到 reset（无 reset 时按 12h/24h 桶或 CST 次日零点兜底）。
+  - `429` RPM 文本 → 按 `Retry-After` 或 2s 短冷却，上限 60s。
+  - `401/403` → 本进程内停用该 key。
+  - `5xx` / 连接断开 → 指数短冷却（2/4/8/16/30s）。
+  - `400/404` 等 → 原样透传，不轮换 key。
+- 全不可用 → `429` + `Retry-After` + `x-pool-state`。
+- 只监听回环；日志不含 key 明文。
+
+`pool-signal/1` 的字段、状态机与 24h 推导细节见 [docs/architecture.md](docs/architecture.md)。
+
+## 扩展 / 替换调度策略（编程 API）
+
+默认调度逻辑全部是 `src/core.ts` 里的纯函数；通过 `SchedulerPolicy` 可以只覆盖其中一项，不必改网关外壳：
+
+```js
+import { registerTsStrip } from "pool-gate/loader";
+registerTsStrip(import.meta.url); // 让 Node 22.19+ 能加载包内 .ts（node_modules 下需显式擦类型）
+const { Pool, createGatewayServer } = await import("pool-gate");
+
+const cfg = {
+  upstream: "https://api.llm.ustc.edu.cn",
+  listen: "127.0.0.1:4000",
+  models: ["deepseek-flash"],
+  keys: [{ name: "k1", value: process.env.MY_KEY }],
+  disabledKeys: [],
+};
+const pool = new Pool(cfg, {
+  policy: {
+    // 例：固定优先用 k1，其余仍走默认纯函数
+    pickKey(keys, nowMs, exclude = new Set()) {
+      return [...keys].find((k) => !exclude.has(k.name) && k.name === "k1") ?? null;
+    },
+  },
+});
+const gateway = createGatewayServer(pool);
+gateway.server.listen(4000, "127.0.0.1");
 ```
+
+完整策略接口、可注入的纯函数清单和测试方法见 [docs/extending.md](docs/extending.md)。
 
 ## systemd（用户单元）
 
-`systemd/pool-gate-gateway.service` 是模板；按本机 node 绝对路径与安装位置调整 `ExecStart`，然后：
+模板：[`systemd/pool-gate-gateway.service`](systemd/pool-gate-gateway.service)。最短路径：
 
 ```bash
+npm i -g pool-gate
+NODE="$(command -v node)"
+BIN="$(command -v pool-gate)"
+mkdir -p ~/.config/systemd/user
+sed -e "s|@NODE@|$NODE|g" -e "s|@BIN@|$BIN|g" \
+  "$(npm root -g)/pool-gate/systemd/pool-gate-gateway.service" \
+  > ~/.config/systemd/user/pool-gate-gateway.service
 systemctl --user daemon-reload
 systemctl --user enable --now pool-gate-gateway.service
+loginctl enable-linger "$USER"      # 不随退出登录停掉
+systemctl --user status pool-gate-gateway.service
+curl http://127.0.0.1:4000/healthz
 ```
+
+完整说明（Node 路径、热重载、日志、升级/回滚、旧 `pool-signal-gateway.service` 单元兼容、排障）见 [docs/systemd.md](docs/systemd.md)。
+
+## 测试与开发
+
+```bash
+npm test          # node:test：纯函数用例 + 假上游 e2e（轮换 / 透传 / 429 / SSE / 自定义策略）
+npm run check     # 导入 smoke
+npm run typecheck # tsc --noEmit（需 npm install 装 devDependencies）
+npm run validate  # 以上三者
+```
+
+## 安全与边界
+
+- 网关只绑定本机地址；不要把 `4000` 直接暴露公网（没有鉴权层）。
+- key 值只在发往上游时放入 `Authorization: Bearer`；日志只打 key 名和状态。
+- `pool-gate` 不做请求审计、配额配额外的缓存或模型改写；职责就是 key 池调度 + 反代 + 信号。

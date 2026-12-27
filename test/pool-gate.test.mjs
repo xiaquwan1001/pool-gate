@@ -8,13 +8,19 @@ import test from "node:test";
 import {
 	classifyResponse,
 	computeSignal,
+	cstNextMidnightMs,
 	derive24h,
+	failureCooldownMs,
 	makeKeyState,
 	normalizeInfo,
 	parseBuckets,
+	parseRetryAfterSeconds,
 	pickKey,
 	parseIsoMs,
+	resolveBudgetUntil,
+	rpmBlocked,
 	SCHEMA,
+	trimRpmTimes,
 } from "../src/core.ts";
 
 // ---------------------------------------------------------------------------
@@ -147,6 +153,48 @@ test("computeSignal covers healthy / exhausted / disabled states", () => {
 	assert.equal(s.confidence, "degraded");
 });
 
+test("rpm window helpers are pure and enforce the 60s window", () => {
+	const now = 10_000_000;
+	const times = [now - 61_000, now - 59_000, now - 1_000];
+	const trimmed = trimRpmTimes(times, now);
+	assert.deepEqual(trimmed, [now - 59_000, now - 1_000]);
+	assert.equal(times.length, 3, "input array must not be mutated");
+
+	const k = makeKeyState("k", "v");
+	k.rpmLimit = 2;
+	k.rpmTimes = [now - 61_000, now - 59_000, now - 1_000];
+	assert.equal(rpmBlocked(k, now), true);
+	assert.equal(k.rpmTimes.length, 3, "rpmBlocked must not mutate rpmTimes");
+});
+
+test("failure helpers are deterministic", () => {
+	assert.equal(parseRetryAfterSeconds("7"), 7);
+	assert.equal(parseRetryAfterSeconds("0"), null);
+	assert.equal(parseRetryAfterSeconds("bogus"), null);
+	assert.equal(parseRetryAfterSeconds(new Date(5000).toUTCString(), 1000), 4);
+	assert.equal(failureCooldownMs("rpm", 0, null), 2000);
+	assert.equal(failureCooldownMs("rpm", 0, "120"), 60_000);
+	assert.equal(failureCooldownMs("rpm", 0, "0.2"), 1000);
+	assert.equal(failureCooldownMs("upstream", 0), 2000);
+	assert.equal(failureCooldownMs("upstream", 1), 4000);
+	assert.equal(failureCooldownMs("upstream", 99), 30_000);
+});
+
+test("resolveBudgetUntil picks explicit bucket reset, h24 reset, or CST midnight", () => {
+	const now = Date.parse("2026-12-27T02:00:00Z"); // 10:00 CST
+	const k = makeKeyState("k", "v");
+	k.buckets["12h"] = { limit: 70, spend: 70, reset: now + 7_200_000, stale: false };
+	assert.equal(resolveBudgetUntil(k, now, "over 12h budget"), now + 7_200_000);
+
+	const k2 = makeKeyState("k2", "v");
+	k2.h24 = { limit: 100, spend: 100, reset: now + 3_600_000, stale: false };
+	assert.equal(resolveBudgetUntil(k2, now, "budget exceeded"), now + 3_600_000);
+
+	const k3 = makeKeyState("k3", "v");
+	assert.equal(resolveBudgetUntil(k3, now, "budget exceeded"), cstNextMidnightMs(now));
+	assert.ok(resolveBudgetUntil(k3, now, "") > now);
+});
+
 // ---------------------------------------------------------------------------
 // 网关 e2e（假上游）
 // ---------------------------------------------------------------------------
@@ -240,7 +288,7 @@ class FakeUpstream {
 }
 
 class GatewayHarness {
-	constructor(upstreamPort, keys) {
+	constructor(upstreamPort, keys, policy) {
 		const { Pool } = this._mods.pool;
 		const { createGatewayServer } = this._mods.server;
 		this.tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pool-gate-test-"));
@@ -264,7 +312,7 @@ class GatewayHarness {
 		process.env.POOL_SIGNAL_CONFIG = this.cfgPath;
 		process.env.POOL_SIGNAL_STATE_DIR = this.stateDir;
 		process.env.POOL_SIGNAL_CACHE = path.join(this.tmp, "buckets.json");
-		this.pool = new Pool(this._mods.config.loadConfig());
+		this.pool = new Pool(this._mods.config.loadConfig(), policy ? { policy } : {});
 		this.gateway = createGatewayServer(this.pool);
 		this.server = this.gateway.server;
 	}
@@ -406,6 +454,41 @@ test("models and healthz endpoints", async () => {
 		assert.equal(JSON.parse(health.body.toString()).ok, true);
 		const status = await g.request("GET", "/pool/status");
 		assert.equal(JSON.parse(status.body.toString()).schema, "pool-signal/1");
+	} finally {
+		await g.stop();
+		await up.stop();
+	}
+});
+
+test("custom policy overrides scheduling functions without touching the shell", async () => {
+	const up = new FakeUpstream();
+	await up.start();
+	const g = await new GatewayHarness(
+		up.port,
+		[
+			{ name: "k1", value: "k1value" },
+			{ name: "k2", value: "k2value" },
+		],
+		{
+			pickKey(keys, nowMs, exclude = new Set()) {
+				return [...keys].find((k) => !exclude.has(k.name)) ?? null;
+			},
+			computeSignal(keys, lastRefresh, nowMs) {
+				return { schema: "custom/1", state: "healthy", custom: true, ts: Math.floor(nowMs / 1000) };
+			},
+		},
+	).start();
+	try {
+		const r = await g.request("POST", "/v1/chat/completions", {
+			model: "deepseek-flash",
+			messages: [{ role: "user", content: "hi" }],
+		});
+		assert.equal(r.status, 200);
+		assert.equal(up.chatCalls()[0][1], "k1value");
+		const status = await g.request("GET", "/pool/status");
+		const payload = JSON.parse(status.body.toString());
+		assert.equal(payload.schema, "custom/1");
+		assert.equal(payload.custom, true);
 	} finally {
 		await g.stop();
 		await up.stop();

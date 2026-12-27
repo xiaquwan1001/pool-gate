@@ -1,0 +1,85 @@
+# 架构与契约
+
+## 设计目标
+
+1. **运行时尽可能小**：零运行时依赖、无构建步骤，源码就是 `.ts`，Node 内置擦类型直接跑；npm 包只含 `bin/`、`src/`、模板和文档。
+2. **调度逻辑可测可换**：所有决策（解析、选 key、失败分类、冷却/截止时间、信号聚合）都是纯函数，时间由 `nowMs` 注入，不读文件/网络/时钟。
+3. **IO 薄外壳**：只有 `pool.ts`（状态与刷新）、`server.ts`（HTTP 反代）、`config.ts`（配置与路径）、`upstream.ts`（上游请求）碰 IO。
+4. **契约稳定**：`pool-signal/1` 是 pi 扩展等消费者的只读契约；命名与路径保持 `pool-signal` 兼容。
+
+## 文件布局
+
+| 文件 | 职责 |
+| --- | --- |
+| `src/core.ts` | 纯函数内核：`parseBuckets` / `normalizeInfo` / `derive24h` / `classifyResponse` / `pickKey` / `blockReason` / `nextRetryAfter` / `computeSignal` / 失败处理纯计算 |
+| `src/policy.ts` | `SchedulerPolicy` 接口、`DEFAULT_POLICY`、`resolvePolicy(overrides)` |
+| `src/api.ts` | 包根公开导出（core + policy + Pool + createGatewayServer） |
+| `src/pool.ts` | 每 key 可变状态、`/key/info` 刷新循环、失败状态落盘、信号文件原子写 |
+| `src/server.ts` | `node:http` 反代、SSE 流式透传、失败轮换、429 汇总 |
+| `src/cli.ts` | `serve` / `budget` / `keys` / `signal`、SIGHUP 热重载 |
+| `src/config.ts` | 路径（环境变量覆盖）、原子 JSON 写、`$ENV` 展开 |
+| `src/upstream.ts` | 上游 URL 解析与直连 `/key/info` 拉取（不走系统代理） |
+| `bin/` | npm bin 包装器 + TS 擦类型 loader（解决 node_modules 下 `.ts` 被 Node 拒绝的问题） |
+
+## 数据流
+
+```
+上游 /key/info ──(每 60s/Pool.refreshAll)──> normalizeInfo(纯)
+                                                 │
+HTTP POST /v1/* ──> Pool.acquireKey ──> policy.pickKey(纯) ──> 上游请求
+                         │                                      │
+                         │                      成功：透传流；失败：classifyResponse(纯)
+                         │                                      │
+                         └──── noteFailure（根据纯计算结果落状态）<┘
+                                                 │
+                                   computeSignal(纯) ──> signal.json / /pool/status
+```
+
+- `Pool` 的 key 状态（额度桶、冷却、exhausted、inflight、rpm 窗口）在进程内存中维护；12h 桶缓存写 `buckets.json` 用于 24h 估算。
+- 信号每次状态变更写 `signal.json`（原子 rename，0644），后台循环每 5s 刷一次；`signal` 子命令优先 HTTP `/pool/status`，失败回退读文件。
+
+## 纯函数边界
+
+约束写在 `src/core.ts` 顶部：不读时钟、不读文件、不发网络、不打印。
+
+- `parseBuckets(info, nowMs)`：解析上游 3h/12h/24h 桶；reset 已过期的桶 `spend` 归零并标 `stale`，保留 `rawSpend`。
+- `mergeBucketCache` / `derive24h`：维护 12h 窗口历史（同一 reset 时刻去重取大值），按 CST 当天拼接估算用户级 24h 花销。
+- `normalizeInfo`：有上游 `max_budget` 用上游 24h；否则用 `derive24h` 并标 `derived: true`。
+- `blockReason(k, nowMs)`：依次判断 disabled / exhausted / budget / cooldown / rpm / parallel。
+- `pickKey(keys, nowMs, exclude)`：过滤可用者，按剩余额度比例最大 → inflight 最小 → 最久未用（`lastUsed` 最小）排序取一。
+- `classifyResponse(status, bodyText)`：`401/403→auth`，`422→budget`，`429` 含预算文本→`budget` 否则 `rpm`，`5xx→upstream`，其余 `passthrough`。
+- `parseRetryAfterSeconds` / `failureCooldownMs` / `resolveBudgetUntil` / `cstNextMidnightMs`：失败后的延迟与 exhaustedUntil 计算，供 `Pool.noteFailure` 使用。
+- `trimRpmTimes` / `rpmBlocked`：60s RPM 窗口判断，不修改入参数组。
+- `computeSignal(keys, lastRefresh, nowMs)`：输出 `pool-signal/1`。
+
+## 失败矩阵
+
+| 上游结果 | 分类 | 状态变化 | 是否换 key |
+| --- | --- | --- | --- |
+| `422` | `budget` | 刷新 key 额度后 `exhaustedUntil = max(..., reset 兜底)` | 是 |
+| `429` + 预算关键词 | `budget` | 同上 | 是 |
+| `429` + 其他（RPM） | `rpm` | `cooldownUntil = now + clamp(Retry-After||2s, 1..60s)`，`failCount++` | 是 |
+| `401/403` | `auth` | 本进程内 `disabled=true` | 是 |
+| `5xx` / 连接失败/超时 | `upstream` | `cooldownUntil = now + min(30, 2*2^min(failCount,4))s` | 是 |
+| `400/404` 等 | `passthrough` | 不记失败 | 否，原样返回 |
+
+`budget` 的 reset 优先级：已刷新额度桶正在耗尽 → 错误体里出现的 `3h/12h/24h` 对应桶 reset → `h24.reset` → CST 次日零点；最终不早于 `now + 300s`（若前面没有更晚的 reset）。全不可用且符合条件时返回 `429 + Retry-After + x-pool-state`。
+
+## `pool-signal/1` 契约
+
+顶层字段：
+
+- `schema`: 固定 `"pool-signal/1"`
+- `ts`: 秒级 epoch
+- `state`: `healthy | flaky | rpm_throttled | quota_cooldown | upstream_blocked | unknown`
+- `severity`: `info | warn | error | critical`
+- `confidence`: `authoritative | degraded`
+- `summary`: 人读一句话
+- `retry`: `{ meaningful, after_s, until, until_in_s, reason }`
+- `signal.quota`: `binding`、`pool_pct.{3h,12h,24h}`、`exhausted_keys`、`cooling_keys`、`next_reset_in_s`
+- `signal.rpm`: `window_s=60`、`saturated`、`saturated_keys`、`available_keys`
+- `signal.upstream`: `groups`、`degraded_groups`、`inflight`
+- `data_sources`: key 数、启用数、刷新年龄
+- `keys[]`: 每 key 状态摘要（不含 key 明文；`signal --json` CLI 输出会删掉 `keys`）
+
+扩展或替换 `computeSignal` 时，如需兼容服务端 429 判定与现有消费者，建议保留上述同形字段（至少 `schema` / `state` / `severity` / `summary` / `retry` / `signal.rpm.available_keys`）。

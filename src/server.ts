@@ -1,7 +1,7 @@
 import http from "node:http";
 import https from "node:https";
 
-import { HOP_HEADERS, classifyResponse } from "./core.ts";
+import { HOP_HEADERS } from "./core.ts";
 import { upstreamParts } from "./upstream.ts";
 import type { Pool } from "./pool.ts";
 
@@ -211,7 +211,7 @@ async function proxy(
 			}
 			const errBody = await readErrorBody(upRes.res);
 			const text = errBody.toString("utf8");
-			const kind = classifyResponse(status, text);
+			const kind = pool.classifyResponse(status, text);
 			const retryAfter = upRes.headers["retry-after"];
 			if (kind === "passthrough") {
 				pool.releaseKey(k, false);
@@ -247,7 +247,8 @@ async function proxy(
 
 	const payload = pool.computeSignal();
 	const unavailableStates = ["quota_cooldown", "rpm_throttled", "upstream_blocked"];
-	if (last && payload.signal.rpm.available_keys === 0 && unavailableStates.includes(payload.state)) {
+	const availableKeys = payload?.signal?.rpm?.available_keys;
+	if (last && availableKeys === 0 && unavailableStates.includes(payload.state)) {
 		last = null;
 	}
 	if (last) {

@@ -1,7 +1,7 @@
 {
   "name": "pool-gate",
-  "version": "0.1.0",
-  "description": "Lightweight local model-pool gateway: OpenAI-compatible reverse proxy that schedules API keys by upstream quota/rate-limit state, plus a pure-function core and the pool-signal/1 signal contract. Zero runtime dependencies.",
+  "version": "0.2.0",
+  "description": "Lightweight local model-pool gateway: OpenAI-compatible reverse proxy that schedules API keys by upstream quota/rate-limit state, with a pure-function core, injectable scheduling policy and the pool-signal/1 signal contract. Zero runtime dependencies.",
   "keywords": [
     "ai-gateway",
     "llm",
@@ -23,14 +23,18 @@
     "pool-signal": "bin/pool-gate.mjs"
   },
   "exports": {
-    ".": "./src/core.ts",
+    ".": "./src/api.ts",
+    "./core": "./src/core.ts",
+    "./policy": "./src/policy.ts",
     "./config": "./src/config.ts",
+    "./loader": "./bin/ts-strip.mjs",
     "./package.json": "./package.json"
   },
   "files": [
     "bin",
     "src",
     "systemd",
+    "docs",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"

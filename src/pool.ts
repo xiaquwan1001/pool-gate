@@ -1,13 +1,10 @@
 import {
 	applyInfo,
-	blockReason,
-	budgetExhaustedUntil,
-	computeSignal,
+	failureCooldownMs,
 	makeKeyState,
-	mergeBucketCache,
-	nextRetryAfter,
 	normalizeInfo,
-	pickKey,
+	resolveBudgetUntil,
+	trimRpmTimes,
 	type KeyState,
 	type PoolConfig,
 } from "./core.ts";
@@ -19,14 +16,23 @@ import {
 	signalPath,
 	writeJsonAtomic,
 } from "./config.ts";
+import { resolvePolicy, type SchedulerPolicy } from "./policy.ts";
 import { fetchKeyInfo, type KeyInfoResult } from "./upstream.ts";
 
 type FetchKeyInfo = (cfg: PoolConfig, key: string, timeout?: number) => Promise<KeyInfoResult>;
+
+export interface PoolOptions {
+	fetchKeyInfo?: FetchKeyInfo;
+	now?: () => number;
+	/** 覆盖默认纯函数调度策略的部分字段。 */
+	policy?: Partial<SchedulerPolicy>;
+}
 
 export class Pool {
 	cfg: PoolConfig;
 	keys = new Map<string, KeyState>();
 	lastRefresh = 0;
+	readonly policy: SchedulerPolicy;
 	private cache: Record<string, Record<string, number>>;
 	private fetchImpl: FetchKeyInfo;
 	private now: () => number;
@@ -34,8 +40,9 @@ export class Pool {
 	private timer: NodeJS.Timeout | null = null;
 	private stopped = false;
 
-	constructor(cfg: PoolConfig, opts: { fetchKeyInfo?: FetchKeyInfo; now?: () => number } = {}) {
+	constructor(cfg: PoolConfig, opts: PoolOptions = {}) {
 		this.cfg = cfg;
+		this.policy = resolvePolicy(opts.policy);
 		this.fetchImpl = opts.fetchKeyInfo ?? fetchKeyInfo;
 		this.now = opts.now ?? (() => Date.now());
 		this.cache = readJson(cachePath(), {});
@@ -116,12 +123,16 @@ export class Pool {
 
 	acquireKey(exclude: Set<string> = new Set()): KeyState | null {
 		const now = this.now();
-		const k = pickKey(this.keys.values(), now, exclude);
+		const k = this.policy.pickKey(this.keys.values(), now, exclude);
 		if (!k) return null;
 		k.inflight += 1;
-		k.rpmTimes.push(now);
+		k.rpmTimes = trimRpmTimes([...k.rpmTimes, now], now);
 		k.lastUsed = now;
 		return k;
+	}
+
+	classifyResponse(status: number, bodyText: string): string {
+		return this.policy.classifyResponse(status, bodyText);
 	}
 
 	releaseKey(k: KeyState, success = false): void {
@@ -145,34 +156,7 @@ export class Pool {
 		if (kind === "budget") {
 			await this.refreshKey(k, 5);
 			now = this.now();
-			let until = budgetExhaustedUntil(k, now);
-			if (until <= now) {
-				const lowered = body.toLowerCase();
-				let dur: string | null = null;
-				for (const cand of ["24h", "12h", "3h"]) {
-					if (lowered.includes(cand)) {
-						dur = cand;
-						break;
-					}
-				}
-				let chosen: number | null = null;
-				if (dur === "24h") chosen = k.h24.reset;
-				else if (dur) chosen = k.buckets[dur]?.reset ?? null;
-				if (chosen != null) until = chosen;
-				else if (k.h24.reset != null) until = k.h24.reset;
-				else {
-					// 用户级日额度：按 CST 次日零点兜底
-					const CST = 8 * 3600 * 1000;
-					const local = new Date(now + CST);
-					const nextMidnightLocal = Date.UTC(
-						local.getUTCFullYear(),
-						local.getUTCMonth(),
-						local.getUTCDate() + 1,
-					);
-					until = nextMidnightLocal - CST;
-				}
-				if (until <= now) until = now + 300_000;
-			}
+			const until = resolveBudgetUntil(k, now, body);
 			k.exhaustedUntil = Math.max(k.exhaustedUntil, until);
 			k.cooldownUntil = 0;
 			k.lastStatus = "exhausted";
@@ -184,18 +168,15 @@ export class Pool {
 			k.lastError = "auth";
 			k.inflight = Math.max(0, k.inflight - 1);
 		} else if (kind === "rpm") {
-			let delay = 2;
-			const ra = Number(opts.retryAfter);
-			if (Number.isFinite(ra) && ra > 0) delay = ra;
-			delay = Math.max(1, Math.min(60, delay));
-			k.cooldownUntil = Math.max(k.cooldownUntil, now + delay * 1000);
+			const delayMs = failureCooldownMs("rpm", k.failCount, opts.retryAfter);
+			k.cooldownUntil = Math.max(k.cooldownUntil, now + delayMs);
 			k.lastStatus = "rate_limited";
 			k.lastError = "rpm";
 			k.failCount += 1;
 			k.inflight = Math.max(0, k.inflight - 1);
 		} else {
-			const delay = Math.min(30, 2 * 2 ** Math.min(k.failCount, 4));
-			k.cooldownUntil = Math.max(k.cooldownUntil, now + delay * 1000);
+			const delayMs = failureCooldownMs("upstream", k.failCount);
+			k.cooldownUntil = Math.max(k.cooldownUntil, now + delayMs);
 			k.lastStatus = "error";
 			k.lastError = "upstream";
 			k.failCount += 1;
@@ -211,11 +192,11 @@ export class Pool {
 	}
 
 	nextRetryAfter(nowMs?: number, includeQuota = true): number {
-		return nextRetryAfter(this.keys.values(), nowMs ?? this.now(), includeQuota);
+		return this.policy.nextRetryAfter(this.keys.values(), nowMs ?? this.now(), includeQuota);
 	}
 
 	computeSignal(nowMs?: number): Record<string, any> {
-		return computeSignal(this.keys.values(), this.lastRefresh, nowMs ?? this.now());
+		return this.policy.computeSignal(this.keys.values(), this.lastRefresh, nowMs ?? this.now());
 	}
 
 	writeSignal(nowMs?: number): Record<string, any> {
@@ -253,6 +234,6 @@ export class Pool {
 
 	/** 测试/诊断用：某 key 当前阻塞原因。 */
 	keyState(k: KeyState): string {
-		return blockReason(k, this.now()) ?? "ok";
+		return this.policy.blockReason(k, this.now()) ?? "ok";
 	}
 }

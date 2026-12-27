@@ -255,9 +255,15 @@ export function budgetExhaustedUntil(k: KeyState, nowMs: number): number {
 	return resets.length ? Math.max(...resets) : 0;
 }
 
+/** 纯函数：只保留最近 60s 的请求时间戳，返回新数组（不修改入参）。 */
+export function trimRpmTimes(times: readonly number[], nowMs: number): number[] {
+	const cutoff = nowMs - 60_000;
+	return times.filter((t) => t > cutoff);
+}
+
 export function rpmBlocked(k: KeyState, nowMs: number): boolean {
-	while (k.rpmTimes.length && nowMs - k.rpmTimes[0] >= 60_000) k.rpmTimes.shift();
-	return k.rpmLimit != null && k.rpmTimes.length >= k.rpmLimit;
+	if (k.rpmLimit == null) return false;
+	return trimRpmTimes(k.rpmTimes, nowMs).length >= k.rpmLimit;
 }
 
 export function blockReason(k: KeyState, nowMs: number): string | null {
@@ -334,6 +340,70 @@ export function nextRetryAfter(
 	}
 	if (!waits.length) return 5;
 	return Math.max(1, Math.round(Math.min(...waits) / 1000));
+}
+
+// ---------------------------------------------------------------------------
+// 失败处理的纯计算（Pool 只负责按结果落状态与做 IO）
+// ---------------------------------------------------------------------------
+
+/** Retry-After 头解析：支持秒数与 HTTP 日期；非法/缺失返回 null（纯函数）。 */
+export function parseRetryAfterSeconds(
+	value: string | string[] | null | undefined,
+	nowMs = 0,
+): number | null {
+	const raw = Array.isArray(value) ? value[0] : value;
+	if (raw == null) return null;
+	const text = String(raw).trim();
+	if (!text) return null;
+	const asNumber = Number(text);
+	if (Number.isFinite(asNumber)) return asNumber > 0 ? asNumber : null;
+	const dateMs = Date.parse(text);
+	if (!Number.isFinite(dateMs)) return null;
+	return Math.max(0, (dateMs - nowMs) / 1000);
+}
+
+/** 失败后的冷却毫秒数（rpm: 1..60s；upstream: 2,4,8,16,30s 退避）。 */
+export function failureCooldownMs(kind: string, failCount: number, retryAfter?: string | null): number {
+	if (kind === "rpm") {
+		const parsed = parseRetryAfterSeconds(retryAfter);
+		const delay = parsed != null && parsed > 0 ? parsed : 2;
+		return Math.round(Math.max(1, Math.min(60, delay)) * 1000);
+	}
+	return Math.min(30, 2 * 2 ** Math.min(failCount, 4)) * 1000;
+}
+
+/** CST (+08:00) 次日零点（ms epoch）。用户级日额度没有 reset 时的兜底。 */
+export function cstNextMidnightMs(nowMs: number): number {
+	const offset = CST_OFFSET_MS;
+	const local = new Date(nowMs + offset);
+	const nextLocal = Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate() + 1);
+	return nextLocal - offset;
+}
+
+/**
+ * budget 失败后该 key 的 exhaustedUntil 计算（纯函数）：
+ * 先用已刷新的额度桶；否则从错误体里找 3h/12h/24h；再退到 h24 reset；最后 CST 次日零点。
+ * 永不早于 nowMs + 300s（只要当前没有更晚的浏览器 reset）。
+ */
+export function resolveBudgetUntil(k: KeyState, nowMs: number, body = ""): number {
+	let until = budgetExhaustedUntil(k, nowMs);
+	if (until > nowMs) return until;
+	const lowered = (body ?? "").toLowerCase();
+	let dur: string | null = null;
+	for (const cand of ["24h", "12h", "3h"]) {
+		if (lowered.includes(cand)) {
+			dur = cand;
+			break;
+		}
+	}
+	let chosen: number | null = null;
+	if (dur === "24h") chosen = k.h24.reset;
+	else if (dur) chosen = k.buckets[dur]?.reset ?? null;
+	if (chosen != null) until = chosen;
+	else if (k.h24.reset != null) until = k.h24.reset;
+	else until = cstNextMidnightMs(nowMs);
+	if (until <= nowMs) until = nowMs + 300_000;
+	return until;
 }
 
 // ---------------------------------------------------------------------------
