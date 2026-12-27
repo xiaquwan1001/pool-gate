@@ -659,6 +659,94 @@ test("multi-upstream config normalization, legacy compat and health backoff", ()
 	assert.equal(isUpstreamAvailable(h, 3000), true);
 });
 
+test("health_check normalization defaults and active probe throttle/failure/recovery", async () => {
+	const defaults = normalizeUpstreams([{ name: "a", url: "http://a.test", health_check: {} }]);
+	assert.deepEqual(defaults[0].health_check, { interval_s: 30, timeout_s: 5 });
+
+	const { probeUpstreamHealth } = await import("../src/upstream.ts");
+	const probeServer = http.createServer((req, res) => {
+		if (req.url === "/fail") {
+			res.writeHead(503);
+			res.end("down");
+			return;
+		}
+		res.writeHead(404);
+		res.end("not found");
+	});
+	await new Promise((resolve) => probeServer.listen(0, "127.0.0.1", resolve));
+	const probePort = probeServer.address().port;
+	try {
+		const reachable = await probeUpstreamHealth(`http://127.0.0.1:${probePort}/`, 2);
+		assert.equal(reachable.ok, true, "任何 <500 的 HTTP 响应都算可达");
+		assert.equal(reachable.status, 404);
+		const unhealthy = await probeUpstreamHealth(`http://127.0.0.1:${probePort}/fail`, 2);
+		assert.equal(unhealthy.ok, false);
+		assert.equal(unhealthy.status, 503);
+	} finally {
+		await new Promise((resolve) => probeServer.close(resolve));
+	}
+
+	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pool-gate-probe-"));
+	const prevCfg = process.env.POOL_SIGNAL_CONFIG;
+	const prevState = process.env.POOL_SIGNAL_STATE_DIR;
+	const prevCache = process.env.POOL_SIGNAL_CACHE;
+	process.env.POOL_SIGNAL_CONFIG = path.join(tmp, "keys.json");
+	process.env.POOL_SIGNAL_STATE_DIR = path.join(tmp, "state");
+	process.env.POOL_SIGNAL_CACHE = path.join(tmp, "buckets.json");
+	fs.writeFileSync(
+		process.env.POOL_SIGNAL_CONFIG,
+		JSON.stringify({
+			upstreams: [
+				{ name: "a", url: "http://a.test", health_check: { interval_s: 10, timeout_s: 2 } },
+				{ name: "b", url: "http://b.test" },
+			],
+			keys: [
+				{ name: "k1", value: "v1", upstream: "a" },
+				{ name: "k2", value: "v2", upstream: "b" },
+			],
+		}),
+	);
+	try {
+		const { loadConfig } = await import("../src/config.ts");
+		const { Pool } = await import("../src/pool.ts");
+		let now = 1_000_000;
+		let ok = false;
+		const calls = [];
+		const pool = new Pool(loadConfig(), {
+			now: () => now,
+			probeUpstream: async (u, timeoutMs) => {
+				calls.push([u.name, timeoutMs]);
+				return ok ? { ok: true } : { ok: false, error: "ECONNREFUSED" };
+			},
+		});
+		await pool.probeUpstreamsOnce();
+		assert.deepEqual(calls, [["a", 2000]], "只有配置了 health_check 的端点会被探测");
+		assert.equal(pool.upstreamState("a").healthy, false);
+		assert.equal(pool.upstreamState("a").lastError, "ECONNREFUSED");
+		assert.equal(pool.upstreamState("b").healthy, true);
+
+		now += 5000;
+		await pool.probeUpstreamsOnce();
+		assert.equal(calls.length, 1, "未到 interval_s 不重复探测");
+
+		now += 6000;
+		ok = true;
+		await pool.probeUpstreamsOnce();
+		assert.equal(calls.length, 2, "到 interval_s 后再次探测");
+		assert.equal(pool.upstreamState("a").healthy, true, "探测成功清零失败并恢复");
+		assert.equal(pool.upstreamState("a").failCount, 0);
+		pool.stop();
+	} finally {
+		if (prevCfg === undefined) delete process.env.POOL_SIGNAL_CONFIG;
+		else process.env.POOL_SIGNAL_CONFIG = prevCfg;
+		if (prevState === undefined) delete process.env.POOL_SIGNAL_STATE_DIR;
+		else process.env.POOL_SIGNAL_STATE_DIR = prevState;
+		if (prevCache === undefined) delete process.env.POOL_SIGNAL_CACHE;
+		else process.env.POOL_SIGNAL_CACHE = prevCache;
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
+});
+
 test("legacy single-upstream config still behaves as one default group", async () => {
 	const up = new FakeUpstream();
 	up.mode = "ok";

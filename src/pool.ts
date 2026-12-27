@@ -17,7 +17,12 @@ import {
 	writeJsonAtomic,
 } from "./config.ts";
 import { resolvePolicy, type SchedulerPolicy } from "./policy.ts";
-import { fetchKeyInfo, type KeyInfoResult } from "./upstream.ts";
+import {
+	fetchKeyInfo,
+	probeUpstreamHealth,
+	type KeyInfoResult,
+	type ProbeResult,
+} from "./upstream.ts";
 import {
 	defaultUpstreamName,
 	initialUpstreamHealth,
@@ -37,8 +42,11 @@ type FetchKeyInfo = (
 	endpoint?: UpstreamConfig,
 ) => Promise<KeyInfoResult>;
 
+type ProbeUpstream = (upstream: UpstreamConfig, timeoutMs: number) => Promise<ProbeResult>;
+
 export interface PoolOptions {
 	fetchKeyInfo?: FetchKeyInfo;
+	probeUpstream?: ProbeUpstream;
 	now?: () => number;
 	/** 覆盖默认纯函数调度策略的部分字段。 */
 	policy?: Partial<SchedulerPolicy>;
@@ -55,15 +63,22 @@ export class Pool {
 	private rrCounter = 0;
 	private cache: Record<string, Record<string, number>>;
 	private fetchImpl: FetchKeyInfo;
+	private probeImpl: ProbeUpstream;
+	private lastProbe = new Map<string, number>();
+	private probing = new Set<string>();
 	private now: () => number;
 	private refreshPromise: Promise<void> | null = null;
 	private timer: NodeJS.Timeout | null = null;
+	private healthTimer: NodeJS.Timeout | null = null;
 	private stopped = false;
 
 	constructor(cfg: PoolConfig, opts: PoolOptions = {}) {
 		this.cfg = cfg;
 		this.policy = resolvePolicy(opts.policy);
 		this.fetchImpl = opts.fetchKeyInfo ?? fetchKeyInfo;
+		this.probeImpl =
+			opts.probeUpstream ??
+			((u, timeoutMs) => probeUpstreamHealth(u.url, timeoutMs / 1000));
 		this.now = opts.now ?? (() => Date.now());
 		this.cache = readJson(cachePath(), {});
 		this.applyUpstreams(cfg);
@@ -129,6 +144,7 @@ export class Pool {
 		this.applyUpstreams(cfg);
 		this.buildKeys(cfg, this.keys);
 		this.lastRefresh = 0;
+		this.lastProbe.clear();
 	}
 
 	upstreamForKey(k: KeyState | string): UpstreamConfig {
@@ -360,6 +376,34 @@ export class Pool {
 		return payload;
 	}
 
+	/** 主动探测：按各端点 `health_check.interval_s` 节流，首轮立即探测；成功清零/恢复，失败标记不可用并退避。 */
+	async probeUpstreamsOnce(): Promise<void> {
+		const now = this.now();
+		const jobs: Promise<void>[] = [];
+		for (const u of this.upstreams) {
+			const hc = u.health_check;
+			if (!hc) continue;
+			if (this.probing.has(u.name)) continue;
+			const last = this.lastProbe.get(u.name);
+			if (last !== undefined && now - last < hc.interval_s * 1000) continue;
+			this.lastProbe.set(u.name, now);
+			this.probing.add(u.name);
+			jobs.push(
+				Promise.resolve()
+					.then(() => this.probeImpl(u, hc.timeout_s * 1000))
+					.then(
+						(res) => {
+							if (res.ok) this.markUpstreamSuccess(u);
+							else this.markUpstreamFailure(u, res.error || "health_check");
+						},
+						(e) => this.markUpstreamFailure(u, String(e?.message || e)),
+					)
+					.finally(() => this.probing.delete(u.name)),
+			);
+		}
+		if (jobs.length) await Promise.all(jobs);
+	}
+
 	startBackground(): NodeJS.Timeout {
 		void this.refreshAll().then(() => this.writeSignal());
 		this.timer = setInterval(() => {
@@ -374,6 +418,13 @@ export class Pool {
 			}
 		}, 5000);
 		this.timer.unref?.();
+		this.healthTimer = setInterval(() => {
+			if (this.stopped) return;
+			void this.probeUpstreamsOnce().catch((e) =>
+				console.error(`[pool-gate] health_check error: ${e?.message || e}`),
+			);
+		}, 1000);
+		this.healthTimer.unref?.();
 		return this.timer;
 	}
 
@@ -381,6 +432,8 @@ export class Pool {
 		this.stopped = true;
 		if (this.timer) clearInterval(this.timer);
 		this.timer = null;
+		if (this.healthTimer) clearInterval(this.healthTimer);
+		this.healthTimer = null;
 	}
 
 	/** 测试/诊断用：某 key 当前阻塞原因。 */

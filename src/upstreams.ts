@@ -7,9 +7,12 @@
 
 export const DEFAULT_UPSTREAM = "https://api.llm.ustc.edu.cn";
 
+export const DEFAULT_HEALTH_INTERVAL_S = 30;
+export const DEFAULT_HEALTH_TIMEOUT_S = 5;
+
 export interface HealthCheckConfig {
-	interval_s?: number;
-	timeout_s?: number;
+	interval_s: number;
+	timeout_s: number;
 }
 
 export interface UpstreamConfig {
@@ -41,16 +44,13 @@ function positiveNumber(v: unknown): number | undefined {
 	return Number.isFinite(n) && n > 0 ? n : undefined;
 }
 
+/** `health_check` 对象出现即启用主动探测；缺省间隔/超时用 DEFAULT_HEALTH_* 补齐。 */
 function normalizeHealthCheck(raw: unknown): HealthCheckConfig | undefined {
-	if (!raw || typeof raw !== "object") return undefined;
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
 	const r = raw as Record<string, unknown>;
-	const interval_s = positiveNumber(r.interval_s ?? r.interval_seconds);
-	const timeout_s = positiveNumber(r.timeout_s ?? r.timeout_seconds);
-	if (interval_s == null && timeout_s == null) return undefined;
-	return {
-		...(interval_s != null ? { interval_s } : {}),
-		...(timeout_s != null ? { timeout_s } : {}),
-	};
+	const interval_s = positiveNumber(r.interval_s ?? r.interval_seconds) ?? DEFAULT_HEALTH_INTERVAL_S;
+	const timeout_s = positiveNumber(r.timeout_s ?? r.timeout_seconds) ?? DEFAULT_HEALTH_TIMEOUT_S;
+	return { interval_s, timeout_s };
 }
 
 function normalizeUrl(raw: unknown): string {

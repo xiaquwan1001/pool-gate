@@ -40,6 +40,7 @@ HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选
 - `server.ts` 通过 `GatewayServerOptions` 提供请求生命周期挂载点：`onRequest` 进入时、`routes` 在自定义路由匹配时、`transformRequest` 在 `POST /v1/*` 转发前改写请求体、`transformResponse` 在上游 2xx 响应流透传前改写响应流；均只作为可选接入点，不改变核心纯函数与 Pool 状态机。
 - 多上游配置：`upstreams: [{ name, url, weight?, health_check? }]`；旧 `upstream` 字段归一化为单元素 `default` 组。key 的 `upstream`/`group` 字段指定所属组，未指定落入默认上游；转发与 `/key/info` 刷新都按目标端点解析 URL。
 - 加权轮询把端点按 `weight` 展开为槽位并按计数器轮转；网络错误/5xx 将该端点标为不可用（指数退避 2/4/8/16/32/60s，到点后半开重试，成功清零）；应用层 4xx 不切换上游。`core.ts` 纯函数仍不感知上游，端点选择与健康转移都在 `upstreams.ts` / `Pool` 层。
+- 主动健康探测：配置了 `health_check` 的端点由 `Pool.startBackground()` 的 1s 定时器调用 `probeUpstreamsOnce()`，按各端点 `interval_s` 节流、首轮立即探测；`probeUpstreamHealth` 直连端点基础 URL（GET，无鉴权、不走系统代理），<500 响应算可达，5xx/网络错误/超时按失败记录（`markUpstreamFailure` 退避），成功则 `markUpstreamSuccess` 清零恢复；`probeUpstream` 可在 `PoolOptions` 注入替换（测试/自定义探测）。
 - 信号每次状态变更写 `signal.json`（原子 rename，0644），后台循环每 5s 刷一次；`signal` 子命令优先 HTTP `/pool/status`，失败回退读文件。
 
 ## 纯函数边界

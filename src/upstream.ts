@@ -42,6 +42,49 @@ export interface KeyInfoResult {
 	error?: string;
 }
 
+export interface ProbeResult {
+	ok: boolean;
+	status?: number;
+	error?: string;
+}
+
+/**
+ * 主动健康探测：直连端点基础 URL（GET），收到任何 <500 的 HTTP 响应即视为可达；
+ * 5xx、网络错误或超时视为不可用。不带 key，不经过系统代理。
+ */
+export function probeUpstreamHealth(endpointUrl: string, timeout = 5): Promise<ProbeResult> {
+	return new Promise((resolve) => {
+		let url: URL;
+		try {
+			url = new URL(endpointUrl);
+		} catch (e: any) {
+			resolve({ ok: false, error: String(e?.message || e) });
+			return;
+		}
+		const mod = url.protocol === "https:" ? https : http;
+		const req = mod.request(
+			{
+				hostname: url.hostname,
+				port: url.port || (url.protocol === "https:" ? 443 : 80),
+				path: `${url.pathname || "/"}${url.search}`,
+				method: "GET",
+				agent: false,
+			},
+			(res) => {
+				const status = res.statusCode ?? 0;
+				res.resume();
+				if (status >= 500) resolve({ ok: false, status, error: `HTTP ${status}` });
+				else resolve({ ok: status > 0, status });
+			},
+		);
+		req.setTimeout(timeout * 1000, () => {
+			req.destroy(new Error("timeout"));
+		});
+		req.on("error", (e) => resolve({ ok: false, error: String(e?.message || e) }));
+		req.end();
+	});
+}
+
 /** 拉取 /key/info（不经过系统代理，直连目标上游）。 */
 export function fetchKeyInfo(
 	cfg: UpstreamTarget,

@@ -91,7 +91,7 @@ pool-gate signal [--json]    # 输出 pool-signal/1 契约信号
 }
 ```
 
-- `upstreams[]`：`name` 唯一端点/组名，`url` 基础地址，`weight` 缺省 1（加权轮询比例），可选 `health_check`（`interval_s` / `timeout_s`，预留配置）。
+- `upstreams[]`：`name` 唯一端点/组名，`url` 基础地址，`weight` 缺省 1（加权轮询比例），可选 `health_check`（`interval_s` 默认 30s、`timeout_s` 默认 5s）：配置后网关每轮按间隔主动 GET 端点基础 URL，任何 <500 响应视为可达，5xx/网络错误/超时视为不可用并按指数退避，探测成功自动恢复（不带 key、不经过系统代理）。
 - 旧 `upstream` 字段继续兼容，等价于单元素 `default` 组；`upstreams` 存在时优先使用后者。
 - key 的 `upstream` 或 `group` 字段指定它归属的端点组（两者等价，`upstream` 优先）；未指定时落到默认上游（名为 `default` 的条目，否则第一个）。
 - `value` 支持 `$ENV` / `${ENV}` 引用；配置加载时展开。
