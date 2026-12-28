@@ -9,6 +9,8 @@
 
 import { Transform, type TransformCallback } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
+import { responseIssue } from "./response-stream.ts";
+import { poolError } from "./upstream-error.ts";
 
 type AnyObj = Record<string, any>;
 
@@ -338,8 +340,15 @@ export function createResponsesToChatStream(opts: {
 		} catch {
 			return;
 		}
+		if (finished) return;
 		const type = String(data?.type ?? eventName ?? "");
 		const response = data?.response;
+		// Standalone converter users may not have the gateway's upstream inspector.
+		if (responseIssue(data, eventName)?.code === "credential_risk") {
+			emit(stream, poolError("credential_risk", started));
+			finished = true;
+			return;
+		}
 
 		if (type === "response.created" || type === "response.in_progress") {
 			if (response) {
@@ -431,7 +440,8 @@ export function createResponsesToChatStream(opts: {
 				responseId = String(response.id ?? responseId);
 				if (response.model) model = String(response.model);
 			}
-			finalize(stream, response);
+			// The event itself is authoritative even if response.status was omitted.
+			finalize(stream, type === "response.incomplete" ? { ...response, status: "incomplete" } : response);
 			return;
 		}
 

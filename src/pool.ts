@@ -80,6 +80,9 @@ function upstreamFingerprint(u: UpstreamConfig): string {
 		models: u.models ?? [],
 		key_info: u.key_info !== false,
 		stream_buffer: u.stream_buffer ?? null,
+		inputModalities: u.inputModalities ?? null,
+		maxContextTokens: u.maxContextTokens ?? null,
+		maxConversationTurns: u.maxConversationTurns ?? null,
 		headers: stableHeaders(u.headers) ?? null,
 	});
 }
@@ -339,8 +342,7 @@ export class Pool {
 		for (const k of this.keys.values()) {
 			if (this.keyGroup.get(k.name) === upstream.name) candidates.push(k);
 		}
-		const k = this.policy.pickKey(candidates, nowMs, exclude);
-		return k ? this.takeKey(k, nowMs) : null;
+		return this.policy.pickKey(candidates, nowMs, exclude);
 	}
 
 	/**
@@ -350,9 +352,17 @@ export class Pool {
 	 */
 	acquireRoute(
 		exclude: Set<string> = new Set(),
-		opts: { model?: string } = {},
+		opts: { model?: string; preflight?: (target: UpstreamConfig) => boolean } = {},
 	): { key: KeyState; upstream: UpstreamConfig } | null {
 		const now = this.now();
+		const cfg = this.cfg;
+		// Run the check synchronously on this candidate, before taking a slot. Do
+		// not fall through to a different candidate on rejection or reload.
+		const reserve = (key: KeyState, upstream: UpstreamConfig) => {
+			if (opts.preflight && !opts.preflight(upstream)) return null;
+			if (this.cfg !== cfg || !this.upstreams.includes(upstream) || this.keys.get(key.name) !== key) return null;
+			return { key: this.takeKey(key, now), upstream };
+		};
 		const model = typeof opts.model === "string" && opts.model ? opts.model : undefined;
 		const supportsModel = (u: UpstreamConfig) =>
 			!model || !u.models || u.models.length === 0 || u.models.includes(model);
@@ -366,14 +376,17 @@ export class Pool {
 		if (healthy.length) {
 			const slots = weightedSlots(healthy);
 			const start = this.rrCounter % slots.length;
-			this.rrCounter += 1;
 			const seen = new Set<string>();
 			for (let i = 0; i < slots.length; i++) {
 				const u = slots[(start + i) % slots.length];
 				if (seen.has(u.name)) continue;
 				seen.add(u.name);
 				const k = this.pickKeyForUpstream(u, now, exclude);
-				if (k) return { key: k, upstream: u };
+				if (k) {
+					const route = reserve(k, u);
+					if (route) this.rrCounter++;
+					return route;
+				}
 			}
 		}
 		degraded.sort((a, b) => {
@@ -383,7 +396,7 @@ export class Pool {
 		});
 		for (const u of degraded) {
 			const k = this.pickKeyForUpstream(u, now, exclude);
-			if (k) return { key: k, upstream: u };
+			if (k) return reserve(k, u);
 		}
 		return null;
 	}

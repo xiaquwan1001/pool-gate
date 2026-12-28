@@ -1,3 +1,52 @@
+export type UpstreamErrorCode =
+	| "credential_risk"
+	| "unsupported_modality"
+	| "context_limit"
+	| "conversation_limit"
+	| "content_refusal"
+	| "stream_interrupted"
+	| "request_cancelled"
+	| "upstream_unavailable";
+
+const recovery = {
+	credential_risk: "review_request", unsupported_modality: "choose_compatible_upstream", context_limit: "reduce_context",
+	conversation_limit: "reduce_history", content_refusal: "stop", stream_interrupted: "stop",
+	request_cancelled: "stop", upstream_unavailable: "stop",
+} as const;
+
+/** Only the retry controller may authorize infrastructure retries before commit. */
+export function classifyTerminal(classification: UpstreamErrorCode, attempt: number, partial_output: boolean) {
+	return { classification, attempt, partial_output, recovery: recovery[classification], retryable: false,
+		request_scoped: !["upstream_unavailable", "stream_interrupted"].includes(classification) };
+}
+
+/** Fixed safe envelope; never interpolate untrusted upstream fields. */
+export function poolError(code: UpstreamErrorCode, partialOutput = false) {
+	const messages: Record<UpstreamErrorCode, string> = {
+		credential_risk: "Request blocked because it may contain credentials. Review the input and history.",
+		unsupported_modality: "Request blocked because the selected upstream does not support all input modalities.",
+		context_limit: "Request blocked because the selected upstream context limit would be exceeded.",
+		conversation_limit: "Request blocked because the selected upstream conversation limit would be exceeded.",
+		content_refusal: "The upstream refused this request.",
+		// Pi 1.12 retries some transport phrasings even after partial tool output.
+		stream_interrupted: "Stream interrupted. Check partial output and side effects before continuing.",
+		request_cancelled: "The request was cancelled before completion.",
+		upstream_unavailable: "The upstream is temporarily unavailable.",
+	};
+	return { error: { type: "invalid_request", code, message: messages[code] }, ...(partialOutput ? { partial_output: true } : {}) };
+}
+
+/** Only explicit credential-guard codes or interception semantics are terminal. */
+export function isCredentialRisk(value: unknown): boolean {
+	const text = errorText(value);
+	if (/\b(?:credential_risk|credential_detected|request_contains_credentials|secret_detected)\b/i.test(text)) return true;
+	if (/转发前(?:已)?(?:疑似凭据拦截|拦截[:：， ]*疑似凭据)|请求(?:中|内容)?.{0,20}(?:疑似|检测到|包含).{0,18}(?:凭据|密钥|访问令牌)|(?:凭据|密钥|访问令牌).{0,20}(?:转发前拦截|被拦截|检测到)/.test(text)) return true;
+	// Do not mistake a missing or invalid authentication header for a payload finding.
+	if (/\b(?:invalid|missing|incorrect|expired|malformed)\s+(?:authentication\s+)?(?:credentials?|(?:api|access)[_ -](?:key|token))\b/i.test(text) &&
+		!/\b(?:suspected|detected|intercepted|blocked)\b/i.test(text)) return false;
+	return /\b(?:request|input|prompt|payload)\b.{0,72}\b(?:suspected|contains?|detected|includes?)\b.{0,36}\b(?:credentials?|secrets?|(?:access|api)[_ -](?:key|token)|private key)\b|\b(?:credentials?|secrets?)\b.{0,36}\b(?:detected|intercepted|blocked)\b.{0,40}\b(?:request|input|prompt|forwarding)\b/i.test(text);
+}
+
 /** 只读上游协议定义的错误字段；不扫描回显的 input、messages、metadata 或正常输出。 */
 export function errorText(error: unknown): string {
 	if (typeof error === "string") return error;

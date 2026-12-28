@@ -8,6 +8,8 @@
  */
 export * from "./core.ts";
 export * from "./policy.ts";
+export type { AuditRecord } from "./audit.ts";
+export type { RequestGuardOptions, ModalityCounts } from "./request-guard.ts";
 export { Pool } from "./pool.ts";
 export {
 	createGatewayServer,

@@ -5,7 +5,7 @@
  * 所有 IO（配置、探测、落盘、HTTP）在 src/pool.ts、src/server.ts、src/config.ts。
  */
 
-import { httpErrorText, isContentRefusal } from "./upstream-error.ts";
+import { httpErrorText, isContentRefusal, isCredentialRisk } from "./upstream-error.ts";
 import {
 	defaultUpstreamName,
 	isUpstreamAvailable,
@@ -33,6 +33,7 @@ export type FailureKind =
 	| "payment"
 	| "upstream"
 	| "request"
+	| "credential_risk"
 	| "passthrough";
 
 /** 细粒度失败分类：语义 reason + 是否凭证问题（需要冷却/停用 key）。 */
@@ -104,6 +105,8 @@ export interface PoolConfig {
 	stream_idle_timeout_s?: number;
 	/** 流式（SSE）响应整包缓冲重试的全局开关（缺省 false）；上游可用 upstreams[].stream_buffer 覆盖。 */
 	stream_buffer?: boolean;
+	credentialGuard?: boolean;
+	audit?: boolean | { enabled?: boolean; maxEntries?: number; ttlMs?: number };
 }
 
 export const BUDGET_RE =
@@ -478,6 +481,13 @@ const CLIENT_NOT_ALLOWED_RE =
 	/permission_error|unsupported (?:client|client type)|client not allowed|不支持脚本|不支持.*中转|中转转发/i;
 
 const FAILURE_RULES: FailureRule[] = [
+	// A credential warning explicitly about request/input content is terminal and request-scoped.
+	{
+		match: (s, b) => s >= 400 && isCredentialRisk(b),
+		kind: "credential_risk",
+		reason: "credential_risk",
+		...REQUEST_SCOPED,
+	},
 	// 上游明确的内容/隐私安全拒绝：请求级拒绝，原样返回，不冷却 key、不切换上游、不重放敏感内容。
 	{
 		match: (s, b) => s >= 400 && isContentRefusal(b),
@@ -555,7 +565,7 @@ export function classifyResponse(status: number, bodyText: string): FailureKind 
 
 /** 是否为请求级问题（不冷却/停用健康 key，原样返回）。 */
 export function isRequestScopedFailure(kind: string): boolean {
-	return kind === "request" || kind === "passthrough";
+	return kind === "request" || kind === "credential_risk" || kind === "passthrough";
 }
 
 // ---------------------------------------------------------------------------

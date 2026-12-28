@@ -1,19 +1,24 @@
 import http from "node:http";
 import https from "node:https";
 
-import type { Readable } from "node:stream";
-import { StringDecoder } from "node:string_decoder";
+import { Readable } from "node:stream";
+import { createBrotliDecompress, createUnzip } from "node:zlib";
 
 import { HOP_HEADERS, isRequestScopedFailure, type KeyState } from "./core.ts";
-import { errorText, httpErrorText, isContentRefusal } from "./upstream-error.ts";
+import { classifyTerminal, poolError, type UpstreamErrorCode } from "./upstream-error.ts";
+import { bufferedFrames, jsonIssue, MAX_BUFFER_BYTES, ResponseInspection, type ResponseIssue } from "./response-stream.ts";
 import { chatToResponsesRequest, createResponsesToChatStream, responsesToChatResponse } from "./responses.ts";
 import { upstreamParts, type UpstreamParts } from "./upstream.ts";
 import type { UpstreamConfig } from "./upstreams.ts";
+import type { PoolConfig } from "./core.ts";
+import { guardRequest, inspectRequestPayload, isProtectedUpstream, safeGuardError, type GuardErrorCode, type RequestGuardOptions } from "./request-guard.ts";
+import { createAudit, noteAttempt, noteInput, noteTerminal, type AuditRecord } from "./audit.ts";
 
 export interface GatewayServer {
 	server: http.Server;
 	host: string;
 	port: number;
+	auditSnapshot(): AuditRecord[];
 	close(graceMs?: number): Promise<void>;
 }
 
@@ -24,6 +29,10 @@ export interface GatewayServer {
 export interface GatewayPool {
 	readonly cfg: {
 		models?: string[];
+		credentialGuard?: boolean;
+		keys?: PoolConfig["keys"];
+		disabledKeys?: PoolConfig["disabledKeys"];
+		audit?: PoolConfig["audit"];
 		timeout_s?: number;
 		first_byte_timeout_s?: number;
 		stream_idle_timeout_s?: number;
@@ -34,7 +43,7 @@ export interface GatewayPool {
 	acquireKey(exclude?: Set<string>): KeyState | null;
 	acquireRoute(
 		exclude?: Set<string>,
-		opts?: { model?: string },
+		opts?: { preflight?: (target: UpstreamConfig) => boolean; model?: string },
 	): { key: KeyState; upstream: UpstreamConfig } | null;
 	releaseKey(k: KeyState, success?: boolean): void;
 	noteFailure(
@@ -84,7 +93,7 @@ export type TransformResponse = (
 	ctx: ResponseContext,
 ) => MaybePromise<Readable | void>;
 
-export interface GatewayServerOptions {
+export interface GatewayServerOptions extends RequestGuardOptions {
 	/**
 	 * 自定义路由：键为 `"METHOD /path"`（如 `"GET /metrics"`），或仅 `"/path"` 匹配任意方法。
 	 * 在 onRequest 之后、内置路由之前匹配；处理器自行响应（可用 `sendJson` 外的标准 res API）。
@@ -138,9 +147,10 @@ export function createGatewayServer(
 	pool: GatewayPool,
 	options: GatewayServerOptions = {},
 ): GatewayServer {
+	const audit = createAudit(() => pool.cfg.audit);
 	const server = http.createServer((req, res) => {
-		handleRequest(pool, options, req, res).catch((e) => {
-			console.error(`[pool-gate] request error: ${e?.stack || e}`);
+		handleRequest(pool, options, req, res, audit).catch(() => {
+			console.error("[pool-gate] request error");
 			if (!res.headersSent) {
 				sendJson(res, 502, { error: { message: "internal gateway error", type: "upstream_error" } });
 			} else {
@@ -151,6 +161,7 @@ export function createGatewayServer(
 	server.keepAliveTimeout = 65_000;
 	return {
 		server,
+		auditSnapshot: audit.snapshot,
 		host: "",
 		port: 0,
 		close(graceMs = 1000) {
@@ -216,6 +227,7 @@ async function handleRequest(
 	options: GatewayServerOptions,
 	req: http.IncomingMessage,
 	res: http.ServerResponse,
+	audit: ReturnType<typeof createAudit>,
 ): Promise<void> {
 	const url = new URL(req.url || "/", "http://localhost");
 	const path = url.pathname;
@@ -259,14 +271,17 @@ async function handleRequest(
 			sendJson(res, 404, { error: { message: `not found: ${path}`, type: "not_found" } });
 			return;
 		}
+		audit.begin(res, path);
 		let body = await readBody(req);
+		// A hook may mutate its buffer in place. Retain the original only in this call.
+		const originalBody = options.transformRequest ? Buffer.from(body) : body;
 		const bodyCtx = makeContext(req, res, url, body);
 		if (options.transformRequest) {
 			const transformed = await options.transformRequest(body, bodyCtx);
 			body = normalizeRequestBody(transformed);
 			bodyCtx.body = body;
 		}
-		await proxy(pool, options, req, res, url, bodyCtx, body);
+		await proxy(pool, options, req, res, url, bodyCtx, body, originalBody);
 		return;
 	}
 
@@ -304,6 +319,7 @@ function sendUpstream(
 	body: Buffer,
 	headers: Record<string, string>,
 	key: string,
+	client: http.ServerResponse,
 	extraHeaders?: Record<string, string>,
 ): Promise<UpstreamResponse> {
 	return new Promise((resolve, reject) => {
@@ -328,26 +344,20 @@ function sendUpstream(
 		creq.setTimeout(Number(cfg.timeout_s || 1200) * 1000, () => {
 			creq.destroy(new Error("upstream timeout"));
 		});
+		// Cancellation must also interrupt the wait for upstream headers.
+		const cancel = () => { if (!client.writableEnded) creq.destroy(new Error("request_cancelled")); };
+		client.once("close", cancel);
+		creq.once("close", () => client.off("close", cancel));
 		creq.on("error", reject);
 		creq.end(body);
 	});
 }
 
-function readErrorBody(res: http.IncomingMessage, limit = 1024 * 1024): Promise<Buffer> {
-	return new Promise((resolve) => {
-		const chunks: Buffer[] = [];
-		let size = 0;
-		res.on("data", (c: Buffer) => {
-			if (size < limit) {
-				const take = c.subarray(0, limit - size);
-				chunks.push(take);
-				size += take.length;
-			}
-		});
-		res.on("end", () => resolve(Buffer.concat(chunks)));
-		res.on("error", () => resolve(Buffer.concat(chunks)));
-		res.on("close", () => resolve(Buffer.concat(chunks)));
-	});
+function parseRequest(body: Buffer): Record<string, any> | undefined {
+	try {
+		const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
+		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+	} catch { /* legacy routes may transport non-JSON */ }
 }
 
 async function proxy(
@@ -358,6 +368,7 @@ async function proxy(
 	url: URL,
 	ctx: RequestContext,
 	body: Buffer,
+	originalBody: Buffer,
 ): Promise<void> {
 	const path = url.pathname;
 	const cfg = pool.cfg;
@@ -370,41 +381,81 @@ async function proxy(
 	}
 	baseHeaders["Content-Length"] = String(body.length);
 
-	let clientStreaming = false;
-	let requestJson: Record<string, any> | undefined;
-	try {
-		requestJson = JSON.parse(body.toString("utf8"));
-		clientStreaming = requestJson?.stream === true;
-	} catch {
-		/* 非 JSON 体按流式透传处理 */
-	}
+	const requestJson = parseRequest(body);
+	const original = body === originalBody ? requestJson : parseRequest(originalBody);
+	const clientStreaming = requestJson?.stream === true;
 	const requestModel = typeof requestJson?.model === "string" ? requestJson.model : undefined;
+	if (cfg.audit && original) noteInput(res, cfg.models, requestModel, inspectRequestPayload(original).modalities);
+	function reject(code: GuardErrorCode) {
+		noteTerminal(res, code);
+		sendJson(res, 400, safeGuardError(code), { "x-pool-error": code });
+		return false;
+	}
 	const excluded = new Set<string>();
 	const maxAttempts = Math.max(1, Math.min(pool.enabledCount() || 1, Number(cfg.max_attempts || 6)));
 	let last: { status: number; headers: http.IncomingHttpHeaders; body: Buffer } | null = null;
 	let attempts = 0;
-	let clientGone = false;
+	let clientGone = res.destroyed;
 	res.on("close", () => {
 		if (!res.writableEnded) clientGone = true;
 	});
 
-	while (attempts < maxAttempts && !clientGone) {
-		attempts += 1;
-		const route = pool.acquireRoute(excluded, { model: requestModel });
+	while (attempts < maxAttempts && !clientGone && !res.headersSent) {
+		const active = pool.cfg;
+		let prepared: UpstreamConfig | undefined;
+		let sendBody = body;
+		const preflight = (target: UpstreamConfig): boolean => {
+			const convert = target.protocol === "openai-responses" && path === "/v1/chat/completions";
+			const protectedRoute = isProtectedUpstream(target, active.credentialGuard);
+			try {
+				if (convert) sendBody = Buffer.from(JSON.stringify(chatToResponsesRequest(requestJson ?? {})));
+				if (protectedRoute) {
+					const outbound = parseRequest(sendBody);
+					if (!original || !requestJson || !outbound) return reject("invalid_request");
+					const known = active.credentialGuard ? [...(active.keys ?? []), ...(active.disabledKeys ?? [])]
+						.map(k => k.value).filter(value => value?.length >= 8) : [];
+					const problem = guardRequest(original, requestJson, outbound, target, options, !!active.credentialGuard, known);
+					if (problem) return reject(problem);
+				}
+			} catch { return reject("invalid_request"); }
+			prepared = target;
+			return true;
+		};
+		const route = pool.acquireRoute(excluded, { model: requestModel, preflight });
+		if (res.headersSent) return;
 		if (!route) break;
+		// Older external GatewayPool implementations may not yet implement preflight.
+		if (prepared !== route.upstream && !preflight(route.upstream)) {
+			pool.releaseKey(route.key, false);
+			return;
+		}
+		attempts += 1;
+		noteAttempt(res, attempts);
 		const { key: k, upstream } = route;
+		// Both releaseKey and noteFailure consume the slot, including on the overflow path.
+		let settled = false;
+		const release = (success: boolean) => {
+			if (settled) return;
+			settled = true;
+			pool.releaseKey(k, success);
+		};
+		const failAttempt = async (kind: string, detail: string, text = "", retryAfter?: string) => {
+			if (settled) return;
+			settled = true;
+			await pool.noteFailure(k, kind, { body: text, retryAfter });
+			const log = `[pool-gate] upstream=${upstream.name} key=${k.name} ${detail} kind=${kind}`;
+			excluded.add(k.name);
+			console.log(`${log} action=rotate path=${path}`);
+		};
 		try {
-			// 地址解析和协议转换也在占用并发槽之后，失败时必须释放并执行故障转移。
+			// 地址解析在占用并发槽之后，失败时必须释放并执行故障转移。
 			const upParts = upstreamParts(upstream);
 			const upstreamPath = upParts.prefix + path.slice("/v1".length);
 			const convertResponses =
 				upstream.protocol === "openai-responses" && path === "/v1/chat/completions";
-			let sendBody = body;
 			let sendPath = upstreamPath;
 			const upstreamHeaders: Record<string, string> = { ...baseHeaders };
 			if (convertResponses) {
-				const converted = Buffer.from(JSON.stringify(chatToResponsesRequest(requestJson ?? {})), "utf8");
-				sendBody = converted;
 				sendPath = `${upParts.prefix}/responses`;
 				// 翻译需要明文 JSON / SSE，禁用压缩协商。
 				for (const hk of Object.keys(upstreamHeaders)) {
@@ -419,246 +470,95 @@ async function proxy(
 				sendBody,
 				upstreamHeaders,
 				k.value,
+				res,
 				upstream.headers,
 			);
 			const status = upRes.status;
-			if (status < 500) pool.markUpstreamSuccess(upstream);
-			if (status >= 200 && status < 300) {
-				console.log(`[pool-gate] upstream=${upstream.name} key=${k.name} status=${status} action=serve path=${path}`);
-				let outStream: Readable = upRes.res;
-				let transformed = false;
-				const sseResponse = isSseHeaders(upRes.headers);
-				// 即使请求了流，上游仍可能整包返回 JSON 错误，不能喂给 SSE 翻译器。
-				const jsonResponse = /(?:application\/json|\+json)\b/i.test(upRes.headers["content-type"] ?? "");
-				if (convertResponses && clientStreaming && !jsonResponse) {
-					const includeUsage = requestJson?.stream_options?.include_usage === true;
-					const sseStream = createResponsesToChatStream({ model: requestModel, includeUsage });
-					upRes.res.once("error", (error) => sseStream.destroy(error));
-					upRes.res.pipe(sseStream);
-					outStream = sseStream;
-					transformed = true;
-				}
-				if (options.transformResponse) {
-					const rctx: ResponseContext = {
-						...ctx,
-						key: k,
-						upstream,
-						status,
-						upstreamHeaders: upRes.headers,
-						body,
-					};
-					const next = await options.transformResponse(outStream, rctx);
-					if (next && next !== outStream) {
-						outStream = next;
-						transformed = true;
-					}
-				}
-				const abortStream = () => {
-					try {
-						upRes.req.destroy();
-						if (transformed) outStream.destroy();
-					} catch {
-						/* ignore */
-					}
-				};
-				const rotateBeforeResponse = async (reason: string): Promise<void> => {
-					abortStream();
-					if (clientGone) {
-						pool.releaseKey(k, false);
-						return;
-					}
-					pool.markUpstreamFailure(upstream, reason);
-					console.log(
-						`[pool-gate] upstream=${upstream.name} key=${k.name} error=${reason} action=rotate path=${path}`,
-					);
-					await pool.noteFailure(k, "upstream", { body: "" });
-					last = {
-						status: 502,
-						headers: {},
-						body: Buffer.from(
-							JSON.stringify({
-								error: {
-									message: `upstream stream error before response: ${reason}`,
-									type: "upstream_error",
-								},
-							}),
-						),
-					};
-					excluded.add(k.name);
-				};
-				const bufferStreaming =
-					clientStreaming && (upstream.stream_buffer ?? cfg.stream_buffer ?? false);
-				const inspectError = (chunk: Buffer) => sseResponse
-					? findSseErrorPayload(chunk.toString("utf8"))
-					: findJsonBodyError(chunk);
-				const appErrorReason = sseResponse ? "upstream_error_event" : "upstream_error_body";
-				const handleRefusal = (chunk: Buffer, err: unknown): boolean => {
-					if (err == null || !isContentRefusal(errorText(err))) return false;
-					pool.releaseKey(k, false);
-					abortStream();
-					console.log(
-						`[pool-gate] upstream=${upstream.name} key=${k.name} status=${status} action=refuse reason=content_refusal path=${path}`,
-					);
-					if (path === "/v1/responses" && sseResponse) {
-						// 原生 Responses 保留事件名、response.failed 及其错误结构，不注入 Chat 的 [DONE]。
-						writeBufferedResponse(res, upRes, transformed, chunk, { "x-pool-error": "content_refusal" });
-					} else {
-						sendContentRefusal(res, err, clientStreaming && sseResponse);
-					}
-					return true;
-				};
-				// 在写响应头前先拿到完整可判定的响应：
-				// - 非流式请求 / 启用 stream_buffer 的流式请求：缓冲完整响应体，
-				//   期间断流/静默超时/上游错误事件可安全换 key 重试；
-				// - 普通流式请求：等第一块数据（或干净结束）即可，之后透传。
-				if (!clientStreaming || bufferStreaming || jsonResponse) {
-					const whole = await readWholeBody(outStream, res, streamIdleTimeoutMs(cfg), MAX_BUFFER_BYTES);
-					if (whole.type === "complete") {
-						const appErr = bufferStreaming || !transformed ? inspectError(whole.body) : null;
-						if (appErr != null) {
-							if (handleRefusal(whole.body, appErr)) return;
-							await rotateBeforeResponse(appErrorReason);
-							continue;
-						}
-						pool.releaseKey(k, true);
-						if (convertResponses && !clientStreaming) {
-							try {
-								const parsedResp = JSON.parse(whole.body.toString("utf8"));
-								const chatResp = responsesToChatResponse(parsedResp, requestModel);
-								writeBufferedResponse(res, upRes, true, Buffer.from(JSON.stringify(chatResp), "utf8"), {
-									"Content-Type": "application/json",
-								});
-							} catch (e: any) {
-								console.error(`[pool-gate] responses translate failed: ${e?.name || "Error"}`);
-								writeBufferedResponse(
-									res,
-									{ ...upRes, status: 502 },
-									true,
-									Buffer.from(JSON.stringify({
-										error: { message: "upstream response translation failed", type: "upstream_error" },
-									}), "utf8"),
-									{ "Content-Type": "application/json" },
-								);
-							}
-							return;
-						}
-						writeBufferedResponse(res, upRes, transformed, whole.body);
-						return;
-					}
-					if (whole.type === "overflow") {
-						pool.releaseKey(k, true);
-						for (let i = whole.chunks.length - 1; i >= 0; i--) {
-							try {
-								outStream.unshift(whole.chunks[i]);
-							} catch {
-								break;
-							}
-						}
-						streamSuccess(res, upRes, outStream, transformed, {
-							pool,
-							key: k,
-							upstream,
-							clientGone: () => clientGone,
-							idleTimeoutMs: streamIdleTimeoutMs(cfg),
-							path,
-							scanSse: convertResponses,
-						});
-						return;
-					}
-					if (whole.type === "client_gone") {
-						pool.releaseKey(k, false);
-						abortStream();
-						return;
-					}
-					// 可能已收到完整拒绝事件，随后上游直接断开；此时同样禁止换 key 重放。
-					if (whole.chunks.length && (bufferStreaming || !transformed)) {
-						const partial = Buffer.concat(whole.chunks);
-						if (handleRefusal(partial, inspectError(partial))) return;
-					}
-					const reason = whole.type === "timeout" ? "stream_idle_timeout" : whole.reason;
-					await rotateBeforeResponse(reason);
-					continue;
-				}
-				const first = await readFirstChunk(outStream, res, firstByteTimeoutMs(cfg));
-				if (first.type === "client_gone") {
-					pool.releaseKey(k, false);
-					abortStream();
-					return;
-				}
-				if (first.type === "error" || first.type === "timeout") {
-					const reason = first.type === "timeout" ? "first_byte_timeout" : first.reason;
-					await rotateBeforeResponse(reason);
-					continue;
-				}
-				if (first.type === "data" && first.chunk) {
-					const appErr = inspectError(first.chunk);
-					if (appErr != null) {
-						if (handleRefusal(first.chunk, appErr)) return;
-						await rotateBeforeResponse(appErrorReason);
-						continue;
-					}
-				}
-				pool.releaseKey(k, true);
-				streamSuccess(res, upRes, outStream, transformed, {
-					pool,
-					key: k,
-					upstream,
-					clientGone: () => clientGone,
-					idleTimeoutMs: streamIdleTimeoutMs(cfg),
-					path,
-					scanSse: convertResponses,
-				});
+			const httpError = status < 200 || status >= 300;
+			const native = path === "/v1/responses";
+			const jsonResponse = /(?:application\/json|\+json)\b/i.test(upRes.headers["content-type"] ?? "");
+			const sse = isSseHeaders(upRes.headers) || (!httpError && clientStreaming && !jsonResponse);
+			if (upRes.headers["x-pool-error"] === "credential_risk") {
+				upRes.req.destroy();
+				release(false);
+				if (!clientGone) sendTerminalError(res, "credential_risk", native, false);
 				return;
 			}
-			const errBody = await readErrorBody(upRes.res);
+			const result = await consumeResponse(upRes, {
+				...ctx, key: k, upstream, status, upstreamHeaders: upRes.headers, body,
+			}, cfg, sse, convertResponses, requestJson, options.transformResponse);
+			if (clientGone || res.destroyed) {
+				release(false);
+				return;
+			}
+			const issue = result.issue;
+			if (issue?.code) {
+				const cause = classifyTerminal(issue.code, attempts, res.headersSent || !!result.toolOutput);
+				noteTerminal(res, cause.classification);
+				release(false);
+				console.log(`[pool-gate] upstream=${upstream.name} key=${k.name} status=${status} action=refuse reason=${issue.code}`);
+				if (httpError && result.body && (issue.code === "content_refusal" || issue.code === "context_limit")) {
+					sendUpstreamError(res, status, upRes.headers, result.body, { "x-pool-error": issue.code });
+				} else if (issue.code === "content_refusal") {
+					sendContentRefusal(res, issue, sse, native);
+				} else {
+					sendTerminalError(res, cause.classification, native, cause.partial_output);
+				}
+				return;
+			}
+			if (result.failure) {
+				const reason = result.failure;
+				pool.markUpstreamFailure(upstream, reason);
+				if (res.headersSent || result.toolOutput || result.interrupted) {
+					noteTerminal(res, "stream_interrupted");
+					// Irreversible: no retry, including same_key and buffered tool deltas.
+					settled = true;
+					await pool.noteFailure(k, "upstream");
+					console.log(`[pool-gate] upstream=${upstream.name} key=${k.name} action=truncate reason=${reason}`);
+					// A committed tool delta followed by a bare socket reset invites an SDK retry.
+					// Only append an error when we own complete SSE frames (no arbitrary hook).
+					if (res.headersSent && !(sse && result.toolOutput && !options.transformResponse)) res.destroy();
+					else sendTerminalError(res, "stream_interrupted", native, Boolean(result.toolOutput));
+					return;
+				}
+				await failAttempt("upstream", `error=${reason}`);
+				last = { status: 502, headers: { "x-pool-error": "upstream_unavailable" }, body: Buffer.from(JSON.stringify(poolError("upstream_unavailable"))) };
+				continue;
+			}
+			if (status < 500) pool.markUpstreamSuccess(upstream);
+			if (!httpError) {
+				release(true);
+				if (sse) res.end();
+				else writeBufferedResponse(res, upRes, result.body!, convertResponses);
+				return;
+			}
+			const errBody = result.body!;
 			const text = errBody.toString("utf8");
 			const kind = pool.classifyResponse(status, text);
 			const retryAfter = upRes.headers["retry-after"];
 			if (isRequestScopedFailure(kind)) {
-				pool.releaseKey(k, false);
-				if (status >= 400 && isContentRefusal(httpErrorText(text))) {
-					console.log(
-						`[pool-gate] upstream=${upstream.name} key=${k.name} status=${status} action=refuse reason=content_refusal path=${path}`,
-					);
-					sendUpstreamError(res, status, upRes.headers, errBody, { "x-pool-error": "content_refusal" });
-				} else {
-					sendUpstreamError(res, status, upRes.headers, errBody);
-				}
+				release(false);
+				if (kind === "credential_risk") sendTerminalError(res, "credential_risk", native, false);
+				else sendUpstreamError(res, status, upRes.headers, errBody);
 				return;
 			}
 			if (status >= 500) pool.markUpstreamFailure(upstream, `HTTP ${status}`);
-			console.log(
-				`[pool-gate] upstream=${upstream.name} key=${k.name} status=${status} kind=${kind} action=rotate path=${path}`,
-			);
-			await pool.noteFailure(k, kind, {
-				retryAfter: Array.isArray(retryAfter) ? retryAfter[0] : retryAfter,
-				body: text,
-			});
+			await failAttempt(kind, `status=${status}`, text, retryAfter);
 			last = { status, headers: upRes.headers, body: errBody };
-			excluded.add(k.name);
-		} catch (e: any) {
-			if (clientGone) {
-				pool.releaseKey(k, false);
+		} catch {
+			if (settled || clientGone || res.headersSent || res.destroyed) {
+				release(false);
+				if (!clientGone && !res.writableEnded) res.destroy();
 				return;
 			}
-			pool.markUpstreamFailure(upstream, e?.name || "Error");
-			console.log(
-				`[pool-gate] upstream=${upstream.name} key=${k.name} error=${e?.name || "Error"} action=rotate path=${path}`,
-			);
-			await pool.noteFailure(k, "upstream", { body: "" });
-			last = {
-				status: 502,
-				headers: {},
-				body: Buffer.from(
-					JSON.stringify({
-						error: { message: `upstream connection error: ${e?.name || "Error"}`, type: "upstream_error" },
-					}),
-				),
-			};
-			excluded.add(k.name);
+			pool.markUpstreamFailure(upstream, "connection_error");
+			await failAttempt("upstream", "error=connection_error");
+			last = { status: 502, headers: { "x-pool-error": "upstream_unavailable" }, body: Buffer.from(JSON.stringify(poolError("upstream_unavailable"))) };
 		}
 	}
 
+	if (clientGone || res.headersSent) return;
+	noteTerminal(res, "upstream_unavailable");
 	const payload = pool.computeSignal();
 	const unavailableStates = ["quota_cooldown", "rpm_throttled", "upstream_blocked"];
 	const availableKeys = payload?.signal?.rpm?.available_keys;
@@ -690,161 +590,186 @@ async function proxy(
 	);
 }
 
-const MAX_BUFFER_BYTES = 64 * 1024 * 1024;
-
 function isSseHeaders(headers: http.IncomingHttpHeaders): boolean {
 	const ct = headers["content-type"];
 	const text = Array.isArray(ct) ? ct.join(",") : String(ct || "");
 	return /text\/event-stream/i.test(text);
 }
 
-function parseSseErrorPayload(line: string): unknown {
-	const t = line.trim();
-	if (!t.startsWith("data:")) return null;
-	const payload = t.slice(5).trim();
-	if (!payload.startsWith("{")) return null;
-	try {
-		const event = JSON.parse(payload);
-		if (event?.type === "response.failed") return event.response?.error ?? event.error ?? { message: "upstream response failed" };
-		if (event?.type === "error") return event.error ?? event;
-		return event?.error ?? null;
-	} catch {
-		return null;
-	}
+interface ResponseResult {
+	body?: Buffer;
+	issue?: ResponseIssue;
+	failure?: string;
+	interrupted?: boolean;
+	toolOutput?: boolean;
 }
 
-function findSseErrorPayload(text: string): unknown {
-	let first: unknown = null;
-	for (const line of text.split(/\r?\n/)) {
-		const err = parseSseErrorPayload(line);
-		if (err == null) continue;
-		// 缓冲区内同时包含多条错误时，明确拒绝优先，不能因先看到传输故障而重放。
-		if (isContentRefusal(errorText(err))) return err;
-		first ??= err;
-	}
-	return first;
-}
-
-export function findJsonBodyError(body: Buffer): unknown {
-	const text = body.toString("utf8").trim();
-	if (!text.startsWith("{")) return null;
-	try {
-		const obj = JSON.parse(text);
-		if (obj.choices !== undefined && (!Array.isArray(obj.choices) || obj.choices.length)) return null;
-		if (obj.error) return obj.error;
-		if (obj.status === "failed") return obj.incomplete_details ?? { message: "upstream response failed" };
-	} catch {
-		/* 非 JSON */
-	}
-	return null;
-}
-
-/** Chat 客户端收到一个错误，不把拒绝改写成成功的助手回答。 */
-function sendContentRefusal(res: http.ServerResponse, err: unknown, streaming: boolean): void {
-	if (res.headersSent) return;
-	const payload = { error: typeof err === "string" ? { message: err, type: "content_refusal", code: "content_refusal" } : err };
-	if (streaming) {
-		const body = Buffer.from(`data: ${JSON.stringify(payload)}\n\ndata: [DONE]\n\n`, "utf8");
-		res.writeHead(200, {
-			"Content-Type": "text/event-stream; charset=utf-8",
-			"Content-Length": String(body.length),
-			"Cache-Control": "no-cache",
-			"x-pool-error": "content_refusal",
-		});
-		try {
-			res.end(body);
-		} catch {
-			/* client gone */
-		}
-		return;
-	}
-	sendJson(res, 400, payload, { "x-pool-error": "content_refusal" });
-}
-
-type WholeBodyResult =
-	| { type: "complete"; body: Buffer }
-	| { type: "overflow"; chunks: Buffer[] }
-	| { type: "error"; reason: string; chunks: Buffer[] }
-	| { type: "timeout"; chunks: Buffer[] }
-	| { type: "client_gone" };
-
-/** 缓冲非流式 2xx 响应体；断流/报错/静默超时视为可重试，超过上限退回流式透传。 */
-function readWholeBody(
-	outStream: Readable,
-	clientRes: http.ServerResponse,
-	timeoutMs: number,
-	maxBytes: number,
-): Promise<WholeBodyResult> {
+function waitForDrain(res: http.ServerResponse): Promise<void> {
 	return new Promise((resolve) => {
-		let settled = false;
-		const chunks: Buffer[] = [];
-		let size = 0;
-		let timer: NodeJS.Timeout | null = null;
-		const cleanup = () => {
-			outStream.off("data", onData);
-			outStream.off("end", onEnd);
-			outStream.off("error", onError);
-			outStream.off("aborted", onAborted);
-			outStream.off("close", onClose);
-			clientRes.off("close", onClientClose);
-			if (timer) clearTimeout(timer);
+		const done = () => {
+			res.off("drain", done);
+			res.off("close", done);
+			resolve();
 		};
-		const settle = (r: WholeBodyResult) => {
-			if (settled) return;
-			settled = true;
-			cleanup();
-			outStream.pause();
-			resolve(r);
-		};
-		const bump = () => {
-			if (timeoutMs <= 0 || settled) return;
-			if (timer) clearTimeout(timer);
-			timer = setTimeout(() => settle({ type: "timeout", chunks }), timeoutMs);
-			timer.unref?.();
-		};
-		const onData = (c: Buffer | string) => {
-			const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
-			chunks.push(buf);
-			size += buf.length;
-			if (size > maxBytes) {
-				settle({ type: "overflow", chunks });
-				return;
-			}
-			bump();
-		};
-		const onEnd = () => settle({ type: "complete", body: Buffer.concat(chunks) });
-		const onError = (e: any) => settle({ type: "error", chunks, reason: String(e?.message || e?.name || "stream_error") });
-		const onAborted = () => settle({ type: "error", chunks, reason: "aborted" });
-		const onClose = () => {
-			if (!settled) settle({ type: "error", chunks, reason: "premature_close" });
-		};
-		const onClientClose = () => settle({ type: "client_gone" });
-		outStream.on("data", onData);
-		outStream.once("end", onEnd);
-		outStream.once("error", onError);
-		outStream.once("aborted", onAborted);
-		outStream.once("close", onClose);
-		clientRes.once("close", onClientClose);
-		bump();
+		res.once("drain", done);
+		res.once("close", done);
 	});
 }
 
-function writeBufferedResponse(
-	res: http.ServerResponse,
+/** Read the upstream once. Only the proxy owns the slot, and settles it after this returns. */
+async function consumeResponse(
 	upRes: UpstreamResponse,
-	transformed: boolean,
-	body: Buffer,
-	headerOverrides?: Record<string, string>,
-): void {
-	const headers = copyHeaders(upRes.headers, true);
-	if (transformed) {
-		for (const hk of Object.keys(headers)) {
-			if (hk.toLowerCase() === "content-encoding") delete headers[hk];
+	ctx: ResponseContext,
+	cfg: GatewayPool["cfg"],
+	sse: boolean,
+	convert: boolean,
+	request: Record<string, any> | undefined,
+	hook?: TransformResponse,
+): Promise<ResponseResult> {
+	const { res } = ctx;
+	const httpError = upRes.status < 200 || upRes.status >= 300;
+	const inspect = new ResponseInspection();
+	const streams: Readable[] = [upRes.res];
+	let timer: NodeJS.Timeout | undefined;
+	let failure: string | undefined;
+	const abort = () => {
+		for (const stream of streams) stream.destroy();
+		upRes.req.destroy();
+	};
+	const tick = () => {
+		clearTimeout(timer);
+		const first = !inspect.received && sse;
+		const ms = first ? firstByteTimeoutMs(cfg) : streamIdleTimeoutMs(cfg);
+		if (ms > 0) {
+			timer = setTimeout(() => {
+				failure = first ? "first_byte_timeout" : "stream_idle_timeout";
+				abort();
+			}, ms);
+			timer.unref();
 		}
+	};
+	const track = (stream: Readable) => {
+		const prev = streams.at(-1)!;
+		prev.once("error", () => stream.destroy(new Error("upstream_stream_error")));
+		// The response hook can be asynchronous: keep errors handled until iteration begins.
+		stream.on("error", () => {});
+		streams.push(stream);
+	};
+	res.once("close", abort);
+	tick();
+	try {
+		let source: Readable = upRes.res;
+		const encoding = upRes.headers["content-encoding"]?.toLowerCase();
+		if (encoding && encoding !== "identity") {
+			if (!["br", "gzip", "deflate"].includes(encoding)) return { interrupted: true, failure: "unsupported_response_encoding" };
+			const decoder = encoding === "br" ? createBrotliDecompress() : createUnzip();
+			track(decoder);
+			source = source.pipe(decoder);
+			delete upRes.headers["content-encoding"];
+		}
+		const raw = inspect.read(source, sse, tick, httpError);
+		let output: AsyncIterable<Buffer> = raw;
+		if (!httpError && ((convert && sse) || hook)) {
+			// Detect refusals and tool output *before* translation (including events a hook drops).
+			let stream: Readable = Readable.from(raw, { objectMode: false });
+			stream.on("error", () => {});
+			streams.push(stream);
+			if (convert && sse) {
+				const translated = createResponsesToChatStream({
+					model: request?.model, includeUsage: request?.stream_options?.include_usage === true,
+				});
+				track(translated);
+				stream = stream.pipe(translated);
+			}
+			if (hook) {
+				const next = await hook(stream, ctx);
+				if (next && next !== stream) {
+					track(next);
+					stream = next;
+				}
+			}
+			output = stream;
+		}
+		if (!httpError && sse && (ctx.upstream?.stream_buffer ?? cfg.stream_buffer)) output = bufferedFrames(output);
+		const parts: Buffer[] = [];
+		let size = 0;
+		for await (const chunk of output) {
+			if (res.destroyed || failure) break;
+			if (!sse || httpError) {
+				const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+				size += part.length;
+				if (size > (httpError ? 1024 * 1024 : MAX_BUFFER_BYTES)) {
+					inspect.interrupted = true;
+					break;
+				}
+				parts.push(part);
+				continue;
+			}
+			if (inspect.issue || inspect.interrupted) break;
+			if (!res.headersSent) res.writeHead(upRes.status, copyHeaders(upRes.headers, true));
+			if (!res.write(chunk)) {
+				clearTimeout(timer);
+				await waitForDrain(res);
+				tick();
+			}
+		}
+		if ((!sse || httpError) && !failure && !inspect.interrupted && (!inspect.issue || httpError)) {
+			let body = parts.length === 1 ? parts[0] : Buffer.concat(parts);
+			if (hook && !httpError) inspect.issue = jsonIssue(body);
+			if (convert && !httpError && !inspect.issue) {
+				body = Buffer.from(JSON.stringify(responsesToChatResponse(JSON.parse(body.toString("utf8")), request?.model)));
+			}
+			return { body, issue: inspect.issue };
+		}
+	} catch {
+		failure ??= "upstream_stream_error";
+	} finally {
+		clearTimeout(timer);
+		res.off("close", abort);
+		abort();
 	}
-	if (headerOverrides) {
-		for (const [hk, hv] of Object.entries(headerOverrides)) headers[hk] = hv;
+	if (inspect.terminal === "incomplete") noteTerminal(res, "incomplete");
+	if (inspect.issue) failure = sse ? "upstream_error_event" : "upstream_error_body";
+	if (!failure && sse && !inspect.terminal) failure = "stream_missing_terminal";
+	return {
+		issue: inspect.issue, failure: failure ?? (inspect.interrupted ? "stream_interrupted" : undefined),
+		interrupted: inspect.interrupted, toolOutput: inspect.toolOutput,
+	};
+}
+
+function sendTerminalError(res: http.ServerResponse, code: UpstreamErrorCode, native: boolean, partial: boolean): void {
+	noteTerminal(res, code);
+	const payload = poolError(code, partial || res.headersSent);
+	if (!res.headersSent) {
+		sendJson(res, 400, payload, { "x-pool-error": code });
+		return;
 	}
+	// No success sentinel and no late headers. Native Responses uses a named, typed error event.
+	const event = native ? { ...payload, ...payload.error, type: "error" } : payload;
+	res.end((native ? "event: error\n" : "") + "data: " + JSON.stringify(event) + "\n\n");
+}
+
+function sendContentRefusal(res: http.ServerResponse, issue: ResponseIssue, sse: boolean, native: boolean): void {
+	const error = issue.error;
+	const payload = { error: typeof error === "string" ? { message: error, type: "content_refusal", code: "content_refusal" } : error };
+	if (!sse) {
+		sendJson(res, 400, payload, { "x-pool-error": "content_refusal" });
+		return;
+	}
+	if (!res.headersSent) res.writeHead(200, {
+		"Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache", "x-pool-error": "content_refusal",
+	});
+	res.end(native && issue.frame ? issue.frame : "data: " + JSON.stringify(payload) + "\n\ndata: [DONE]\n\n");
+}
+
+export function findJsonBodyError(body: Buffer): unknown {
+	const issue = jsonIssue(body);
+	return issue?.code === "credential_risk" ? poolError(issue.code).error : issue?.error ?? null;
+}
+
+function writeBufferedResponse(res: http.ServerResponse, upRes: UpstreamResponse, body: Buffer, convert: boolean): void {
+	const headers = copyHeaders(upRes.headers, true);
+	if (convert) headers["content-type"] = "application/json";
 	headers["Content-Length"] = String(body.length);
 	res.writeHead(upRes.status, headers);
 	try {
@@ -868,220 +793,6 @@ function firstByteTimeoutMs(cfg: GatewayPool["cfg"]): number {
 
 function streamIdleTimeoutMs(cfg: GatewayPool["cfg"]): number {
 	return positiveSeconds(cfg.stream_idle_timeout_s, DEFAULT_STREAM_IDLE_TIMEOUT_S) * 1000;
-}
-
-type FirstChunkResult =
-	| { type: "data"; chunk?: Buffer }
-	| { type: "end" }
-	| { type: "error"; reason: string }
-	| { type: "timeout" }
-	| { type: "client_gone" };
-
-/**
- * 在写响应头前读取上游第一块数据（读取后 unshift 回缓冲，交给后续 pipe）。
- * 净结束返回 end；错误/提前关闭返回 error；超时返回 timeout；客户端断开返回 client_gone。
- */
-function readFirstChunk(
-	outStream: Readable,
-	clientRes: http.ServerResponse,
-	timeoutMs: number,
-): Promise<FirstChunkResult> {
-	return new Promise((resolve) => {
-		let settled = false;
-		let timer: NodeJS.Timeout | null = null;
-		const cleanup = () => {
-			outStream.off("readable", onReadable);
-			outStream.off("end", onEnd);
-			outStream.off("error", onError);
-			outStream.off("aborted", onAborted);
-			outStream.off("close", onClose);
-			clientRes.off("close", onClientClose);
-			if (timer) clearTimeout(timer);
-		};
-		const settle = (r: FirstChunkResult, chunk?: Buffer) => {
-			if (settled) return;
-			let result = r;
-			if (chunk) {
-				try {
-					outStream.unshift(chunk);
-				} catch {
-					result = { type: "error", reason: "unshift_failed" };
-				}
-			}
-			settled = true;
-			cleanup();
-			resolve(result);
-		};
-		const onReadable = () => {
-			let chunk: Buffer | string | null;
-			try {
-				chunk = outStream.read();
-			} catch (e: any) {
-				settle({ type: "error", reason: String(e?.message || "read_error") });
-				return;
-			}
-			if (chunk !== null) {
-				const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-				settle({ type: "data", chunk: buf }, buf);
-			}
-		};
-		const onEnd = () => settle({ type: "end" });
-		const onError = (e: any) => settle({ type: "error", reason: String(e?.message || e?.name || "stream_error") });
-		const onAborted = () => settle({ type: "error", reason: "aborted" });
-		const onClose = () => {
-			if (!settled) settle({ type: "error", reason: "premature_close" });
-		};
-		const onClientClose = () => settle({ type: "client_gone" });
-		outStream.on("readable", onReadable);
-		outStream.once("end", onEnd);
-		outStream.once("error", onError);
-		outStream.once("aborted", onAborted);
-		outStream.once("close", onClose);
-		clientRes.once("close", onClientClose);
-		if (timeoutMs > 0) {
-			timer = setTimeout(() => settle({ type: "timeout" }), timeoutMs);
-			timer.unref?.();
-		}
-	});
-}
-
-interface StreamSuccessDeps {
-	pool: GatewayPool;
-	key: KeyState;
-	upstream: UpstreamConfig;
-	clientGone: () => boolean;
-	idleTimeoutMs: number;
-	path: string;
-	/** transformed 流是否仍是 SSE（如 openai-responses 翻译流），以便继续扫描上游错误事件。 */
-	scanSse?: boolean;
-}
-
-function streamSuccess(
-	res: http.ServerResponse,
-	upRes: UpstreamResponse,
-	outStream: Readable = upRes.res,
-	transformed = false,
-	deps?: StreamSuccessDeps,
-): void {
-	const headers = copyHeaders(upRes.headers, true);
-	const cl = upRes.headers["content-length"];
-	if (cl && !transformed) headers["Content-Length"] = Array.isArray(cl) ? cl[0] : cl;
-	res.writeHead(upRes.status, headers);
-
-	let finished = false;
-	let failed = false;
-	let refused = false;
-	let refusalLogged = false;
-	let idleTimer: NodeJS.Timeout | null = null;
-	const clearIdle = () => {
-		if (idleTimer) clearTimeout(idleTimer);
-		idleTimer = null;
-	};
-	const logRefusal = (clientGone: boolean) => {
-		if (refusalLogged || !deps) return;
-		refusalLogged = true;
-		console.log(
-			`[pool-gate] upstream=${deps.upstream.name} key=${deps.key.name} action=refuse reason=content_refusal${clientGone ? " client_gone=1" : ""} path=${deps.path}`,
-		);
-	};
-	const fail = (reason: string) => {
-		if (finished || failed) return;
-		failed = true;
-		clearIdle();
-		const clientGone = deps ? deps.clientGone() : false;
-		if (deps && refused) {
-			// 上游已明确内容/隐私拒绝：不冷却 key、不标记上游，尽量把已透传的错误事件正常收尾。
-			logRefusal(clientGone);
-			try {
-				outStream.unpipe(res);
-				upRes.req.destroy();
-			} catch {
-				/* ignore */
-			}
-			try {
-				if (!res.writableEnded) res.end();
-			} catch {
-				/* ignore */
-			}
-			return;
-		}
-		if (deps) {
-			console.log(
-				`[pool-gate] upstream=${deps.upstream.name} key=${deps.key.name} action=truncate reason=${reason}${clientGone ? " client_gone=1" : ""} path=${deps.path}`,
-			);
-			if (!clientGone) {
-				deps.pool.markUpstreamFailure(deps.upstream, reason);
-				void Promise.resolve(deps.pool.noteFailure(deps.key, "upstream", { body: "" })).catch(() => {});
-			}
-		}
-		try {
-			res.destroy();
-		} catch {
-			/* ignore */
-		}
-	};
-	const bumpIdle = () => {
-		if (!deps || deps.idleTimeoutMs <= 0 || finished || failed) return;
-		clearIdle();
-		idleTimer = setTimeout(() => {
-			if (finished || failed) return;
-			const reason = "stream_idle_timeout";
-			try {
-				upRes.req.destroy(new Error(reason));
-			} catch {
-				/* ignore */
-			}
-			fail(reason);
-		}, deps.idleTimeoutMs);
-		idleTimer.unref?.();
-	};
-
-	outStream.pipe(res);
-	const scanSse = isSseHeaders(upRes.headers) && (!transformed || Boolean(deps?.scanSse));
-	const sseDecoder = new StringDecoder("utf8");
-	let ssePending = "";
-	const onData = (c: Buffer | string) => {
-		bumpIdle();
-		if (!scanSse || finished || failed) return;
-		const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
-		ssePending += sseDecoder.write(buf);
-		let nl: number;
-		while ((nl = ssePending.indexOf("\n")) >= 0) {
-			const line = ssePending.slice(0, nl).replace(/\r$/, "");
-			ssePending = ssePending.slice(nl + 1);
-			const err = parseSseErrorPayload(line);
-			if (err != null) {
-				if (isContentRefusal(errorText(err))) {
-					refused = true;
-					logRefusal(deps?.clientGone() ?? false);
-					return;
-				}
-				fail("upstream_error_event");
-				return;
-			}
-		}
-		if (ssePending.length > 1024 * 1024) ssePending = ssePending.slice(-4096);
-	};
-	outStream.on("data", onData);
-	outStream.once("end", () => {
-		finished = true;
-		clearIdle();
-	});
-	outStream.on("error", (e: any) => fail(String(e?.message || e?.name || "stream_error")));
-	outStream.once("aborted", () => fail("aborted"));
-	outStream.once("close", () => {
-		if (!finished) fail("premature_close");
-	});
-	bumpIdle();
-	res.on("close", () => {
-		clearIdle();
-		try {
-			upRes.req.destroy();
-			if (transformed) outStream.destroy();
-		} catch {
-			/* ignore */
-		}
-	});
 }
 
 function sendUpstreamError(

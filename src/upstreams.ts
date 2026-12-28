@@ -16,6 +16,12 @@ export interface HealthCheckConfig {
 }
 
 export type UpstreamProtocol = "openai-chat" | "openai-responses";
+export const INPUT_MODALITIES = ["text", "image", "audio", "file"] as const;
+export type InputModality = typeof INPUT_MODALITIES[number];
+
+export function validModalities(value: unknown): value is InputModality[] {
+	return Array.isArray(value) && value.length > 0 && value.every(m => INPUT_MODALITIES.includes(m));
+}
 
 export interface UpstreamConfig {
 	name: string;
@@ -28,6 +34,11 @@ export interface UpstreamConfig {
 	models?: string[];
 	/** 是否拉取 /key/info 额度信息；默认 true，不支持该接口的上游显式设 false。 */
 	key_info?: boolean;
+	/** Input modalities this endpoint has explicitly verified. Missing means legacy/unrestricted. */
+	inputModalities?: InputModality[];
+	/** Trusted host-provided limits; the gateway never estimates tokens or turns from user text. */
+	maxContextTokens?: number;
+	maxConversationTurns?: number;
 	/** 转发到该上游时附加/覆盖的请求头（例如特定客户端 User-Agent）。 */
 	headers?: Record<string, string>;
 	/**
@@ -100,6 +111,11 @@ export function normalizeUpstreams(rawUpstreams: unknown, legacyUpstream?: strin
 			: undefined;
 		const key_info = raw?.key_info === false ? false : undefined;
 		const stream_buffer = typeof raw?.stream_buffer === "boolean" ? raw.stream_buffer : undefined;
+		const { inputModalities, maxContextTokens, maxConversationTurns } = raw;
+		if (inputModalities !== undefined && !validModalities(inputModalities)) throw new Error("Invalid inputModalities");
+		for (const limit of [maxContextTokens, maxConversationTurns]) {
+			if (limit !== undefined && (!Number.isSafeInteger(limit) || limit <= 0)) throw new Error("Invalid request limit");
+		}
 		let headers: Record<string, string> | undefined;
 		if (raw?.headers && typeof raw.headers === "object" && !Array.isArray(raw.headers)) {
 			const pairs: Record<string, string> = {};
@@ -117,6 +133,9 @@ export function normalizeUpstreams(rawUpstreams: unknown, legacyUpstream?: strin
 			...(models && models.length ? { models } : {}),
 			...(key_info === false ? { key_info: false } : {}),
 			...(stream_buffer !== undefined ? { stream_buffer } : {}),
+			...(inputModalities ? { inputModalities: [...inputModalities] } : {}),
+			...(maxContextTokens !== undefined ? { maxContextTokens } : {}),
+			...(maxConversationTurns !== undefined ? { maxConversationTurns } : {}),
 			...(headers ? { headers } : {}),
 		});
 	};

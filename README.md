@@ -112,7 +112,7 @@ pool-gate signal [--json]    # 输出 pool-signal/1 契约信号
 - `value` 支持 `$ENV` / `${ENV}` 引用；配置加载时展开。
 - `keys` 命令修改后向网关 pid 发 `SIGHUP` 热重载；手动编辑文件后发 `kill -HUP $(...)` 即可。热重载是细粒度的：网关对比新旧配置，只重建发生变化的 upstream/key，只刷新受影响 key 的额度，未变更上游的健康状态、探测节流与未变更 key 的冷却/额度/inflight/运行期停用状态全部保留，不重启进程、不打断其他上游的在途请求。
 - `max_attempts` 默认 6（单请求最多轮换几个 key）；`timeout_s` 默认 1200 秒。
-- `first_byte_timeout_s`（默认 120 秒，0 = 关闭）：上游返回 2xx 后、网关**尚未向客户端写响应头前**等第一块数据的上限。期间上游断流 / 报错 / 超时会视为可重试的上游失败：标记上游不可用、冷却该 key 并换 key 重试（客户端还没收到任何字节，重试安全）。
+- `first_byte_timeout_s`（默认 120 秒，0 = 关闭）：流式响应首块数据的等待上限。未提交、没有工具输出或终止证据的临时故障才可按策略重试；客户端尚未收到字节本身不保证重放安全。
 - `stream_idle_timeout_s`（默认 300 秒，0 = 关闭）：已经开始向客户端透传后，上游流连续无数据的静默超时；超时按断流处理（同一套失败记账 + 断开客户端连接）。
 - schema 严格校验：`version` 仅支持 `1`（缺省兼容旧文件）；上述字段之外的未知字段（含 `keys[]` 项、`upstreams[]` 项、`health_check` 子字段）加载即报错。
 
@@ -126,6 +126,23 @@ pool-gate signal [--json]    # 输出 pool-signal/1 契约信号
 | pid | `~/.local/state/pool-signal/gateway.pid` | `POOL_SIGNAL_STATE_DIR` |
 | 监听地址覆盖 | 配置内 `listen` | `POOL_SIGNAL_LISTEN` |
 | 关闭时在途连接宽限 | 300ms | `POOL_SIGNAL_SHUTDOWN_GRACE_MS` |
+
+## 请求保护（显式启用）
+
+顶层 `credentialGuard: true` 对所有候选生效；每个 `upstreams[]` 可单独声明 `inputModalities`（非空数组，取值 text/image/audio/file）、正整数 `maxContextTokens` 和 `maxConversationTurns`。旧配置默认不启用本地准入。只允许文本的目标示例（合入原配置，保留现有路由和认证）：
+
+~~~json
+{
+  "credentialGuard": true,
+  "upstreams": [{ "name": "primary", "url": "https://api.example.org", "inputModalities": ["text"], "maxContextTokens": 250000, "maxConversationTurns": 100 }]
+}
+~~~
+
+内置 Pool 选中目标后同步预检，允许才占用。每次尝试核对原始 JSON、transformRequest 结果和实际出站 JSON。受保护路由无法检查、含不支持的结构化媒体、转换会丢失内容时拒绝，不删图代发。凭据判据检查正文的已知值和高置信结构，不检查网关认证头，也不能证明安全。编程接口可注入同步 credentialDetector(value, { location }) 补充检测；可信计量由 contextTokenCounter(payload, stage) 和 conversationTurnCounter(payload, stage) 提供（stage 为 original/transformed/outbound）。计量未知时不推测；CLI 不内置计量器，不会仅凭配置数字提前拒绝。旧第三方 GatewayPool 应在占用前实现 acquireRoute 的同步 preflight 回调，未实现时仅能在占用后、发送前复检。
+
+本地拒绝 HTTP 400 + x-pool-error 和 error.code，网关到上游为零次。明确的上游凭据拦截（包括 HTTP、2xx 内嵌错误及 SSE 错误）优先于自定义重试，终因为 credential_risk，不轮换、不惩罚池、不回显原错误。已提交后使用协议错误或中断，不补写头。其它 pool-error v1 终因包括 unsupported_modality、context_limit、conversation_limit、content_refusal、stream_interrupted、request_cancelled、upstream_unavailable。不要把断流当作已完成或可安全重放；客户端 SDK 的重试独立于本服务。
+
+可选顶层 audit: true 或 { enabled: true, maxEntries: 256, ttlMs: 86400000 }。只在服务进程内存中保存内置 POST 反代的一条结算记录，默认关闭，最多 256 条、24 小时，读写时淘汰。通过 gateway.auditSnapshot() 取副本，无 HTTP 接口。模型只记配置列表序号，未知模型和未计量用量为 null；不保存请求正文、身份、工具参数或错误原文。
 
 ## HTTP 面
 
@@ -153,12 +170,7 @@ pool-gate signal [--json]    # 输出 pool-signal/1 契约信号
   - **请求问题**（`requestScoped: true`，原样返回，不冷却健康 key、不轮换 key、不切换上游、不标记上游不可用）：
     - `400`（`invalid_request`）、`404`/`410`（模型下架）、`413`（`payload_too_large`）、`422` 非额度（`unprocessable_entity`）、`400/413/422` 且含 context-too-large 文本（`context_too_large`）等语义均保留上游响应。
     - 上游明确拒绝内容（例如错误码 `content_policy_violation` 或 `content_filter`）归类为 `content_refusal`，不再重放。HTTP 错误保留原状态和响应体；2xx 内嵌拒绝在 Chat SSE 中返回错误事件，原生 Responses SSE 保留原事件，JSON 返回 400。尚未发送响应头时附带 `x-pool-error: content_refusal`。
-- **流中断（断流）**：上游 2xx 响应已开始后连接提前关闭/报错/静默超时（客户端常见表现为 `TransferEncodingError` / `APIConnectionError` / `Response payload is not completed`）：
-  - 非流式请求（`stream` 非 true）：网关先缓冲完整响应体再写给客户端（上限 64 MiB，超限退回流式透传）；缓冲期间断流/静默超时会**透明换 key 重试**，客户端无感；
-  - 流式请求第一块数据前：换 key 重试（见 `first_byte_timeout_s`），不向客户端提交任何字节；
-  - 2xx 但负载是其他上游应用错误（OpenAI/LiteLLM 的 `data: {"error": ...}` SSE 事件，或非流式 JSON `{"error": ...}`）：与断流同等对待，按上游失败记账并换 key 重试（未提交任何字节时透明重试）；
-  - 流式请求第一块数据后：无法安全重放（可能重复输出），若上游错误事件命中内容/隐私拒绝则仅记录 `action=refuse` 日志并结束本次流，不惩罚 key/上游；否则按普通断流记录 `action=truncate` 日志、标记上游不可用并把该 key 短冷却，然后断开客户端连接让客户端自己重试（下一次请求会优先避开这只 key / 上游，短冷却/退避到点即可重试，不会永久封死整池）；
-  - 可选 `stream_buffer: true`（默认关闭，顶层或 `upstreams[]` 按端点覆盖）：整包缓冲流式响应，确认无断流或错误事件后再一次性返回，代价是失去实时输出。超过 64 MiB 退回流式透传。
+- **流结算**：SSE 按事件跨块检查；正常 incomplete 与无终帧 EOF 分开处理。提交或出现部分工具增量后不再由网关重放。内置 SSE 管线在已提交工具增量后遇到断流，会在完整帧边界发 `stream_interrupted` 错误事件，不补成功终帧；无法保证边界时断开连接。`stream_buffer` 默认关闭；开启时最多缓冲 64 MiB，溢出后继续按帧检查，不退化为原始字节直通。JSON 需要完整检查（正常响应 64 MiB、错误响应 1 MiB），超限时拒绝而非透传未检查的前缀。已取消的请求不再尝试。
 - 全不可用 → `429` + `Retry-After` + `x-pool-state`。
 - 只监听回环；日志不含 key 明文。
 
@@ -230,4 +242,4 @@ npm run validate  # 以上三者
 
 - 网关只绑定本机地址；不要把 `4000` 直接暴露公网（没有鉴权层）。
 - key 值只在发往上游时放入 `Authorization: Bearer`；日志只打 key 名和状态。
-- `pool-gate` 不做请求审计、对话缓存或模型改写；只在配置指定时做协议转换。
+- 不缓存对话或改写模型；审计只在显式启用时保存有界计数。

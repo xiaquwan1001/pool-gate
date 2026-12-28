@@ -23,7 +23,9 @@
 | `src/pool.ts` | 每 key 可变状态、`/key/info` 刷新循环、失败状态落盘、信号文件原子写 |
 | `src/server.ts` | `node:http` 反代、SSE 流式透传、失败轮换、429 汇总；只依赖窄接口 `GatewayPool`（`acquireKey`/`acquireRoute`/`noteFailure`/`computeSignal` 等），并提供可选请求生命周期钩子 `routes`/`onRequest`/`transformRequest`/`transformResponse`（不传时行为不变） |
 | `src/responses.ts` | Chat Completions 与 Responses 请求、JSON 及 SSE 事件的格式转换 |
-| `src/upstream-error.ts` | 提取上游错误字段，识别明确的请求级拒绝 |
+| `src/request-guard.ts` | 内置反代在占用前检查原始、转换后和出站请求；启用方式及可信计量见 [请求保护](../README.md#请求保护显式启用) |
+| `src/upstream-error.ts` / `src/response-stream.ts` | 提取上游协议错误，逐帧检查后再转换、缓冲或透传；已提交或出现工具输出后不再重放 |
+| `src/audit.ts` | 可选有界内存审计；finish/close 只结算一次，不持有正文 |
 | `src/cli.ts` | `serve` / `budget` / `keys` / `signal`、SIGHUP 热重载 |
 | `src/config.ts` | 路径（环境变量覆盖）、原子 JSON 写、`$ENV` 展开、严格配置 schema 校验（`version`/未知字段报错，旧 `keys.json` 无 version 自动兼容）、配置归一化（兼容旧 `upstream` 与 `upstreams[]`） |
 | `src/upstream.ts` | 目标上游 URL/路径前缀解析与直连 `/key/info` 拉取（不走系统代理） |
@@ -75,6 +77,8 @@ HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选
 
 | 上游结果 | 分类（reason） | 状态变化 | 是否换 key |
 | --- | --- | --- | --- |
+| 本地受保护请求预检失败 | `credential_risk` / `unsupported_modality` / 可信计量超限 / 无法检查 | 不占用、不消耗 RPM、不发往上游 | 否 |
+| 上游错误明确命中疑似凭据 | `credential_risk`（requestScoped） | 比通用内容拒绝和自定义分类优先，仅返回固定安全错误，不惩罚池 | 否 |
 | `422` 含预算关键词 | `budget`（budget） | 刷新 key 额度后 `exhaustedUntil = max(..., reset 兜底)` | 是 |
 | `429` + 预算关键词 | `budget`（budget） | 同上 | 是 |
 | `429` + 其他（RPM） | `rpm`（rate_limit） | `cooldownUntil = now + clamp(Retry-After||2s, 1..60s)`，`failCount++` | 是 |
@@ -90,7 +94,7 @@ HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选
 | `400` 其他 | `request`（invalid_request） | 同上 | 否 |
 | 其他 `4xx` / 未知 | `request`（client_error）/ `passthrough` | 同上 | 否 |
 
-凭证问题（`auth` / `payment` / `budget` / `rpm` / `upstream`，`credential: true`）会冷却或停用 key 并轮换；请求问题（`request` / `passthrough`，`requestScoped: true`）原样返回上游响应，不连累健康 key。
+凭证问题（`auth` / `payment` / `budget` / `rpm` / `upstream`，`credential: true`）会冷却或停用 key 并轮换；请求问题（`request` / `passthrough` / `credential_risk`，`requestScoped: true`）不连累健康 key；凭据风险不透传原文。
 
 `budget` 的 reset 优先级：已刷新额度桶正在耗尽 → 错误体里出现的 `3h/12h/24h` 对应桶 reset → `h24.reset` → CST 次日零点；最终不早于 `now + 300s`（若前面没有更晚的 reset）。全不可用且符合条件时返回 `429 + Retry-After + x-pool-state`。
 

@@ -6,6 +6,7 @@ import type { PoolConfig } from "./core.ts";
 import {
 	DEFAULT_UPSTREAM,
 	normalizeUpstreams,
+	validModalities,
 	type KeyEntry,
 } from "./upstreams.ts";
 
@@ -64,6 +65,8 @@ const TOP_LEVEL_FIELDS = new Set([
 	"first_byte_timeout_s",
 	"stream_idle_timeout_s",
 	"stream_buffer",
+	"credentialGuard",
+	"audit",
 ]);
 const KEY_FIELDS = new Set(["name", "value", "upstream", "group"]);
 const UPSTREAM_FIELDS = new Set([
@@ -77,6 +80,9 @@ const UPSTREAM_FIELDS = new Set([
 	"key_info",
 	"headers",
 	"stream_buffer",
+	"inputModalities",
+	"maxContextTokens",
+	"maxConversationTurns",
 ]);
 const HEALTH_CHECK_FIELDS = new Set([
 	"interval_s",
@@ -131,6 +137,19 @@ export function validateConfigObject(raw: unknown, source = configPath()): Recor
 	if (raw.stream_buffer !== undefined && typeof raw.stream_buffer !== "boolean") {
 		throw new Error(`config ${source}: stream_buffer 必须是布尔值`);
 	}
+	if (raw.credentialGuard !== undefined && typeof raw.credentialGuard !== "boolean") {
+		throw new Error(`config ${source}: credentialGuard 必须是布尔值`);
+	}
+	if (raw.audit !== undefined && raw.audit !== true && raw.audit !== false && !isPlainObject(raw.audit)) {
+		throw new Error(`config ${source}: audit 必须是布尔值或对象`);
+	}
+	if (isPlainObject(raw.audit)) {
+		rejectUnknownFields(raw.audit, new Set(["enabled", "maxEntries", "ttlMs"]), "audit", source);
+		if (raw.audit.enabled !== undefined && typeof raw.audit.enabled !== "boolean") throw new Error(`config ${source}: audit.enabled 必须是布尔值`);
+		for (const field of ["maxEntries", "ttlMs"]) {
+			if (raw.audit[field] !== undefined && (!Number.isSafeInteger(raw.audit[field]) || raw.audit[field] <= 0)) throw new Error(`config ${source}: audit.${field} 必须是正整数`);
+		}
+	}
 	if (raw.upstreams !== undefined) {
 		if (!Array.isArray(raw.upstreams)) throw new Error(`config ${source}: upstreams 必须是数组`);
 		raw.upstreams.forEach((item, idx) => {
@@ -162,6 +181,14 @@ export function validateConfigObject(raw: unknown, source = configPath()): Recor
 			}
 			if (item.stream_buffer !== undefined && typeof item.stream_buffer !== "boolean") {
 				throw new Error(`config ${source}: upstreams[${idx}].stream_buffer 必须是布尔值`);
+			}
+			if (item.inputModalities !== undefined) {
+				if (!validModalities(item.inputModalities)) {
+					throw new Error(`config ${source}: upstreams[${idx}].inputModalities 必须是非空模态数组`);
+				}
+			}
+			for (const field of ["maxContextTokens", "maxConversationTurns"]) {
+				if (item[field] !== undefined && (!Number.isSafeInteger(item[field]) || item[field] <= 0)) throw new Error(`config ${source}: upstreams[${idx}].${field} 必须是正整数`);
 			}
 			if (item.headers !== undefined) {
 				if (!isPlainObject(item.headers)) {
@@ -218,6 +245,8 @@ export function loadConfig(): PoolConfig {
 		first_byte_timeout_s: raw.first_byte_timeout_s,
 		stream_idle_timeout_s: raw.stream_idle_timeout_s,
 		stream_buffer: raw.stream_buffer,
+		...(raw.audit !== undefined ? { audit: raw.audit } : {}),
+		...(raw.credentialGuard !== undefined ? { credentialGuard: raw.credentialGuard } : {}),
 	};
 	return cfg;
 }
