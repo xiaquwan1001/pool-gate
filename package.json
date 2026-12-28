@@ -47,8 +47,8 @@
     "pack:dry": "npm pack --dry-run"
   },
   "devDependencies": {
-    "@types/node": "^22.16.0",
-    "typescript": "^5.8.0"
+    "@types/node": "latest",
+    "typescript": "latest"
   },
   "repository": {
     "type": "git",
