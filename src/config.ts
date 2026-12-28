@@ -63,9 +63,21 @@ const TOP_LEVEL_FIELDS = new Set([
 	"timeout_s",
 	"first_byte_timeout_s",
 	"stream_idle_timeout_s",
+	"stream_buffer",
 ]);
 const KEY_FIELDS = new Set(["name", "value", "upstream", "group"]);
-const UPSTREAM_FIELDS = new Set(["name", "url", "base_url", "weight", "health_check"]);
+const UPSTREAM_FIELDS = new Set([
+	"name",
+	"url",
+	"base_url",
+	"weight",
+	"health_check",
+	"protocol",
+	"models",
+	"key_info",
+	"headers",
+	"stream_buffer",
+]);
 const HEALTH_CHECK_FIELDS = new Set([
 	"interval_s",
 	"interval_seconds",
@@ -116,6 +128,9 @@ export function validateConfigObject(raw: unknown, source = configPath()): Recor
 	if (raw.models !== undefined && !Array.isArray(raw.models)) {
 		throw new Error(`config ${source}: models 必须是数组`);
 	}
+	if (raw.stream_buffer !== undefined && typeof raw.stream_buffer !== "boolean") {
+		throw new Error(`config ${source}: stream_buffer 必须是布尔值`);
+	}
 	if (raw.upstreams !== undefined) {
 		if (!Array.isArray(raw.upstreams)) throw new Error(`config ${source}: upstreams 必须是数组`);
 		raw.upstreams.forEach((item, idx) => {
@@ -131,6 +146,32 @@ export function validateConfigObject(raw: unknown, source = configPath()): Recor
 					`upstreams[${idx}].health_check`,
 					source,
 				);
+			}
+			if (item.protocol !== undefined && item.protocol !== "openai-chat" && item.protocol !== "openai-responses") {
+				throw new Error(
+					`config ${source}: upstreams[${idx}].protocol 仅支持 "openai-chat" 或 "openai-responses"`,
+				);
+			}
+			if (item.models !== undefined) {
+				if (!Array.isArray(item.models) || item.models.some((m: unknown) => typeof m !== "string")) {
+					throw new Error(`config ${source}: upstreams[${idx}].models 必须是字符串数组`);
+				}
+			}
+			if (item.key_info !== undefined && typeof item.key_info !== "boolean") {
+				throw new Error(`config ${source}: upstreams[${idx}].key_info 必须是布尔值`);
+			}
+			if (item.stream_buffer !== undefined && typeof item.stream_buffer !== "boolean") {
+				throw new Error(`config ${source}: upstreams[${idx}].stream_buffer 必须是布尔值`);
+			}
+			if (item.headers !== undefined) {
+				if (!isPlainObject(item.headers)) {
+					throw new Error(`config ${source}: upstreams[${idx}].headers 必须是对象`);
+				}
+				for (const [hk, hv] of Object.entries(item.headers)) {
+					if (typeof hv !== "string") {
+						throw new Error(`config ${source}: upstreams[${idx}].headers.${hk} 必须是字符串`);
+					}
+				}
 			}
 		});
 	}
@@ -176,6 +217,7 @@ export function loadConfig(): PoolConfig {
 		timeout_s: raw.timeout_s,
 		first_byte_timeout_s: raw.first_byte_timeout_s,
 		stream_idle_timeout_s: raw.stream_idle_timeout_s,
+		stream_buffer: raw.stream_buffer,
 	};
 	return cfg;
 }

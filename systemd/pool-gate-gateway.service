@@ -14,6 +14,7 @@ Type=simple
 ExecStart=@NODE@ @BIN@ serve
 Restart=on-failure
 RestartSec=3
+TimeoutStopSec=5
 # 退出码 2 = 监听端口被占用（通常已有实例在跑）：重启也不会自愈，直接失败等人看日志
 RestartPreventExitStatus=2
 Environment=NODE_ENV=production

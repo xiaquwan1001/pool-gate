@@ -1,6 +1,6 @@
 {
   "name": "pool-gate",
-  "version": "0.5.1",
+  "version": "0.6.4",
   "description": "Lightweight local model-pool gateway: OpenAI-compatible reverse proxy that schedules API keys by upstream quota/rate-limit state, with a pure-function core, injectable scheduling policy and the pool-signal/1 signal contract. Zero runtime dependencies.",
   "keywords": [
     "ai-gateway",
@@ -42,7 +42,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "node --test --test-concurrency=1 'test/*.test.mjs'",
-    "check": "node --input-type=module -e \"for (const m of ['core','policy','upstreams','config','pool','server','cli','api']) await import('./src/' + m + '.ts'); console.log('import smoke ok')\"",
+    "check": "node --input-type=module -e \"for (const m of ['core','policy','upstreams','upstream','upstream-error','config','pool','responses','server','cli','api']) await import('./src/' + m + '.ts'); console.log('import smoke ok')\"",
     "validate": "npm test && npm run check && npm run typecheck",
     "pack:dry": "npm pack --dry-run"
   },

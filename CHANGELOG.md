@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.6.4 — 2026-12-28
+
+> 本次从 0.5.1 直接发布 0.6.4，合并 0.6.0–0.6.3 的开发改动，保留 IPv6、HTTP(S) 校验和地址解析失败后释放并发槽的修复。
+
+- 网关只处理单次请求的路由与传输，不评估 GPT 会话质量，不注入提示、计轮、脱敏对话或触发续做/交接。`pool-signal/1` 仍只报告资源池状态。
+- 上游明确的内容或隐私拒绝归为 `request/content_refusal`。只根据上游错误字段或纯文本错误判断，不扫描请求、正常输出或结构化错误中回显的对话和元数据；不轮换 key、不惩罚端点、不重放。HTTP 错误保留原状态和响应体，尚未提交响应头时添加 `x-pool-error: content_refusal`。
+- 覆盖 2xx 内嵌 JSON/SSE 错误和 Responses `response.failed`，原生 SSE 保留事件格式，缓冲期间明确拒绝后断流也不重放。池信号和调度日志仅记录内嵌错误类别，不复制错误正文。
+- Responses 转换正确处理跨块 UTF-8、流式请求收到 JSON 错误、缺少终止事件的 EOF；不再把失败翻译为正常结束。修复热重载时显式重新启用的 key 仍被停用的问题。
+
+### 0.6.3（开发版）
+
+- 识别 2xx 响应内的上游应用错误：SSE 流中 `data: {"error": ...}`（例如传输中断后中转服务发来的错误事件）以及非流式 JSON `{"error": ...}` 不再当成功；网关按上游失败记账、冷却该 key、标记端点失败并换 key 重试（首块即错误时在写客户端响应头前透明重试），此前这类请求完全不进入故障转移。
+- 新增 `stream_buffer` 配置（顶层布尔，`upstreams[].stream_buffer` 可按端点覆盖，缺省 false）：流式响应整包缓冲并校验，确认无断流/错误事件后再一次性写给客户端（自动带 `Content-Length`），缓冲期间断流/错误事件/静默超时可透明换 key 重试。
+- 流式截断日志区分 `client_gone=1`（客户端主动取消）与真实上游断流。
+- 新增 SSE error event 透明重试、关闭 stream_buffer 时错误事件记账冷却 key、非流式 200 JSON error 重试三个 e2e 测试。
+
+### 0.6.2（开发版）
+
+- 修复停止/重启时卡住导致端口被旧进程占用的问题：`GatewayServer.close(graceMs)` 立即 `closeIdleConnections()`，在途连接仅保留很短的收尾窗口（默认 1s），超时 `closeAllConnections()` 强制退出；此前会等待所有 active/keep-alive 连接自然结束（实测重启时 87s 内新请求全部 ECONNREFUSED）。
+- CLI SIGTERM/SIGINT 使用 `POOL_SIGNAL_SHUTDOWN_GRACE_MS`（默认 300ms）并在 `grace+1s` 硬退出兜底；systemd 模板/单元加 `TimeoutStopSec=5`。
+- 实测重启耗时从 ~87s 降到亚秒级；新增 `gateway.close(graceMs)` 卡住连接不吊死的单测。
+
+### 0.6.1（开发版）
+
+- 细粒度热重载：`Pool.reload()` 改为对比新旧配置，只重建新增/变更/移除的 upstream 与 key；未变更上游的健康状态、`lastProbe` 探测节流、未变更 key 的冷却/额度/inflight/buckets 以及运行期 disabled（如 401 停用）全部保留，不再全局重置 `lastRefresh` / `lastProbe` / 健康表。
+- `SIGHUP` 只刷新 diff 中受影响的 key（新增/改值/换组/所属上游变更），不再调用 `refreshAll()` 打全部上游；日志打印 `+up/~up/+key/~key` 差异与 `refresh_keys`。
+- 修复旧 reload 会把运行期被 401 停用的 key 重新置为 enabled 的问题；轮询计数 `rrCounter` 仅在拓扑变化时重置。
+- 新增 `Pool.refreshKeys(names)` 与细粒度 reload 单测（验证未变更 key 对象引用/冷却/disabled 与未变更上游健康、探测节流均不受影响）。
+
+### 0.6.0（开发版）
+
+- 上游协议翻译：新增 `upstreams[].protocol: "openai-responses"`，把客户端的 `/v1/chat/completions` 请求翻译为上游 `/v1/responses`（含 system→instructions、多模态输入、tools/tool_calls/tool 历史、max_output_tokens、reasoning_effort），并把 Responses 非流式 JSON 与 SSE 事件翻译回 `chat.completion` / `chat.completion.chunk`（文本、reasoning_content、工具调用参数增量、usage）。
+- 模型路由：新增 `upstreams[].models` 白名单；`acquireRoute(exclude, { model })` 只从支持该模型的上游里选，避免多上游混用时把模型发到不支持它的端点。
+- 上游扩展字段：`upstreams[].key_info`（false 时跳过 `/key/info`）、`upstreams[].headers`（附加/覆盖转发请求头，如 `X-Project`）；严格配置校验同步放行并校验类型。
+- 失败分类：403 且错误体为客户端指纹/中转限制（`permission_error` / 不支持脚本或中转转发等）归为 request-scoped，不冷却或停用 key；429 含“额度”文本仍按 budget 处理（无 reset 时冷却到 CST 次日零点）。
+- CLI：`pool-gate keys add <name> [value] [--upstream <组名>]` 支持把 key 直接归到指定上游组。
+- 新增 `src/responses.ts` 与协议翻译/SSE/分类/配置/端到端模型路由测试。
+
 ## 0.5.1 — 2026-12-28
 
 - 支持 IPv6 上游地址，修复代理连接、健康探测和 `/key/info` 请求的主机名与端口处理。

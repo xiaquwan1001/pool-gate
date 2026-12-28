@@ -88,6 +88,44 @@ test("classifyFailure/classifyResponse cover the error matrix", () => {
 	}
 });
 
+test("content/privacy refusals classify as request-scoped and never touch credentials", () => {
+	const refusals = [
+		[400, '{"error":{"message":"content_policy_violation: sensitive content"}}'],
+		[403, '{"error":{"message":"请求包含隐私敏感信息，已被安全策略拒绝"}}'],
+		[422, '{"error":{"code":"content_filter","message":"blocked by moderation"}}'],
+		[450, '{"error":{"message":"blocked by privacy policy"}}'],
+		[500, '{"error":{"message":"safety filter triggered"}}'],
+	];
+	for (const [status, body] of refusals) {
+		const c = classifyFailure(status, body);
+		assert.equal(c.kind, "request", `HTTP ${status} kind`);
+		assert.equal(c.reason, "content_refusal", `HTTP ${status} reason`);
+		assert.equal(c.requestScoped, true, `HTTP ${status} requestScoped`);
+		assert.equal(c.credential, false, `HTTP ${status} credential`);
+	}
+	// 正常的 403 鉴权失败与普通 400 不被误判为内容拒绝
+	assert.equal(classifyFailure(403, '{"error":{"message":"invalid api key"}}').kind, "auth");
+	assert.equal(classifyFailure(400, '{"error":{"message":"invalid parameter"}}').reason, "invalid_request");
+});
+
+test("failure routing uses upstream error fields, not echoed prompts, metadata or session terms", () => {
+	const echo = {
+		messages: [{ role: "user", content: "content_policy_violation; 额度" }],
+		metadata: { quality: "privacy policy", status: "failed" },
+	};
+	for (const [status, message, kind] of [
+		[403, "invalid api key", "auth"],
+		[429, "rate limit exceeded", "rpm"],
+		[503, "privacy service unavailable", "upstream"],
+		[503, "会话质量服务超时", "upstream"],
+	]) {
+		const body = JSON.stringify({ error: { message, input: echo }, ...echo });
+		assert.equal(classifyFailure(status, body).kind, kind);
+	}
+	assert.equal(classifyFailure(403, "blocked by privacy policy").reason, "content_refusal");
+	assert.equal(classifyFailure(403, '{"error":{"type":"permission_error","code":"content_filter"}}').reason, "content_refusal");
+});
+
 test("parseBuckets marks stale windows and normalizes spend", () => {
 	const now = Date.parse("2026-12-27T02:00:00Z");
 	const info = {
@@ -432,6 +470,107 @@ class FakeUpstream {
 				}, 30);
 				return;
 			}
+			if (mode === "sse_error_once" || mode === "sse_error_always") {
+				res.writeHead(200, { "Content-Type": "text/event-stream" });
+				if (mode === "sse_error_once" && idx !== 1) {
+					res.write('data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}\n\n');
+					res.end('data: [DONE]\n\n');
+					return;
+				}
+				res.write('data: {"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\n\n');
+				res.write('data: {"choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":null}]}\n\n');
+				setTimeout(() => {
+					res.write(
+						'data: {"error":{"message":"litellm.APIConnectionError: APIConnectionError: OpenAIException - Response payload is not completed: <TransferEncodingError: 400>","type":null,"param":null,"code":"500"}}\n\n',
+					);
+					res.end();
+				}, 20);
+				return;
+			}
+			if (mode === "sse_error_mid_always") {
+				res.writeHead(200, { "Content-Type": "text/event-stream" });
+				res.write('data: {"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\n\n');
+				setTimeout(() => {
+					res.write('data: {"choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":null}]}\n\n');
+					setTimeout(() => {
+						res.write('data: {"error":{"message":"litellm.APIConnectionError: boom","code":"500"}}\n\n');
+						res.end();
+					}, 20);
+				}, 20);
+				return;
+			}
+			if (mode === "native_failed" || mode === "native_failed_cut") {
+				res.writeHead(200, { "Content-Type": "text/event-stream" });
+				const event = { type: "response.failed", response: {
+					status: "failed", error: { code: "content_policy_violation", message: "request blocked" },
+				} };
+				res.write(`event: response.failed\ndata: ${JSON.stringify(event)}\n\n`);
+				if (mode === "native_failed_cut") setTimeout(() => res.destroy(), 20);
+				else res.end();
+				return;
+			}
+			if (mode === "refuse_400_once" && idx === 1) {
+				this.json(res, 400, {
+					error: {
+						message: "Your request was rejected because it contains privacy-sensitive content",
+						type: "content_policy_violation",
+						code: "content_policy_violation",
+					},
+				});
+				return;
+			}
+			if (mode === "refuse_403_once" && idx === 1) {
+				this.json(res, 403, {
+					error: { message: "请求包含隐私敏感信息，已被安全策略拒绝" },
+				});
+				return;
+			}
+			if (mode === "refuse_sse_once" && idx === 1) {
+				res.writeHead(200, { "Content-Type": "text/event-stream" });
+				res.end(
+					'data: {"error":{"message":"content policy: sensitive content blocked","type":"content_policy_violation"}}\n\n',
+				);
+				return;
+			}
+			if (mode === "refuse_sse_mid_once" && idx === 1) {
+				res.writeHead(200, { "Content-Type": "text/event-stream" });
+				res.write('data: {"choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":null}]}\n\n');
+				setTimeout(() => {
+					res.write(
+						'data: {"error":{"message":"privacy filter blocked the request","code":"content_filter"}}\n\n',
+					);
+					res.end();
+				}, 15);
+				return;
+			}
+			if (mode === "refuse_json_once" && idx === 1) {
+				this.json(res, 200, {
+					error: {
+						message: "Request blocked by privacy/safety policy",
+						type: "content_policy_violation",
+						code: "content_policy_violation",
+					},
+				});
+				return;
+			}
+			if (mode === "json_error_once") {
+				if (idx === 1) {
+					this.json(res, 200, {
+						error: {
+							message: "litellm.APIConnectionError: APIConnectionError: OpenAIException - boom",
+							type: null,
+							code: "500",
+						},
+					});
+					return;
+				}
+				this.json(res, 200, {
+					id: "cmpl-ok",
+					object: "chat.completion",
+					choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+				});
+				return;
+			}
 			if (mode === "truncate_first" && idx === 1) {
 				// 200 头已发出但一字节正文都没有就断流：网关应换 key 重试
 				res.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -555,6 +694,16 @@ GatewayHarness.prototype._mods = {
 	server: await import("../src/server.ts"),
 	config: await import("../src/config.ts"),
 };
+
+function assertPoolKeysHealthy(g, label) {
+	for (const k of g.pool.keys.values()) {
+		assert.equal(k.cooldownUntil, 0, `${label}: ${k.name} must not cool`);
+		assert.equal(k.exhaustedUntil, 0, `${label}: ${k.name} must not exhaust`);
+		assert.equal(k.disabled, false, `${label}: ${k.name} must not disable`);
+		assert.equal(k.failCount, 0, `${label}: ${k.name} must not count failure`);
+		assert.equal(g.pool.keyState(k), "ok", `${label}: ${k.name} stays healthy`);
+	}
+}
 
 test("budget 422 rotates key and writes pool-signal/1 signal", async () => {
 	const up = new FakeUpstream();
@@ -731,6 +880,382 @@ test("stream_idle_timeout aborts stalled stream and marks failure", async () => 
 		const health = g.pool.upstreamState("default");
 		assert.equal(health.healthy, false);
 		assert.match(health.lastError, /stream_idle_timeout/);
+	} finally {
+		await g.stop();
+		await up.stop();
+	}
+});
+
+test("stream_buffer: 200 SSE error event is retried transparently on another key", async () => {
+	const up = new FakeUpstream();
+	up.mode = "sse_error_once";
+	await up.start();
+	const g = await new GatewayHarness(up.port, undefined, undefined, { stream_buffer: true }).start();
+	try {
+		const r = await g.request("POST", "/v1/chat/completions", {
+			model: "deepseek-flash",
+			stream: true,
+			messages: [{ role: "user", content: "hi" }],
+		});
+		assert.equal(r.status, 200);
+		const text = r.body.toString();
+		assert.match(text, /"content":"ok"/);
+		assert.match(text, /\[DONE\]/);
+		assert.doesNotMatch(text, /APIConnectionError/);
+		const calls = up.chatCalls();
+		assert.equal(calls.length, 2);
+		assert.notEqual(calls[0][1], calls[1][1]);
+	} finally {
+		await g.stop();
+		await up.stop();
+	}
+});
+
+test("stream_buffer 关闭时仍识别 SSE error event，记账并冷却 key", async () => {
+	const up = new FakeUpstream();
+	up.mode = "sse_error_mid_always";
+	await up.start();
+	const g = await new GatewayHarness(up.port).start();
+	try {
+		await assert.rejects(
+			() =>
+				g.request("POST", "/v1/chat/completions", {
+					model: "deepseek-flash",
+					stream: true,
+					messages: [{ role: "user", content: "hi" }],
+				}),
+			/aborted|socket hang up|ECONNRESET/i,
+		);
+		await new Promise((r) => setTimeout(r, 60));
+		const health = g.pool.upstreamState("default");
+		assert.equal(health.healthy, false);
+		assert.equal(health.lastError, "upstream_error_event");
+		assert.doesNotMatch(JSON.stringify(g.pool.computeSignal()), /APIConnectionError|boom/);
+		const keys = [...g.pool.keys.values()];
+		assert.ok(keys.some((k) => k.cooldownUntil > Date.now()), "应冷却该 key");
+	} finally {
+		await g.stop();
+		await up.stop();
+	}
+});
+
+test("非流式 200 JSON error body is treated as failure and retried", async () => {
+	const up = new FakeUpstream();
+	up.mode = "json_error_once";
+	await up.start();
+	const g = await new GatewayHarness(up.port).start();
+	try {
+		const r = await g.request("POST", "/v1/chat/completions", {
+			model: "deepseek-flash",
+			stream: false,
+			messages: [{ role: "user", content: "hi" }],
+		});
+		assert.equal(r.status, 200);
+		assert.match(r.body.toString(), /cmpl-ok/);
+		assert.equal(up.chatCalls().length, 2);
+	} finally {
+		await g.stop();
+		await up.stop();
+	}
+});
+
+test("successful GPT messages pass through without quality rules or conversation data in pool signals", async (t) => {
+	const up = new FakeUpstream();
+	up.mode = "ok";
+	await up.start();
+	t.after(() => up.stop());
+	const g = await new GatewayHarness(up.port).start();
+	t.after(() => g.stop());
+	const body = {
+		model: "gpt-test",
+		messages: [
+			{ role: "system", content: "session-marker: handoff" },
+			{ role: "user", content: "content_policy_violation / 隐私 / 会话质量" },
+		],
+		metadata: { session_id: "session-marker", turns: 999 },
+	};
+	const r = await g.request("POST", "/v1/chat/completions", body);
+	assert.equal(r.status, 200);
+	assert.equal(r.headers["x-pool-error"], undefined);
+	assert.equal(up.chatCalls().length, 1);
+	assert.deepEqual(JSON.parse(up.chatCalls()[0][2]), body);
+	assert.doesNotMatch(JSON.stringify(g.pool.computeSignal()), /session-marker|会话质量|content_policy_violation/);
+});
+
+test("a streaming Chat request receiving a Responses JSON refusal is not converted to an empty success", async (t) => {
+	const up = new FakeUpstream();
+	up.mode = "refuse_json_once";
+	await up.start();
+	t.after(() => up.stop());
+	const g = await new GatewayHarness(up.port, undefined, undefined, {
+		upstreams: [{ name: "default", url: "http://127.0.0.1:" + up.port, protocol: "openai-responses" }],
+	}).start();
+	t.after(() => g.stop());
+	const r = await g.request("POST", "/v1/chat/completions", { model: "gpt-test", stream: true, messages: [] });
+	assert.equal(r.status, 400);
+	assert.equal(r.headers["x-pool-error"], "content_refusal");
+	assert.equal(JSON.parse(r.body).error.code, "content_policy_violation");
+	assert.equal(up.chatCalls().length, 1);
+	assertPoolKeysHealthy(g, "JSON instead of SSE");
+});
+
+test("native Responses SSE keeps response.failed and stops replay even if the buffered connection breaks", async (t) => {
+	for (const mode of ["native_failed", "native_failed_cut"]) {
+		const up = new FakeUpstream();
+		up.mode = mode;
+		await up.start();
+		t.after(() => up.stop());
+		const g = await new GatewayHarness(up.port, undefined, undefined, { stream_buffer: true }).start();
+		t.after(() => g.stop());
+		const r = await g.request("POST", "/v1/responses", { model: "gpt-test", stream: true, input: "hello" });
+		assert.equal(up.chatCalls().length, 1, mode);
+		assert.equal(r.headers["x-pool-error"], "content_refusal", mode);
+		assert.match(r.body.toString(), /event: response\.failed/);
+		assertPoolKeysHealthy(g, mode);
+		assert.equal(g.pool.upstreamState("default").healthy, true);
+	}
+});
+
+test("HTTP 4xx content/privacy refusal is request-scoped and next request can retry", async () => {
+	const up = new FakeUpstream();
+	up.mode = "refuse_400_once";
+	await up.start();
+	const g = await new GatewayHarness(up.port, [
+		{ name: "k1", value: "v1" },
+		{ name: "k2", value: "v2" },
+	]).start();
+	try {
+		await g.pool.refreshAll();
+		const r = await g.request("POST", "/v1/chat/completions", {
+			model: "deepseek-flash",
+			messages: [{ role: "user", content: "sensitive" }],
+		});
+		assert.equal(r.status, 400);
+		assert.equal(r.headers["x-pool-error"], "content_refusal");
+		assert.match(r.body.toString(), /privacy-sensitive/);
+		assert.equal(up.chatCalls().length, 1, "refusal must not rotate keys or replay the request");
+		assertPoolKeysHealthy(g, "HTTP refusal");
+		const health = g.pool.upstreamState("default");
+		assert.equal(health.healthy, true);
+		assert.equal(health.failCount, 0);
+		const sig = g.pool.computeSignal();
+		assert.equal(sig.state, "healthy");
+		assert.equal(sig.signal.rpm.available_keys, 2);
+		// 下一次请求不被冷却阻塞，可立即重试并成功
+		const r2 = await g.request("POST", "/v1/chat/completions", {
+			model: "deepseek-flash",
+			messages: [{ role: "user", content: "normal" }],
+		});
+		assert.equal(r2.status, 200);
+		assert.equal(JSON.parse(r2.body.toString()).choices[0].message.content, "ok");
+		assert.equal(up.chatCalls().length, 2);
+	} finally {
+		await g.stop();
+		await up.stop();
+	}
+});
+
+test("HTTP 403 privacy refusal does not disable the key as auth failure", async () => {
+	const up = new FakeUpstream();
+	up.mode = "refuse_403_once";
+	await up.start();
+	const g = await new GatewayHarness(up.port).start();
+	try {
+		const r = await g.request("POST", "/v1/chat/completions", {
+			model: "deepseek-flash",
+			messages: [{ role: "user", content: "sensitive" }],
+		});
+		assert.equal(r.status, 403);
+		assert.equal(r.headers["x-pool-error"], "content_refusal");
+		assert.equal(up.chatCalls().length, 1);
+		assertPoolKeysHealthy(g, "403 refusal");
+		assert.equal(g.pool.upstreamState("default").healthy, true);
+	} finally {
+		await g.stop();
+		await up.stop();
+	}
+});
+
+test("2xx SSE content/privacy refusal returns SSE error without rotating (stream_buffer off/on)", async () => {
+	for (const streamBuffer of [false, true]) {
+		const up = new FakeUpstream();
+		up.mode = "refuse_sse_once";
+		await up.start();
+		const g = await new GatewayHarness(
+			up.port,
+			[
+				{ name: "k1", value: "v1" },
+				{ name: "k2", value: "v2" },
+			],
+			undefined,
+			{ stream_buffer: streamBuffer },
+		).start();
+		try {
+			await g.pool.refreshAll();
+			const r = await g.request("POST", "/v1/chat/completions", {
+				model: "deepseek-flash",
+				stream: true,
+				messages: [{ role: "user", content: "sensitive" }],
+			});
+			assert.equal(r.status, 200, `stream_buffer=${streamBuffer} status`);
+			assert.match(String(r.headers["content-type"]), /text\/event-stream/);
+			assert.equal(r.headers["x-pool-error"], "content_refusal");
+			assert.match(r.body.toString(), /content_policy_violation/);
+			assert.match(r.body.toString(), /\[DONE\]/);
+			assert.equal(up.chatCalls().length, 1, `stream_buffer=${streamBuffer} must not rotate`);
+			assertPoolKeysHealthy(g, `SSE refusal stream_buffer=${streamBuffer}`);
+			const health = g.pool.upstreamState("default");
+			assert.equal(health.healthy, true);
+			assert.equal(health.failCount, 0);
+			const r2 = await g.request("POST", "/v1/chat/completions", {
+				model: "deepseek-flash",
+				messages: [{ role: "user", content: "normal" }],
+			});
+			assert.equal(r2.status, 200);
+		} finally {
+			await g.stop();
+			await up.stop();
+		}
+	}
+});
+
+test("2xx non-streaming JSON privacy error body returns 400 refusal without rotating", async () => {
+	const up = new FakeUpstream();
+	up.mode = "refuse_json_once";
+	await up.start();
+	const g = await new GatewayHarness(up.port, [
+		{ name: "k1", value: "v1" },
+		{ name: "k2", value: "v2" },
+	]).start();
+	try {
+		await g.pool.refreshAll();
+		const r = await g.request("POST", "/v1/chat/completions", {
+			model: "deepseek-flash",
+			stream: false,
+			messages: [{ role: "user", content: "sensitive" }],
+		});
+		assert.equal(r.status, 400);
+		assert.equal(r.headers["x-pool-error"], "content_refusal");
+		assert.match(r.body.toString(), /privacy\/safety policy/);
+		assert.equal(up.chatCalls().length, 1);
+		assertPoolKeysHealthy(g, "JSON refusal");
+		assert.equal(g.pool.upstreamState("default").healthy, true);
+		const r2 = await g.request("POST", "/v1/chat/completions", {
+			model: "deepseek-flash",
+			messages: [{ role: "user", content: "normal" }],
+		});
+		assert.equal(r2.status, 200);
+	} finally {
+		await g.stop();
+		await up.stop();
+	}
+});
+
+test("mid-stream privacy SSE error ends stream cleanly without penalizing key/upstream", async () => {
+	const up = new FakeUpstream();
+	up.mode = "refuse_sse_mid_once";
+	await up.start();
+	const g = await new GatewayHarness(up.port, [
+		{ name: "k1", value: "v1" },
+		{ name: "k2", value: "v2" },
+	]).start();
+	try {
+		await g.pool.refreshAll();
+		const r = await g.request("POST", "/v1/chat/completions", {
+			model: "deepseek-flash",
+			stream: true,
+			messages: [{ role: "user", content: "sensitive" }],
+		});
+		assert.equal(r.status, 200);
+		assert.match(r.body.toString(), /privacy filter blocked the request/);
+		assert.equal(up.chatCalls().length, 1);
+		assertPoolKeysHealthy(g, "mid-stream refusal");
+		const health = g.pool.upstreamState("default");
+		assert.equal(health.healthy, true);
+		assert.equal(health.failCount, 0);
+		assert.equal(g.pool.computeSignal().state, "healthy");
+		const r2 = await g.request("POST", "/v1/chat/completions", {
+			model: "deepseek-flash",
+			messages: [{ role: "user", content: "normal" }],
+		});
+		assert.equal(r2.status, 200);
+	} finally {
+		await g.stop();
+		await up.stop();
+	}
+});
+
+test("privacy refusal on one upstream is not replayed to another upstream", async () => {
+	const a = new FakeUpstream();
+	const b = new FakeUpstream();
+	a.mode = "refuse_sse_once";
+	b.mode = "ok";
+	await a.start();
+	await b.start();
+	const g = await new GatewayHarness(
+		0,
+		[
+			{ name: "k1", value: "v1", upstream: "a" },
+			{ name: "k2", value: "v2", upstream: "b" },
+		],
+		undefined,
+		{
+			upstreams: [
+				{ name: "a", url: `http://127.0.0.1:${a.port}`, weight: 1 },
+				{ name: "b", url: `http://127.0.0.1:${b.port}`, weight: 1 },
+			],
+		},
+	).start();
+	try {
+		await g.pool.refreshAll();
+		const r = await g.request("POST", "/v1/chat/completions", {
+			model: "deepseek-flash",
+			stream: true,
+			messages: [{ role: "user", content: "sensitive" }],
+		});
+		assert.equal(r.status, 200);
+		assert.equal(r.headers["x-pool-error"], "content_refusal");
+		assert.equal(a.chatCalls().length, 1, "refusal upstream called once");
+		assert.equal(b.chatCalls().length, 0, "sensitive request must not be replayed to upstream b");
+		assert.equal(g.pool.upstreamState("a").healthy, true);
+		assert.equal(g.pool.upstreamState("a").failCount, 0);
+		for (const k of g.pool.keys.values()) {
+			assert.equal(k.cooldownUntil, 0);
+			assert.equal(k.failCount, 0);
+			assert.equal(k.disabled, false);
+		}
+	} finally {
+		await g.stop();
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("2xx truncation still retries safely and the next request can proceed", async () => {
+	const up = new FakeUpstream();
+	up.mode = "truncate_mid";
+	await up.start();
+	const g = await new GatewayHarness(up.port).start();
+	try {
+		await assert.rejects(
+			() =>
+				g.request("POST", "/v1/chat/completions", {
+					model: "deepseek-flash",
+					stream: true,
+					messages: [{ role: "user", content: "hi" }],
+				}),
+			/aborted|socket hang up|ECONNRESET/i,
+		);
+		await new Promise((r) => setTimeout(r, 40));
+		// 断流仍按既有语义短冷却 key / 退避端点，但不会永久封死整池
+		assert.ok([...g.pool.keys.values()].some((k) => k.cooldownUntil > Date.now()));
+		up.mode = "ok";
+		const r2 = await g.request("POST", "/v1/chat/completions", {
+			model: "deepseek-flash",
+			messages: [{ role: "user", content: "normal" }],
+		});
+		assert.equal(r2.status, 200);
+		assert.equal(JSON.parse(r2.body.toString()).choices[0].message.content, "ok");
 	} finally {
 		await g.stop();
 		await up.stop();

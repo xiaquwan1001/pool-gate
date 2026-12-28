@@ -52,6 +52,38 @@ export interface PoolOptions {
 	policy?: Partial<SchedulerPolicy>;
 }
 
+export interface ReloadResult {
+	addedUpstreams: string[];
+	changedUpstreams: string[];
+	removedUpstreams: string[];
+	addedKeys: string[];
+	updatedKeys: string[];
+	removedKeys: string[];
+	/** 仅这些 key 需要重新拉取额度/状态（未变更的上游与 key 不受影响）。 */
+	refreshKeys: string[];
+}
+
+function stableHeaders(headers?: Record<string, string>): Record<string, string> | undefined {
+	if (!headers) return undefined;
+	const out: Record<string, string> = {};
+	for (const key of Object.keys(headers).sort()) out[key] = headers[key];
+	return out;
+}
+
+function upstreamFingerprint(u: UpstreamConfig): string {
+	return JSON.stringify({
+		name: u.name,
+		url: u.url,
+		weight: u.weight ?? 1,
+		health_check: u.health_check ?? null,
+		protocol: u.protocol ?? "openai-chat",
+		models: u.models ?? [],
+		key_info: u.key_info !== false,
+		stream_buffer: u.stream_buffer ?? null,
+		headers: stableHeaders(u.headers) ?? null,
+	});
+}
+
 export class Pool {
 	cfg: PoolConfig;
 	upstreams: UpstreamConfig[] = [];
@@ -81,21 +113,128 @@ export class Pool {
 			((u, timeoutMs) => probeUpstreamHealth(u.url, timeoutMs / 1000));
 		this.now = opts.now ?? (() => Date.now());
 		this.cache = readJson(cachePath(), {});
-		this.applyUpstreams(cfg);
-		this.buildKeys(cfg, new Map());
+		this.applyConfig(cfg);
 	}
 
-	private applyUpstreams(cfg: PoolConfig): void {
-		const old = this.upstreamHealth;
-		const upstreams = normalizeUpstreams(cfg.upstreams, cfg.upstream);
-		const next = new Map<string, UpstreamHealth>();
-		for (const u of upstreams) {
-			const prev = old.get(u.name);
-			next.set(u.name, prev ? { ...prev } : initialUpstreamHealth());
+	/**
+	 * 细粒度应用配置：只重建发生变化的 upstream / key 状态，
+	 * 未变更的上游健康、探测节流、key 冷却/额度/inflight 与运行期 disabled 全部保留。
+	 */
+	private applyConfig(nextCfg: PoolConfig): ReloadResult {
+		// 配置显式启用与未变更的运行期停用不是同一种状态转换。
+		const wasDisabled = new Set((this.cfg.disabledKeys ?? []).map((item) => item.name));
+		const prevUpstreams = this.upstreams;
+		const prevHealth = this.upstreamHealth;
+		const nextUpstreams = normalizeUpstreams(nextCfg.upstreams, nextCfg.upstream);
+		const prevByName = new Map(prevUpstreams.map((u) => [u.name, u]));
+		const nextNames = new Set(nextUpstreams.map((u) => u.name));
+		const addedUpstreams: string[] = [];
+		const changedUpstreams: string[] = [];
+		const removedUpstreams: string[] = [];
+		const nextHealth = new Map<string, UpstreamHealth>();
+		for (const u of nextUpstreams) {
+			const prev = prevByName.get(u.name);
+			if (!prev) {
+				addedUpstreams.push(u.name);
+				nextHealth.set(u.name, initialUpstreamHealth());
+			} else if (upstreamFingerprint(prev) !== upstreamFingerprint(u)) {
+				changedUpstreams.push(u.name);
+				nextHealth.set(u.name, initialUpstreamHealth());
+			} else {
+				const prevH = prevHealth.get(u.name);
+				nextHealth.set(u.name, prevH ? { ...prevH } : initialUpstreamHealth());
+			}
 		}
-		this.upstreams = upstreams;
-		this.upstreamHealth = next;
-		this.rrCounter = 0;
+		for (const u of prevUpstreams) {
+			if (!nextNames.has(u.name)) removedUpstreams.push(u.name);
+		}
+		for (const name of [...addedUpstreams, ...changedUpstreams, ...removedUpstreams]) {
+			this.lastProbe.delete(name);
+		}
+		const topologyChanged =
+			addedUpstreams.length > 0 || changedUpstreams.length > 0 || removedUpstreams.length > 0;
+		this.cfg = nextCfg;
+		this.upstreams = nextUpstreams;
+		this.upstreamHealth = nextHealth;
+		if (topologyChanged) this.rrCounter = 0;
+
+		const oldKeys = this.keys;
+		const oldGroups = this.keyGroup;
+		const newKeys = new Map<string, KeyState>();
+		const newGroups = new Map<string, string>();
+		const addedKeys = new Set<string>();
+		const updatedKeys = new Set<string>();
+		const refreshSet = new Set<string>();
+		const def = defaultUpstreamName(nextUpstreams);
+		const groupFor = (item: { upstream?: string; group?: string }) =>
+			this.upstreamByName(item.upstream ?? item.group ?? def).name;
+		const changedSet = new Set(changedUpstreams);
+
+		for (const item of nextCfg.keys || []) {
+			const group = groupFor(item);
+			const prev = oldKeys.get(item.name);
+			const prevGroup = oldGroups.get(item.name);
+			if (!prev) {
+				newKeys.set(item.name, makeKeyState(item.name, item.value, false));
+				newGroups.set(item.name, group);
+				addedKeys.add(item.name);
+				refreshSet.add(item.name);
+			} else if (prev.value !== item.value || prevGroup !== group) {
+				newKeys.set(item.name, makeKeyState(item.name, item.value, false));
+				newGroups.set(item.name, group);
+				updatedKeys.add(item.name);
+				refreshSet.add(item.name);
+			} else {
+				if (wasDisabled.has(item.name)) {
+					prev.disabled = false;
+					updatedKeys.add(item.name);
+					refreshSet.add(item.name);
+				}
+				newKeys.set(item.name, prev);
+				newGroups.set(item.name, group);
+				if (changedSet.has(group)) refreshSet.add(item.name);
+			}
+		}
+
+		for (const item of nextCfg.disabledKeys || []) {
+			const group = groupFor(item);
+			const prev = oldKeys.get(item.name);
+			const prevGroup = oldGroups.get(item.name);
+			if (!prev) {
+				newKeys.set(item.name, makeKeyState(item.name, item.value, true));
+				newGroups.set(item.name, group);
+				addedKeys.add(item.name);
+			} else if (prev.value !== item.value || prevGroup !== group) {
+				newKeys.set(item.name, makeKeyState(item.name, item.value, true));
+				newGroups.set(item.name, group);
+				updatedKeys.add(item.name);
+			} else {
+				if (!wasDisabled.has(item.name)) updatedKeys.add(item.name);
+				prev.disabled = true;
+				newKeys.set(item.name, prev);
+				newGroups.set(item.name, group);
+			}
+			refreshSet.delete(item.name);
+		}
+
+		const removedKeys: string[] = [];
+		for (const name of oldKeys.keys()) {
+			if (!newKeys.has(name)) removedKeys.push(name);
+		}
+		this.keys = newKeys;
+		this.keyGroup = newGroups;
+		return {
+			addedUpstreams,
+			changedUpstreams,
+			removedUpstreams,
+			addedKeys: [...addedKeys],
+			updatedKeys: [...updatedKeys],
+			removedKeys,
+			refreshKeys: [...refreshSet].filter((name) => {
+				const k = newKeys.get(name);
+				return !!k && !k.disabled;
+			}),
+		};
 	}
 
 	private upstreamByName(name?: string): UpstreamConfig {
@@ -108,43 +247,22 @@ export class Pool {
 		return fallback;
 	}
 
-	private buildKeys(cfg: PoolConfig, old: Map<string, KeyState>): void {
-		const keys = new Map<string, KeyState>();
-		const groups = new Map<string, string>();
-		const def = defaultUpstreamName(this.upstreams);
-		for (const item of cfg.keys || []) {
-			const prev = old.get(item.name);
-			if (prev) {
-				prev.value = item.value;
-				prev.disabled = false;
-				keys.set(item.name, prev);
-			} else {
-				keys.set(item.name, makeKeyState(item.name, item.value, false));
-			}
-			groups.set(item.name, this.upstreamByName(item.upstream ?? item.group ?? def).name);
-		}
-		for (const item of cfg.disabledKeys || []) {
-			const prev = old.get(item.name);
-			if (prev) {
-				prev.value = item.value;
-				prev.disabled = true;
-				keys.set(item.name, prev);
-			} else {
-				keys.set(item.name, makeKeyState(item.name, item.value, true));
-			}
-			groups.set(item.name, this.upstreamByName(item.upstream ?? item.group ?? def).name);
-		}
-		this.keys = keys;
-		this.keyGroup = groups;
+	/** 重新加载配置并只重算受影响部分；返回差异摘要（不主动发网络请求）。 */
+	reload(): ReloadResult {
+		const cfg = loadConfig();
+		return this.applyConfig(cfg);
 	}
 
-	reload(): void {
-		const cfg = loadConfig();
-		this.cfg = cfg;
-		this.applyUpstreams(cfg);
-		this.buildKeys(cfg, this.keys);
-		this.lastRefresh = 0;
-		this.lastProbe.clear();
+	/** 只刷新指定 key 的额度信息（用于局部热重载）。 */
+	async refreshKeys(names: Iterable<string>, timeout = 8): Promise<void> {
+		const targets: KeyState[] = [];
+		for (const name of names) {
+			const k = this.keys.get(name);
+			if (k) targets.push(k);
+		}
+		if (!targets.length) return;
+		await Promise.all(targets.map((k) => this.refreshKey(k, timeout)));
+		this.lastRefresh = this.now();
 	}
 
 	upstreamForKey(k: KeyState | string): UpstreamConfig {
@@ -154,6 +272,11 @@ export class Pool {
 
 	async refreshKey(k: KeyState, timeout = 8): Promise<KeyInfoResult> {
 		const endpoint = this.upstreamForKey(k);
+		if (endpoint.key_info === false) {
+			k.infoError = "";
+			k.infoUpdated = this.now();
+			return { ok: false, error: "key_info disabled" };
+		}
 		const res = await this.fetchImpl(this.cfg, k.value, timeout, endpoint);
 		const now = this.now();
 		if (res.ok && res.info) {
@@ -225,11 +348,18 @@ export class Pool {
 	 * 优先健康端点；全部不可用（或健康端点都无可用 key）时退回退避最短的端点做尽力重试，
 	 * 以保留旧单上游配置在 5xx 时继续轮换 key 的行为。
 	 */
-	acquireRoute(exclude: Set<string> = new Set()): { key: KeyState; upstream: UpstreamConfig } | null {
+	acquireRoute(
+		exclude: Set<string> = new Set(),
+		opts: { model?: string } = {},
+	): { key: KeyState; upstream: UpstreamConfig } | null {
 		const now = this.now();
+		const model = typeof opts.model === "string" && opts.model ? opts.model : undefined;
+		const supportsModel = (u: UpstreamConfig) =>
+			!model || !u.models || u.models.length === 0 || u.models.includes(model);
 		const healthy: UpstreamConfig[] = [];
 		const degraded: UpstreamConfig[] = [];
 		for (const u of this.upstreams) {
+			if (!supportsModel(u)) continue;
 			if (isUpstreamAvailable(this.upstreamHealth.get(u.name), now)) healthy.push(u);
 			else degraded.push(u);
 		}

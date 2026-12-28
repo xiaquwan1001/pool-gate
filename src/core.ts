@@ -5,6 +5,7 @@
  * 所有 IO（配置、探测、落盘、HTTP）在 src/pool.ts、src/server.ts、src/config.ts。
  */
 
+import { httpErrorText, isContentRefusal } from "./upstream-error.ts";
 import {
 	defaultUpstreamName,
 	isUpstreamAvailable,
@@ -101,6 +102,8 @@ export interface PoolConfig {
 	first_byte_timeout_s?: number;
 	/** 已开始向客户端透传后，上游流无数据的静默超时（缺省 300s）；超时按断流处理。 */
 	stream_idle_timeout_s?: number;
+	/** 流式（SSE）响应整包缓冲重试的全局开关（缺省 false）；上游可用 upstreams[].stream_buffer 覆盖。 */
+	stream_buffer?: boolean;
 }
 
 export const BUDGET_RE =
@@ -471,7 +474,24 @@ const REQUEST_SCOPED: Pick<FailureClassification, "credential" | "requestScoped"
  * 凭证问题（auth/payment/budget/rpm/upstream）冷却或停用 key 并轮换；
  * 请求问题（400/404/410/413/422/context-too-large 等）requestScoped，原样返回。
  */
+const CLIENT_NOT_ALLOWED_RE =
+	/permission_error|unsupported (?:client|client type)|client not allowed|不支持脚本|不支持.*中转|中转转发/i;
+
 const FAILURE_RULES: FailureRule[] = [
+	// 上游明确的内容/隐私安全拒绝：请求级拒绝，原样返回，不冷却 key、不切换上游、不重放敏感内容。
+	{
+		match: (s, b) => s >= 400 && isContentRefusal(b),
+		kind: "request",
+		reason: "content_refusal",
+		...REQUEST_SCOPED,
+	},
+	// 客户端指纹/中转限制属于请求级拒绝：不冷却或停用 key。
+	{
+		match: (s, b) => s === 403 && CLIENT_NOT_ALLOWED_RE.test(b),
+		kind: "request",
+		reason: "client_not_allowed",
+		...REQUEST_SCOPED,
+	},
 	{ match: (s) => s === 401 || s === 403, kind: "auth", reason: "auth", ...CREDENTIAL },
 	{ match: (s) => s === 402, kind: "payment", reason: "payment_required", ...CREDENTIAL },
 	{
@@ -515,7 +535,7 @@ const FAILURE_RULES: FailureRule[] = [
 ];
 
 export function classifyFailure(status: number, bodyText: string): FailureClassification {
-	const body = bodyText ?? "";
+	const body = httpErrorText(bodyText);
 	for (const rule of FAILURE_RULES) {
 		if (rule.match(status, body)) {
 			return {

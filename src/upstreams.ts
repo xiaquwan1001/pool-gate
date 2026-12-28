@@ -15,11 +15,26 @@ export interface HealthCheckConfig {
 	timeout_s: number;
 }
 
+export type UpstreamProtocol = "openai-chat" | "openai-responses";
+
 export interface UpstreamConfig {
 	name: string;
 	url: string;
 	weight?: number;
 	health_check?: HealthCheckConfig;
+	/** 上游协议：默认 openai-chat（/v1/chat/completions）；openai-responses 表示仅支持 /v1/responses，由网关做翻译。 */
+	protocol?: UpstreamProtocol;
+	/** 该上游支持的模型 id 白名单；缺省/空数组表示接受任意模型（旧行为）。 */
+	models?: string[];
+	/** 是否拉取 /key/info 额度信息；默认 true，不支持该接口的上游显式设 false。 */
+	key_info?: boolean;
+	/** 转发到该上游时附加/覆盖的请求头（例如特定客户端 User-Agent）。 */
+	headers?: Record<string, string>;
+	/**
+	 * 流式（SSE）响应整包缓冲后重放：整包收完并确认无错误事件后才写给客户端，
+	 * 期间断流/错误事件可透明换 key 重试（代价是失去逐 chunk 实时输出）。覆盖顶层 stream_buffer。
+	 */
+	stream_buffer?: boolean;
 }
 
 export interface KeyEntry {
@@ -78,11 +93,31 @@ export function normalizeUpstreams(rawUpstreams: unknown, legacyUpstream?: strin
 			? Math.max(1, Math.min(MAX_WEIGHT, Math.round(weightRaw)))
 			: 1;
 		const hc = normalizeHealthCheck(raw?.health_check);
+		const protocol: UpstreamProtocol =
+			raw?.protocol === "openai-responses" ? "openai-responses" : "openai-chat";
+		const models = Array.isArray(raw?.models)
+			? raw.models.map((m: unknown) => String(m).trim()).filter(Boolean)
+			: undefined;
+		const key_info = raw?.key_info === false ? false : undefined;
+		const stream_buffer = typeof raw?.stream_buffer === "boolean" ? raw.stream_buffer : undefined;
+		let headers: Record<string, string> | undefined;
+		if (raw?.headers && typeof raw.headers === "object" && !Array.isArray(raw.headers)) {
+			const pairs: Record<string, string> = {};
+			for (const [k, v] of Object.entries(raw.headers)) {
+				if (typeof v === "string") pairs[k] = v;
+			}
+			if (Object.keys(pairs).length) headers = pairs;
+		}
 		out.push({
 			name,
 			url,
 			weight,
 			...(hc ? { health_check: hc } : {}),
+			...(protocol !== "openai-chat" ? { protocol } : {}),
+			...(models && models.length ? { models } : {}),
+			...(key_info === false ? { key_info: false } : {}),
+			...(stream_buffer !== undefined ? { stream_buffer } : {}),
+			...(headers ? { headers } : {}),
 		});
 	};
 

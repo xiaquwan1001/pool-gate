@@ -72,7 +72,12 @@ async function cmdServe(args: string[]): Promise<number> {
 	const shutdown = (sig: string) => {
 		console.log(`[pool-gate] signal ${sig}, shutting down`);
 		pool.stop();
-		void gateway.close().then(() => {
+		const rawGrace = Number(process.env.POOL_SIGNAL_SHUTDOWN_GRACE_MS ?? 300);
+		const graceMs = Number.isFinite(rawGrace) && rawGrace >= 0 ? rawGrace : 300;
+		let exited = false;
+		const finish = () => {
+			if (exited) return;
+			exited = true;
 			try {
 				const cur = JSON.parse(fs.readFileSync(pidPath(), "utf8"));
 				if (cur?.pid === process.pid) fs.unlinkSync(pidPath());
@@ -80,15 +85,34 @@ async function cmdServe(args: string[]): Promise<number> {
 				/* ignore */
 			}
 			process.exit(0);
-		});
+		};
+		// 兜底：即使有连接/Socket 异常滞留，也在 grace+1s 内退出，让 systemd 立刻拉起新进程。
+		const hardTimer = setTimeout(finish, graceMs + 1000);
+		hardTimer.unref?.();
+		void gateway.close(graceMs).then(finish, finish);
 	};
 	process.on("SIGTERM", () => shutdown("SIGTERM"));
 	process.on("SIGINT", () => shutdown("SIGINT"));
 	process.on("SIGHUP", () => {
-		console.log("[pool-gate] SIGHUP reload config");
+		console.log("[pool-gate] SIGHUP reload config (granular)");
 		try {
-			pool.reload();
-			void pool.refreshAll().then(() => pool.writeSignal());
+			const diff = pool.reload();
+			const touched = [
+				...diff.addedUpstreams.map((n) => `+up:${n}`),
+				...diff.changedUpstreams.map((n) => `~up:${n}`),
+				...diff.removedUpstreams.map((n) => `-up:${n}`),
+				...diff.addedKeys.map((n) => `+key:${n}`),
+				...diff.updatedKeys.map((n) => `~key:${n}`),
+				...diff.removedKeys.map((n) => `-key:${n}`),
+			];
+			console.log(
+				`[pool-gate] reload applied${touched.length ? ` ${touched.join(",")}` : " (no changes)"}; refresh_keys=${diff.refreshKeys.join(",") || "-"}`,
+			);
+			if (diff.refreshKeys.length) {
+				void pool.refreshKeys(diff.refreshKeys).then(() => pool.writeSignal());
+			} else {
+				pool.writeSignal();
+			}
 		} catch (e: any) {
 			console.error(`[pool-gate] reload failed: ${e?.message || e}`);
 		}
@@ -266,12 +290,23 @@ async function cmdKeys(args: string[]): Promise<number> {
 	raw.disabledKeys = disabled;
 
 	if (action === "add") {
-		if (args.length < 2) {
-			console.error("用法：pool-gate keys add <name> [<value>]");
+		const upstreamFlag = flagValue(args, "--upstream") ?? flagValue(args, "--group");
+		const positionals: string[] = [];
+		for (let i = 1; i < args.length; i++) {
+			const a = args[i];
+			if (a === "--upstream" || a === "--group") {
+				i += 1;
+				continue;
+			}
+			if (a.startsWith("--upstream=") || a.startsWith("--group=")) continue;
+			positionals.push(a);
+		}
+		if (!positionals.length) {
+			console.error("用法：pool-gate keys add <name> [<value>] [--upstream <upstream-name>]");
 			return 2;
 		}
-		const name = args[1];
-		let value = args[2] ?? (await readSecret());
+		const name = positionals[0];
+		let value = positionals[1] ?? (await readSecret());
 		if (value.startsWith("$")) value = process.env[value.replace(/^\$/, "").replace(/^\{|\}$/g, "")] || "";
 		if (!value) {
 			console.error("key value 为空（也支持 $ENV 变量）");
@@ -279,17 +314,24 @@ async function cmdKeys(args: string[]): Promise<number> {
 		}
 		const hitA = findNamed(active, name);
 		const hitD = findNamed(disabled, name);
+		const applyUpstream = (entry: any) => {
+			if (upstreamFlag) entry.upstream = upstreamFlag;
+		};
 		if (hitA) {
 			hitA.value = value;
-			console.log(`已更新 ${hitA.name} → ${configPath()}`);
+			applyUpstream(hitA);
+			console.log(`已更新 ${hitA.name}${upstreamFlag ? ` group=${upstreamFlag}` : ""} → ${configPath()}`);
 		} else if (hitD) {
 			hitD.value = value;
+			applyUpstream(hitD);
 			disabled.splice(disabled.indexOf(hitD), 1);
 			active.push(hitD);
-			console.log(`已启用并更新 ${hitD.name} → ${configPath()}`);
+			console.log(`已启用并更新 ${hitD.name}${upstreamFlag ? ` group=${upstreamFlag}` : ""} → ${configPath()}`);
 		} else {
-			active.push({ name, value });
-			console.log(`已加入 ${name} → ${configPath()}`);
+			const entry: any = { name, value };
+			applyUpstream(entry);
+			active.push(entry);
+			console.log(`已加入 ${name}${upstreamFlag ? ` group=${upstreamFlag}` : ""} → ${configPath()}`);
 		}
 		saveConfig(raw);
 		notifyReload();

@@ -7,6 +7,12 @@
 3. **IO 薄外壳**：只有 `pool.ts`（状态与刷新）、`server.ts`（HTTP 反代）、`config.ts`（配置与路径）、`upstream.ts`（上游请求）碰 IO。
 4. **契约稳定**：`pool-signal/1` 是 pi 扩展等消费者的只读契约；命名与路径保持 `pool-signal` 兼容。
 
+## 请求与会话隔离
+
+- 以一次 HTTP 请求为调度单位。按配置的模型名过滤上游；不按客户端、会话 ID、轮次、工具次数或对话内容打分。Chat ↔ Responses 仅转换协议，不追加会话指令。
+- 只从上游错误的 `type/code/reason/message/detail` 字段或纯文本错误判断拒绝；不扫描回显的 `messages/input/metadata`。明确拒绝时不重放；没有明确错误的传输故障按下方矩阵处理，已向客户端发送数据后不重试。
+- `x-pool-error` 描述当前请求，`pool-signal/1` 描述资源池。两者都不是 GPT 会话质量判断，不触发续做或交接。技能、读数和执行插件的分工见 [README](../README.md#与-pi-的职责边界)。
+
 ## 文件布局
 
 | 文件 | 职责 |
@@ -16,6 +22,8 @@
 | `src/api.ts` | 包根公开导出（core + policy + Pool + createGatewayServer） |
 | `src/pool.ts` | 每 key 可变状态、`/key/info` 刷新循环、失败状态落盘、信号文件原子写 |
 | `src/server.ts` | `node:http` 反代、SSE 流式透传、失败轮换、429 汇总；只依赖窄接口 `GatewayPool`（`acquireKey`/`acquireRoute`/`noteFailure`/`computeSignal` 等），并提供可选请求生命周期钩子 `routes`/`onRequest`/`transformRequest`/`transformResponse`（不传时行为不变） |
+| `src/responses.ts` | Chat Completions 与 Responses 请求、JSON 及 SSE 事件的格式转换 |
+| `src/upstream-error.ts` | 提取上游错误字段，识别明确的请求级拒绝 |
 | `src/cli.ts` | `serve` / `budget` / `keys` / `signal`、SIGHUP 热重载 |
 | `src/config.ts` | 路径（环境变量覆盖）、原子 JSON 写、`$ENV` 展开、严格配置 schema 校验（`version`/未知字段报错，旧 `keys.json` 无 version 自动兼容）、配置归一化（兼容旧 `upstream` 与 `upstreams[]`） |
 | `src/upstream.ts` | 目标上游 URL/路径前缀解析与直连 `/key/info` 拉取（不走系统代理） |
@@ -38,7 +46,7 @@ HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选
 
 - `Pool` 的 key 状态（额度桶、冷却、exhausted、inflight、rpm 窗口）、key→上游组映射、端点健康状态在进程内存中维护；12h 桶缓存写 `buckets.json` 用于 24h 估算。
 - `server.ts` 通过 `GatewayServerOptions` 提供请求生命周期挂载点：`onRequest` 进入时、`routes` 在自定义路由匹配时、`transformRequest` 在 `POST /v1/*` 转发前改写请求体、`transformResponse` 在上游 2xx 响应流透传前改写响应流；均只作为可选接入点，不改变核心纯函数与 Pool 状态机。
-- 多上游配置：`upstreams: [{ name, url, weight?, health_check? }]`；旧 `upstream` 字段归一化为单元素 `default` 组。key 的 `upstream`/`group` 字段指定所属组，未指定落入默认上游；转发与 `/key/info` 刷新都按目标端点解析 URL。
+- 多上游配置：`upstreams: [{ name, url, weight?, health_check?, models?, protocol?, key_info?, headers?, stream_buffer? }]`；旧 `upstream` 字段归一化为单元素 `default` 组。key 的 `upstream`/`group` 字段指定所属组，未指定落入默认上游；转发与 `/key/info` 刷新都按目标端点解析 URL。
 - 加权轮询把端点按 `weight` 展开为槽位并按计数器轮转；网络错误/5xx 将该端点标为不可用（指数退避 2/4/8/16/32/60s，到点后半开重试，成功清零）；应用层 4xx 不切换上游。`core.ts` 纯函数仍不感知上游，端点选择与健康转移都在 `upstreams.ts` / `Pool` 层。
 - 主动健康探测：配置了 `health_check` 的端点由 `Pool.startBackground()` 的 1s 定时器调用 `probeUpstreamsOnce()`，按各端点 `interval_s` 节流、首轮立即探测；`probeUpstreamHealth` 直连端点基础 URL（GET，无鉴权、不走系统代理），<500 响应算可达，5xx/网络错误/超时按失败记录（`markUpstreamFailure` 退避），成功则 `markUpstreamSuccess` 清零恢复；`probeUpstream` 可在 `PoolOptions` 注入替换（测试/自定义探测）。
 - 信号每次状态变更写 `signal.json`（原子 rename，0644），后台循环每 5s 刷一次；`signal` 子命令优先 HTTP `/pool/status`，失败回退读文件。
@@ -52,7 +60,7 @@ HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选
 - `normalizeInfo`：有上游 `max_budget` 用上游 24h；否则用 `derive24h` 并标 `derived: true`。
 - `blockReason(k, nowMs)`：依次判断 disabled / exhausted / budget / cooldown / rpm / parallel。
 - `pickKey(keys, nowMs, exclude)`：过滤可用者，按剩余额度比例最大 → inflight 最小 → 最久未用（`lastUsed` 最小）排序取一。
-- `classifyFailure(status, bodyText)`：表驱动失败规则，返回 `{ kind, reason, credential, requestScoped }`；`classifyResponse` 返回其 `kind`。`401/403→auth`、`402→payment`、`429` 含预算文本→`budget` 否则 `rpm`、`422` 含预算文本→`budget`、`5xx→upstream` 为凭证/上游问题；`400/404/410/413/422/context-too-large` 等为 `request`（`requestScoped`，原样返回、不冷却健康 key）。`isRequestScopedFailure(kind)` 供外壳判定是否透传。
+- `classifyFailure(status, bodyText)`：表驱动失败规则，返回 `{ kind, reason, credential, requestScoped }`；`classifyResponse` 返回其 `kind`。`401/403→auth`、`402→payment`、`429` 含预算文本→`budget` 否则 `rpm`、`422` 含预算文本→`budget`、`5xx→upstream` 为凭证/上游问题；`400/404/410/413/422/context-too-large` 等为 `request`（`requestScoped`，原样返回、不冷却健康 key）；上游错误字段表明内容/隐私拒绝时优先归为 `request/content_refusal`（`requestScoped`，不轮换、不惩罚凭据）。`isRequestScopedFailure(kind)` 供外壳判定是否透传。
 - `parseRetryAfterSeconds` / `failureCooldownMs` / `resolveBudgetUntil` / `cstNextMidnightMs`：失败后的延迟与 exhaustedUntil 计算，供 `Pool.noteFailure` 使用。
 - `trimRpmTimes` / `rpmBlocked`：60s RPM 窗口判断，不修改入参数组。
 - `computeSignal(keys, lastRefresh, nowMs, context?)`：输出 `pool-signal/1`。可选 `context`（`{ upstreams, keyGroups, upstreamHealth }`）用于按上游组聚合 `signal.upstream.groups`；不传时保持旧形态（`groups: {}`）。
@@ -70,7 +78,9 @@ HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选
 | `422` 含预算关键词 | `budget`（budget） | 刷新 key 额度后 `exhaustedUntil = max(..., reset 兜底)` | 是 |
 | `429` + 预算关键词 | `budget`（budget） | 同上 | 是 |
 | `429` + 其他（RPM） | `rpm`（rate_limit） | `cooldownUntil = now + clamp(Retry-After||2s, 1..60s)`，`failCount++` | 是 |
-| `401/403` | `auth`（auth） | 本进程内 `disabled=true` | 是 |
+| `403` 客户端限制 | `request`（client_not_allowed） | 不冷却或停用 key | 否 |
+| `401/403`（非客户端限制或内容拒绝） | `auth`（auth） | 本进程内 `disabled=true` | 是 |
+| 任意错误状态 + 内容/隐私拒绝文本，或 2xx 内嵌 SSE/JSON 错误 / Responses failed 命中内容拒绝 | `request`（content_refusal，requestScoped） | 不记失败，不冷却/停用 key，不标记端点不可用；SSE 已开始后仅结束本次流 | 否，单次尝试且不重放给其他 key/上游 |
 | `402` | `payment`（payment_required） | key 冷却 30 分钟（`lastError=payment`），`failCount++` | 是 |
 | `5xx` / 连接失败/超时 | `upstream`（upstream_error） | key 冷却 `cooldownUntil = now + min(30, 2*2^min(failCount,4))s`；端点标记不可用并指数退避（2/4/8/16/32/60s） | 是（key 与端点均轮换） |
 | `422` 其他 | `request`（unprocessable_entity） | 不记失败，不冷却 key，不标记端点不可用 | 否，原样返回且不切换上游 |
