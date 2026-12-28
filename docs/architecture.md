@@ -10,6 +10,7 @@
 ## 请求与会话隔离
 
 - 以一次 HTTP 请求为调度单位。按配置的模型名过滤上游；不按客户端、会话 ID、轮次、工具次数或对话内容打分。Chat ↔ Responses 仅转换协议，不追加会话指令。
+- 可选 `upstreams[].key_binding: "session"` 按请求头的 Pi 会话 id（`session_header`，默认 `x-session-affinity`）把同一会话固定到同组的一把 key：会话内跨 HTTP 请求、跨模型（同上游组）都一致；首次分配持久化在 `session-keys.json`，进程重启后同一 session id 仍用原 key。绑定 key 不可用时直接不可路由（429 或保留原错误），不切换账号重放；缺少或非法会话头时返回 400 `session_header_required`。它只认会话 id，不跨会话继承：`session_handoff` / `subagent` / fork 新会话各自独立绑定；未配置该模式的上游保持逐请求轮换。
 - 只从上游错误的 `type/code/reason/message/detail` 字段或纯文本错误判断拒绝；不扫描回显的 `messages/input/metadata`。明确拒绝时不重放；没有明确错误的传输故障按下方矩阵处理，已向客户端发送数据后不重试。
 - `x-pool-error` 描述当前请求，`pool-signal/1` 描述资源池。两者都不是 GPT 会话质量判断，不触发续做或交接。技能、读数和执行插件的分工见 [README](../README.md#与-pi-的职责边界)。
 
@@ -48,7 +49,8 @@ HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选
 
 - `Pool` 的 key 状态（额度桶、冷却、exhausted、inflight、rpm 窗口）、key→上游组映射、端点健康状态在进程内存中维护；12h 桶缓存写 `buckets.json` 用于 24h 估算。
 - `server.ts` 通过 `GatewayServerOptions` 提供请求生命周期挂载点：`onRequest` 进入时、`routes` 在自定义路由匹配时、`transformRequest` 在 `POST /v1/*` 转发前改写请求体、`transformResponse` 在上游 2xx 响应流透传前改写响应流；均只作为可选接入点，不改变核心纯函数与 Pool 状态机。
-- 多上游配置：`upstreams: [{ name, url, weight?, health_check?, models?, protocol?, key_info?, headers?, stream_buffer? }]`；旧 `upstream` 字段归一化为单元素 `default` 组。key 的 `upstream`/`group` 字段指定所属组，未指定落入默认上游；转发与 `/key/info` 刷新都按目标端点解析 URL。
+- 多上游配置：`upstreams: [{ name, url, weight?, health_check?, models?, protocol?, key_info?, retry_policy?, key_binding?, session_header?, headers?, stream_buffer? }]`；旧 `upstream` 字段归一化为单元素 `default` 组。key 的 `upstream`/`group` 字段指定所属组，未指定落入默认上游；转发与 `/key/info` 刷新都按目标端点解析 URL。
+- 会话绑定：`key_binding: "session"` 的上游在选路前先按 `(upstream, session id)` 查找持久化绑定；已绑定的会话只尝试原 key（不可用即返回空，绝不换 key/上游）。首次出现的会话在可用 key 中按已有绑定数最少者分配并落盘，因此不同新会话会分摊到两把 key，同一会话始终一把。绑定路由在请求内等价于强制 `same_key`；`computeSignal`/`nextRetryAfter` 按请求模型和会话头也只统计该会话绑定的 key，避免另一把健康 key 造成误报可用。
 - 加权轮询把端点按 `weight` 展开为槽位并按计数器轮转；网络错误/5xx 将该端点标为不可用（指数退避 2/4/8/16/32/60s，到点后半开重试，成功清零）；应用层 4xx 不切换上游。`core.ts` 纯函数仍不感知上游，端点选择与健康转移都在 `upstreams.ts` / `Pool` 层。
 - 主动健康探测：配置了 `health_check` 的端点由 `Pool.startBackground()` 的 1s 定时器调用 `probeUpstreamsOnce()`，按各端点 `interval_s` 节流、首轮立即探测；`probeUpstreamHealth` 直连端点基础 URL（GET，无鉴权、不走系统代理），<500 响应算可达，5xx/网络错误/超时按失败记录（`markUpstreamFailure` 退避），成功则 `markUpstreamSuccess` 清零恢复；`probeUpstream` 可在 `PoolOptions` 注入替换（测试/自定义探测）。
 - 信号每次状态变更写 `signal.json`（原子 rename，0644），后台循环每 5s 刷一次；`signal` 子命令优先 HTTP `/pool/status`，失败回退读文件。
@@ -59,7 +61,7 @@ HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选
 
 - `parseBuckets(info, nowMs)`：解析上游 3h/12h/24h 桶；reset 已过期的桶 `spend` 归零并标 `stale`，保留 `rawSpend`。
 - `mergeBucketCache` / `derive24h`：维护 12h 窗口历史（同一 reset 时刻去重取大值），按 CST 当天拼接估算用户级 24h 花销。
-- `normalizeInfo`：有上游 `max_budget` 用上游 24h；否则用 `derive24h` 并标 `derived: true`。
+- `normalizeInfo`：依次采用上游 `max_budget` + `spend`、显式 24h 桶、`derive24h`（`derived: true`）。用户级拒绝的实耗（`user_reported: true`）在当天优先于估算。`budget` 与 `serve` 在配置未更新时从最近 90 秒的信号恢复尚未过期的 `exhausted_until`。
 - `blockReason(k, nowMs)`：依次判断 disabled / exhausted / budget / cooldown / rpm / parallel。
 - `pickKey(keys, nowMs, exclude)`：过滤可用者，按剩余额度比例最大 → inflight 最小 → 最久未用（`lastUsed` 最小）排序取一。
 - `classifyFailure(status, bodyText)`：表驱动失败规则，返回 `{ kind, reason, credential, requestScoped }`；`classifyResponse` 返回其 `kind`。`401/403→auth`、`402→payment`、`429` 含预算文本→`budget` 否则 `rpm`、`422` 含预算文本→`budget`、`5xx→upstream` 为凭证/上游问题；`400/404/410/413/422/context-too-large` 等为 `request`（`requestScoped`，原样返回、不冷却健康 key）；上游错误字段表明内容/隐私拒绝时优先归为 `request/content_refusal`（`requestScoped`，不轮换、不惩罚凭据）。`isRequestScopedFailure(kind)` 供外壳判定是否透传。
@@ -74,6 +76,8 @@ HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选
 - `isUpstreamAvailable` / `markUpstreamFailure` / `markUpstreamSuccess` / `upstreamBackoffMs`：被动健康退避（2/4/8/16/32/60s；到点后半开恢复，成功清零）。
 
 ## 失败矩阵
+
+下表为默认 `rotate`。上游配置 `retry_policy: "same_key"` 后，单请求不转移 key 或端点，仅对响应提交前的 `upstream`、短时 `rpm` 退避重试，计入 `max_attempts`，失败保留最后错误。每次重发重新确认原 key 身份、端点配置与可用性，等待期间不占并发槽。
 
 | 上游结果 | 分类（reason） | 状态变化 | 是否换 key |
 | --- | --- | --- | --- |

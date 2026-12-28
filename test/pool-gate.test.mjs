@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { Transform } from "node:stream";
+import { budgetRow, restoreBudgetHolds } from "../src/cli.ts";
 
 import {
 	isUpstreamAvailable,
@@ -33,6 +34,7 @@ import {
 } from "../src/core.ts";
 import {
 	CONFIG_VERSION,
+	DEFAULT_UPSTREAM,
 	loadConfig,
 	validateConfigObject,
 } from "../src/config.ts";
@@ -182,6 +184,38 @@ test("normalizeInfo uses max_budget when present, else derived 24h", () => {
 	assert.equal(norm.h24.limit, null);
 	assert.equal(norm.h24.spend, 12.5);
 	assert.equal(norm.cacheEntry.k1["2026-12-27T20:00:00+08:00"], 12.5);
+});
+
+test("budget distinguishes daily key spend, explicit 24h buckets and USTC user estimates", () => {
+	const now = Date.parse("2026-12-28T12:30:00Z");
+	const reset = "2026-12-29T00:00:00+08:00";
+	const endpoint = { name: "default", url: DEFAULT_UPSTREAM };
+	const k = makeKeyState("demo", "fake");
+	const info = {
+		max_budget: null, spend: 4749,
+		budget_limits: [{ budget_duration: "12h", max_budget: 70, reset_at: reset }],
+		budget_limits_usage: { "12h": { current_spend: 52 } },
+	};
+	Object.assign(k, normalizeInfo(info, k.name, {}, now));
+	const estimated = budgetRow(k, endpoint, now);
+	assert.equal(estimated.quota_state, "estimated");
+	assert.equal(estimated.h24.limit, 100);
+	assert.equal(estimated.h24.spend, 52);
+	assert.equal(k.h24.limit, null, "display must not affect scheduling");
+	assert.equal(budgetRow(k, { name: "other", url: "https://example.org" }, now).h24.limit, null);
+	k.exhaustedUntil = cstNextMidnightMs(now);
+	const exhausted = budgetRow(k, endpoint, now);
+	assert.equal(exhausted.quota_state, "exhausted");
+	assert.equal(exhausted.exhausted_until, reset);
+	assert.equal(exhausted.h24.spend, null);
+	assert.equal(exhausted.h24.estimated_spend, 52);
+	assert.equal(exhausted.buckets["12h"].spend, 52);
+	k.exhaustedUntil = 0;
+	info.budget_limits.push({ budget_duration: "24h", max_budget: 100, reset_at: reset });
+	info.budget_limits_usage["24h"] = { current_spend: 100.01 };
+	Object.assign(k, normalizeInfo(info, k.name, {}, now));
+	assert.equal(budgetRow(k, endpoint, now).h24.spend, 100.01);
+	assert.equal(budgetRow(k, endpoint, now).quota_state, "exhausted");
 });
 
 test("pickKey prefers remaining ratio, then lower inflight, then least recently used", () => {
@@ -348,6 +382,7 @@ test("config schema validates version and unknown fields while keeping legacy ke
 		assert.equal(loadConfig().version, CONFIG_VERSION);
 
 		const badConfigs = [
+			[{ upstreams: [{ name: "a", url: "http://a.test", retry_policy: "same_keyy" }] }, /retry_policy/],
 			[{ ...legacy, unknownTop: 1 }, /未知字段 "unknownTop"/],
 			[{ ...legacy, keys: [{ name: "k1", value: "v1", typoField: true }] }, /keys\[0\] 未知字段 "typoField"/],
 			[
@@ -453,6 +488,17 @@ class FakeUpstream {
 			if (mode === "not_found") {
 				this.json(res, 404, { error: { message: "model not found" } });
 				return;
+			}
+			if (mode === "responses_502_once") {
+				if (idx === 1) return this.json(res, 502, { error: { message: "bad gateway" } });
+				res.writeHead(200, { "Content-Type": "text/event-stream" });
+				res.write('data: {"type":"response.output_text.delta","delta":"replayed"}\n\n');
+				res.end('data: {"type":"response.completed","response":{"status":"completed"}}\n\n');
+				return;
+			}
+			if (mode === "rpm_once" && idx === 1) {
+				res.setHeader("Retry-After", "1");
+				return this.json(res, 429, { error: { message: "rate limit exceeded" } });
 			}
 			if (mode === "server_error") {
 				this.json(res, 503, { error: { message: "upstream overloaded" } });
@@ -704,6 +750,153 @@ function assertPoolKeysHealthy(g, label) {
 		assert.equal(g.pool.keyState(k), "ok", `${label}: ${k.name} stays healthy`);
 	}
 }
+
+test("user rejection survives refresh/restart but not stale signals, other groups or the next day", async (t) => {
+	const g = new GatewayHarness(0);
+	t.after(() => g.stop());
+	const reset = cstNextMidnightMs(Date.now());
+	g.pool.fetchImpl = async () => ({ ok: true, info: { spend: 4749, max_budget: null } });
+	const k = g.pool.acquireKey();
+	await g.pool.noteFailure(k, "budget", { body: JSON.stringify({
+		error: { message: "ExceededBudget: User=test-account exceeded budget. Spend=100.38, Budget=100.0" },
+	}) });
+	await g.pool.refreshAll();
+	const snapshot = g.pool.computeSignal();
+	assert.ok(!JSON.stringify(snapshot).includes("test-account"));
+	assert.equal(k.h24.spend, 100.38);
+	assert.equal(k.exhaustedUntil, reset);
+	const now = Date.now();
+	const fresh = new g.pool.constructor(loadConfig());
+	const other = fresh.keys.get(k.name);
+	restoreBudgetHolds(fresh, { ...snapshot, ts: snapshot.ts - 100 }, now);
+	restoreBudgetHolds(fresh, { ...snapshot, keys: snapshot.keys.map((r) => ({ ...r, upstream: "other" })) }, now);
+	restoreBudgetHolds(fresh, { ...snapshot, ts: reset / 1000 }, reset);
+	assert.equal(other.exhaustedUntil, 0);
+	restoreBudgetHolds(fresh, snapshot, now);
+	const row = budgetRow(other, fresh.upstreamForKey(other), now);
+	assert.equal(row.h24.user_reported, true);
+	assert.equal(row.h24.spend, 100.38);
+	assert.equal(row.quota_state, "exhausted");
+});
+
+test("unavailable reports only matching model keys, not a different healthy group or earlier 3h reset", async (t) => {
+	const g = await new GatewayHarness(0, [
+		{ name: "k", value: "fake" }, { name: "alt", value: "other", upstream: "alt" },
+	], null, { upstreams: [
+		{ name: "default", url: "http://127.0.0.1:1", models: ["a"] },
+		{ name: "alt", url: "http://127.0.0.1:1", models: ["b"] },
+	] }).start();
+	t.after(() => g.stop());
+	const k = g.pool.keys.get("k");
+	const now = Date.now();
+	k.buckets["3h"] = { spend: 30, limit: 30, reset: now + 120_000 };
+	k.exhaustedUntil = now + 3600_000;
+	assert.equal(g.pool.computeSignal().state, "flaky");
+	assert.equal(g.pool.computeSignal(now, "a").retry.until_in_s, 3600);
+	const r = await g.request("POST", "/v1/chat/completions", { model: "a" });
+	assert.equal(r.status, 429);
+	assert.equal(r.headers["x-pool-state"], "quota_cooldown");
+	assert.ok(Number(r.headers["retry-after"]) > 3590);
+});
+
+async function sameKeyGateway(t, mode, options = {}) {
+	const up = new FakeUpstream();
+	up.mode = mode;
+	await up.start();
+	const g = await new GatewayHarness(up.port, options.keys, null, {
+		max_attempts: 2,
+		upstreams: [{ name: "p", url: "http://127.0.0.1:" + up.port, key_info: false,
+			retry_policy: "same_key", protocol: options.protocol }],
+	}).start();
+	t.after(async () => { await g.stop(); await up.stop(); });
+	return { g, up };
+}
+
+test("same_key: 502 then Responses SSE success replays identical bytes with original key", async (t) => {
+	const { g, up } = await sameKeyGateway(t, "responses_502_once", { protocol: "openai-responses" });
+	const r = await g.request("POST", "/v1/chat/completions", {
+		model: "gpt-test", stream: true, messages: [{ role: "user", content: "hello" }],
+	});
+	assert.equal(r.status, 200);
+	assert.match(r.body.toString(), /replayed/);
+	const calls = up.chatCalls();
+	assert.equal(calls.length, 2);
+	assert.deepEqual(calls[0], calls[1]);
+	assert.equal(JSON.parse(calls[0][2]).input[0].content[0].text, "hello");
+	assert.equal([...g.pool.keys.values()].reduce((sum, k) => sum + k.rpmTimes.length, 0), 2);
+	assertPoolKeysHealthy(g, "recovered");
+	assert.equal(g.pool.upstreamState("p").failCount, 0);
+});
+
+test("same_key: a single key still retries; last HTTP 502 is not rewritten to pool 429", async (t) => {
+	const { g, up } = await sameKeyGateway(t, "status_502", { keys: [{ name: "only", value: "fake" }] });
+	const r = await g.request("POST", "/v1/responses", { model: "gpt-test" });
+	assert.equal(r.status, 502);
+	assert.match(r.body.toString(), /rejected/);
+	assert.equal(up.chatCalls().length, 2);
+	assert.equal(g.pool.keys.get("only").inflight, 0);
+	assert.equal(g.pool.keys.get("only").failCount, 2);
+});
+
+test("same_key: RPM waits for Retry-After and retries rather than rotating", async (t) => {
+	const { g, up } = await sameKeyGateway(t, "rpm_once");
+	const started = Date.now();
+	const r = await g.request("POST", "/v1/responses", {});
+	assert.equal(r.status, 200);
+	assert.ok(Date.now() - started >= 990);
+	assert.equal(up.chatCalls().length, 2);
+	assert.deepEqual(...up.chatCalls());
+});
+
+test("same_key: connection loss before headers retries on the original endpoint, not a healthy alternate", async (t) => {
+	const up = new FakeUpstream();
+	const alt = new FakeUpstream();
+	await up.start();
+	await alt.start();
+	let disconnected = false;
+	up.server.prependListener("request", (req, res) => {
+		if (disconnected) return;
+		disconnected = true;
+		res.destroy();
+	});
+	up.mode = "ok";
+	const g = await new GatewayHarness(up.port, [
+		{ name: "first", value: "first-value", upstream: "first" },
+		{ name: "other", value: "other-value", upstream: "other" },
+	], null, { upstreams: [
+		{ name: "first", url: "http://127.0.0.1:" + up.port, retry_policy: "same_key" },
+		{ name: "other", url: "http://127.0.0.1:" + alt.port },
+	] }).start();
+	t.after(async () => { await g.stop(); await up.stop(); await alt.stop(); });
+	const r = await g.request("POST", "/v1/responses", { model: "x" });
+	assert.equal(r.status, 200);
+	assert.equal(g.pool.keys.get("first").rpmTimes.length, 2);
+	assert.equal(alt.calls.length, 0);
+});
+
+test("same_key: no fallback or replay on terminal errors", async (t) => {
+	for (const [mode, status] of [["refuse_400_once", 400], ["status_401", 401], ["status_402", 402], ["budget_then_ok", 422]]) {
+		await t.test(mode, async (t) => {
+			const { g, up } = await sameKeyGateway(t, mode);
+			const r = await g.request("POST", "/v1/responses", {});
+			assert.equal(r.status, status);
+			assert.equal(up.chatCalls().length, 1);
+		});
+	}
+});
+
+test("same_key: no retry with a disabled or replaced key", async (t) => {
+	const { g } = await sameKeyGateway(t, "status_502");
+	const route = g.pool.acquireRoute();
+	g.pool.releaseKey(route.key);
+	route.key.disabled = true;
+	assert.equal(g.pool.acquireRoute(new Set(), { pinned: route }), null);
+	const cfg = JSON.parse(fs.readFileSync(g.cfgPath));
+	cfg.keys.find((k) => k.name === route.key.name).value = "new";
+	fs.writeFileSync(g.cfgPath, JSON.stringify(cfg));
+	g.pool.reload();
+	assert.equal(g.pool.acquireRoute(new Set(), { pinned: route }), null);
+});
 
 test("budget 422 rotates key and writes pool-signal/1 signal", async () => {
 	const up = new FakeUpstream();
@@ -1885,4 +2078,173 @@ test("credential 402 cools key and rotates to another key", async () => {
 		await g.stop();
 		await up.stop();
 	}
+});
+
+test("session key_binding config validates fields and requires session header", () => {
+	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pool-gate-session-"));
+	const file = path.join(tmp, "keys.json");
+	const prev = process.env.POOL_SIGNAL_CONFIG;
+	process.env.POOL_SIGNAL_CONFIG = file;
+	const base = () => ({
+		upstreams: [{ name: "p", url: "http://p.test", models: ["m1"], key_info: false }],
+		keys: [{ name: "k1", value: "v1", upstream: "p" }],
+	});
+	try {
+		const ok = base();
+		ok.upstreams[0].key_binding = "session";
+		ok.upstreams[0].session_header = "X-Session-Affinity";
+		fs.writeFileSync(file, JSON.stringify(ok));
+		const cfg = loadConfig();
+		const up = cfg.upstreams.find((u) => u.name === "p");
+		assert.equal(up.key_binding, "session");
+		assert.equal(up.session_header, "x-session-affinity");
+
+		const badBinding = base();
+		badBinding.upstreams[0].key_binding = "model";
+		fs.writeFileSync(file, JSON.stringify(badBinding));
+		assert.throws(() => loadConfig(), /key_binding/);
+
+		const badHeader = base();
+		badHeader.upstreams[0].session_header = "x-session-affinity";
+		fs.writeFileSync(file, JSON.stringify(badHeader));
+		assert.throws(() => loadConfig(), /需要配合 key_binding/);
+
+		const invalidName = base();
+		invalidName.upstreams[0].key_binding = "session";
+		invalidName.upstreams[0].session_header = "bad header";
+		fs.writeFileSync(file, JSON.stringify(invalidName));
+		assert.throws(() => loadConfig(), /session_header/);
+	} finally {
+		if (prev === undefined) delete process.env.POOL_SIGNAL_CONFIG;
+		else process.env.POOL_SIGNAL_CONFIG = prev;
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
+});
+
+test("session binding: same Pi session sticks to one key across turns and models; other sessions spread", async (t) => {
+	const up = new FakeUpstream();
+	up.mode = "ok";
+	await up.start();
+	const g = await new GatewayHarness(up.port, [
+		{ name: "k1", value: "k1value" },
+		{ name: "k2", value: "k2value" },
+	], null, {
+		models: ["gpt-a", "gpt-b"],
+		upstreams: [{
+			name: "p", url: "http://127.0.0.1:" + up.port, key_info: false,
+			models: ["gpt-a", "gpt-b"],
+			key_binding: "session", session_header: "x-session-affinity",
+		}],
+	}).start();
+	t.after(async () => { await g.stop(); await up.stop(); });
+	const now = Date.now();
+	// 让默认 pickKey 更偏好 k2，确保会话绑定不是碰巧选中 k1。
+	g.pool.keys.get("k1").buckets["3h"] = { limit: 100, spend: 90, reset: now + 3_600_000, stale: false };
+	g.pool.keys.get("k2").buckets["3h"] = { limit: 100, spend: 0, reset: now + 3_600_000, stale: false };
+
+	const request = (model, session) => g.request("POST", "/v1/chat/completions",
+		{ model, messages: [{ role: "user", content: "hi" }] }, { "x-session-affinity": session });
+	assert.equal((await request("gpt-a", "sess-1")).status, 200);
+	assert.equal((await request("gpt-a", "sess-1")).status, 200);
+	assert.equal((await request("gpt-b", "sess-1")).status, 200);
+	const sess1Keys = up.chatCalls().slice(0, 3).map((c) => c[1]);
+	assert.equal(new Set(sess1Keys).size, 1, `session-1 must use one key: ${sess1Keys}`);
+	// 新会话会被分摊到另一把 key，而不是把两把 key 混进同一个会话。
+	assert.equal((await request("gpt-a", "sess-2")).status, 200);
+	assert.equal((await request("gpt-a", "sess-2")).status, 200);
+	const calls = up.chatCalls();
+	assert.equal(calls.length, 5);
+	const s2 = calls.slice(3).map((c) => c[1]);
+	assert.equal(new Set(s2).size, 1, `session-2 must use one key: ${s2}`);
+	assert.notEqual(sess1Keys[0], s2[0], "two sessions should spread over both keys");
+
+	// 绑定 key 消耗完：该会话明确 429，不切到另一把健康 key。
+	const boundKey = [...g.pool.keys.values()].find((k) => k.value === sess1Keys[0]);
+	boundKey.buckets["3h"] = { limit: 100, spend: 100, reset: now + 3_600_000, stale: false };
+	const before = up.chatCalls().length;
+	const blocked = await request("gpt-a", "sess-1");
+	assert.equal(blocked.status, 429);
+	assert.equal(blocked.headers["x-pool-state"], "quota_cooldown");
+	assert.equal(up.chatCalls().length, before);
+});
+
+test("session binding: missing header fails closed; bound key 5xx does not rotate account", async (t) => {
+	const up = new FakeUpstream();
+	up.mode = "status_502";
+	await up.start();
+	const g = await new GatewayHarness(up.port, [
+		{ name: "k1", value: "k1value" },
+		{ name: "k2", value: "k2value" },
+	], null, {
+		models: ["m-a"],
+		max_attempts: 1,
+		upstreams: [{
+			name: "p", url: "http://127.0.0.1:" + up.port, key_info: false,
+			models: ["m-a"], key_binding: "session",
+		}],
+	}).start();
+	t.after(async () => { await g.stop(); await up.stop(); });
+	// 没带默认 x-session-affinity 头：网关不选路、不到上游。
+	const missing = await g.request("POST", "/v1/responses", { model: "m-a" });
+	assert.equal(missing.status, 400);
+	assert.equal(JSON.parse(missing.body.toString()).error.code, "session_header_required");
+	assert.equal(up.chatCalls().length, 0);
+	// 第一次带会话头：使用分配给该会话的 key，502 不轮换到另一把。
+	const first = await g.request("POST", "/v1/responses", { model: "m-a" }, { "x-session-affinity": "sess-502" });
+	assert.equal(first.status, 502);
+	const firstCalls = up.chatCalls().map((c) => c[1]);
+	assert.equal(firstCalls.length, 1);
+	// 同一会话保持同一把 key（即使它是 502 状态）。
+	await g.request("POST", "/v1/responses", { model: "m-a" }, { "x-session-affinity": "sess-502" });
+	assert.equal(new Set(up.chatCalls().map((c) => c[1])).size, 1);
+});
+
+test("session binding persists across gateway restart for the same Pi session", async (t) => {
+	const up = new FakeUpstream();
+	up.mode = "ok";
+	await up.start();
+	const keys = [
+		{ name: "k1", value: "k1value" },
+		{ name: "k2", value: "k2value" },
+	];
+	const overrides = {
+		models: ["m-a"],
+		upstreams: [{
+			name: "p", url: "http://127.0.0.1:" + up.port, key_info: false,
+			models: ["m-a"], key_binding: "session",
+		}],
+	};
+	const g1 = await new GatewayHarness(up.port, keys, null, overrides).start();
+	const stateDir = process.env.POOL_SIGNAL_STATE_DIR;
+	const cfgPath = process.env.POOL_SIGNAL_CONFIG;
+	const cachePath = process.env.POOL_SIGNAL_CACHE;
+	const r1 = await g1.request("POST", "/v1/chat/completions", { model: "m-a" }, { "x-session-affinity": "resume-me" });
+	assert.equal(r1.status, 200);
+	const used = up.chatCalls().at(-1)[1];
+	g1.pool.stop();
+	await new Promise((resolve) => g1.server.close(resolve));
+	// 复用同一 state/config/cache 目录重建网关，模拟进程重启。
+	process.env.POOL_SIGNAL_STATE_DIR = stateDir;
+	process.env.POOL_SIGNAL_CONFIG = cfgPath;
+	process.env.POOL_SIGNAL_CACHE = cachePath;
+	const { Pool } = GatewayHarness.prototype._mods.pool;
+	const { createGatewayServer } = GatewayHarness.prototype._mods.server;
+	const pool2 = new Pool(GatewayHarness.prototype._mods.config.loadConfig());
+	const gw2 = createGatewayServer(pool2);
+	await new Promise((resolve) => gw2.server.listen(0, "127.0.0.1", resolve));
+	const port2 = gw2.server.address().port;
+	const req2 = (body, headers) => new Promise((resolve, reject) => {
+		const data = JSON.stringify(body);
+		const req = http.request({ hostname: "127.0.0.1", port: port2, path: "/v1/chat/completions", method: "POST",
+			headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(data), ...headers } }, (res) => {
+			res.resume(); res.on("end", () => resolve(res.statusCode));
+		});
+		req.on("error", reject); req.end(data);
+	});
+	assert.equal(await req2({ model: "m-a" }, { "x-session-affinity": "resume-me" }), 200);
+	assert.equal(up.chatCalls().at(-1)[1], used);
+	pool2.stop();
+	await new Promise((resolve) => gw2.server.close(resolve));
+	fs.rmSync(g1.tmp, { recursive: true, force: true });
+	await up.stop();
 });

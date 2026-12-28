@@ -4,9 +4,10 @@ import https from "node:https";
 import { Readable } from "node:stream";
 import { createBrotliDecompress, createUnzip } from "node:zlib";
 
-import { HOP_HEADERS, isRequestScopedFailure, type KeyState } from "./core.ts";
+import { HOP_HEADERS, isRequestScopedFailure, parseRetryAfterSeconds, type KeyState } from "./core.ts";
 import { classifyTerminal, poolError, type UpstreamErrorCode } from "./upstream-error.ts";
 import { bufferedFrames, jsonIssue, MAX_BUFFER_BYTES, ResponseInspection, type ResponseIssue } from "./response-stream.ts";
+import type { HeaderBag } from "./pool.ts";
 import { chatToResponsesRequest, createResponsesToChatStream, responsesToChatResponse } from "./responses.ts";
 import { upstreamParts, type UpstreamParts } from "./upstream.ts";
 import type { UpstreamConfig } from "./upstreams.ts";
@@ -21,6 +22,8 @@ export interface GatewayServer {
 	auditSnapshot(): AuditRecord[];
 	close(graceMs?: number): Promise<void>;
 }
+
+type Route = { key: KeyState; upstream: UpstreamConfig; bound?: boolean };
 
 /**
  * server.ts 只依赖 Pool 的窄接口，不直接触碰 key 表、上游健康表等内部字段。
@@ -43,16 +46,17 @@ export interface GatewayPool {
 	acquireKey(exclude?: Set<string>): KeyState | null;
 	acquireRoute(
 		exclude?: Set<string>,
-		opts?: { preflight?: (target: UpstreamConfig) => boolean; model?: string },
-	): { key: KeyState; upstream: UpstreamConfig } | null;
+		opts?: { preflight?: (target: UpstreamConfig) => boolean; model?: string; headers?: HeaderBag; pinned?: Route },
+	): Route | null;
+	routeError?(model?: string, headers?: HeaderBag): { status: number; code: string; message: string } | null;
 	releaseKey(k: KeyState, success?: boolean): void;
 	noteFailure(
 		k: KeyState,
 		kind: string,
 		opts?: { retryAfter?: string | null; body?: string },
 	): Promise<void>;
-	computeSignal(nowMs?: number): Record<string, any>;
-	nextRetryAfter(nowMs?: number, includeQuota?: boolean): number;
+	computeSignal(nowMs?: number, model?: string, headers?: HeaderBag): Record<string, any>;
+	nextRetryAfter(nowMs?: number, includeQuota?: boolean, model?: string, headers?: HeaderBag): number;
 	classifyResponse(status: number, bodyText: string): string;
 	markUpstreamSuccess(upstream: UpstreamConfig): void;
 	markUpstreamFailure(upstream: UpstreamConfig, error?: string): void;
@@ -353,6 +357,20 @@ function sendUpstream(
 	});
 }
 
+
+/** 退避期间不占并发槽，客户端离开时立即撤销定时器。 */
+function waitForRetry(res: http.ServerResponse, ms: number): Promise<void> {
+	return new Promise((resolve) => {
+		const done = () => {
+			clearTimeout(timer);
+			res.off("close", done);
+			resolve();
+		};
+		const timer = setTimeout(done, ms);
+		res.once("close", done);
+	});
+}
+
 function parseRequest(body: Buffer): Record<string, any> | undefined {
 	try {
 		const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
@@ -386,21 +404,31 @@ async function proxy(
 	const clientStreaming = requestJson?.stream === true;
 	const requestModel = typeof requestJson?.model === "string" ? requestJson.model : undefined;
 	if (cfg.audit && original) noteInput(res, cfg.models, requestModel, inspectRequestPayload(original).modalities);
+	const bindingError = pool.routeError?.(requestModel, req.headers);
+	if (bindingError) {
+		sendJson(res, bindingError.status, {
+			error: { message: bindingError.message, type: "invalid_request", code: bindingError.code },
+		});
+		return;
+	}
 	function reject(code: GuardErrorCode) {
 		noteTerminal(res, code);
 		sendJson(res, 400, safeGuardError(code), { "x-pool-error": code });
 		return false;
 	}
 	const excluded = new Set<string>();
-	const maxAttempts = Math.max(1, Math.min(pool.enabledCount() || 1, Number(cfg.max_attempts || 6)));
+	const limit = Number(cfg.max_attempts);
+	const maxAttempts = Number.isSafeInteger(limit) ? Math.max(1, limit) : 6;
+	let pinned: Route | undefined;
 	let last: { status: number; headers: http.IncomingHttpHeaders; body: Buffer } | null = null;
 	let attempts = 0;
+	let retryAllowed = true;
 	let clientGone = res.destroyed;
 	res.on("close", () => {
 		if (!res.writableEnded) clientGone = true;
 	});
 
-	while (attempts < maxAttempts && !clientGone && !res.headersSent) {
+	while (retryAllowed && attempts < maxAttempts && !clientGone && !res.headersSent) {
 		const active = pool.cfg;
 		let prepared: UpstreamConfig | undefined;
 		let sendBody = body;
@@ -421,7 +449,7 @@ async function proxy(
 			prepared = target;
 			return true;
 		};
-		const route = pool.acquireRoute(excluded, { model: requestModel, preflight });
+		const route: Route | null = pool.acquireRoute(excluded, { model: requestModel, headers: req.headers, pinned, preflight });
 		if (res.headersSent) return;
 		if (!route) break;
 		// Older external GatewayPool implementations may not yet implement preflight.
@@ -432,6 +460,7 @@ async function proxy(
 		attempts += 1;
 		noteAttempt(res, attempts);
 		const { key: k, upstream } = route;
+		if (upstream.retry_policy === "same_key" || route.bound) pinned = route;
 		// Both releaseKey and noteFailure consume the slot, including on the overflow path.
 		let settled = false;
 		const release = (success: boolean) => {
@@ -444,8 +473,23 @@ async function proxy(
 			settled = true;
 			await pool.noteFailure(k, kind, { body: text, retryAfter });
 			const log = `[pool-gate] upstream=${upstream.name} key=${k.name} ${detail} kind=${kind}`;
-			excluded.add(k.name);
-			console.log(`${log} action=rotate path=${path}`);
+			if (!pinned) {
+				excluded.add(k.name);
+				console.log(`${log} action=rotate path=${path}`);
+				return;
+			}
+			const now = Date.now();
+			const retryMs = (parseRetryAfterSeconds(retryAfter, now) ?? 0) * 1000;
+			const delay = Math.max(0, k.cooldownUntil - now, Math.ceil(retryMs));
+			// 不重放鉴权/付费/预算拒绝，也不提前重试长时间的 Retry-After。
+			if ((kind !== "upstream" && kind !== "rpm") || attempts >= maxAttempts || delay > 60_000 || clientGone || res.headersSent) {
+				console.log(`${log} action=return path=${path}`);
+				retryAllowed = false;
+				return;
+			}
+			console.log(`${log} action=retry_same_key attempt=${attempts + 1}/${maxAttempts} wait_ms=${delay} path=${path}`);
+			// 定时器可能略早触发，重新选路时仍须通过原 key 的冷却检查。
+			await waitForRetry(res, delay + 1);
 		};
 		try {
 			// 地址解析在占用并发槽之后，失败时必须释放并执行故障转移。
@@ -559,22 +603,22 @@ async function proxy(
 
 	if (clientGone || res.headersSent) return;
 	noteTerminal(res, "upstream_unavailable");
-	const payload = pool.computeSignal();
+	const payload = pool.computeSignal(undefined, requestModel, req.headers);
 	const unavailableStates = ["quota_cooldown", "rpm_throttled", "upstream_blocked"];
 	const availableKeys = payload?.signal?.rpm?.available_keys;
-	if (last && availableKeys === 0 && unavailableStates.includes(payload.state)) {
+	if (last && !pinned && availableKeys === 0 && unavailableStates.includes(payload.state)) {
 		last = null;
 	}
 	if (last) {
 		const extra: Record<string, string> = { "x-pool-state": payload.state };
-		if (unavailableStates.includes(payload.state)) {
-			extra["Retry-After"] = String(pool.nextRetryAfter());
+		if (unavailableStates.includes(payload.state) && !last.headers["retry-after"]) {
+			extra["Retry-After"] = String(pool.nextRetryAfter(undefined, true, requestModel, req.headers));
 		}
 		sendUpstreamError(res, last.status, last.headers, last.body, extra);
 		return;
 	}
 	const state = payload.state;
-	const after = pool.nextRetryAfter();
+	const after = pool.nextRetryAfter(undefined, true, requestModel, req.headers);
 	console.log(`[pool-gate] unavailable state=${state} retry_after=${after} path=${path}`);
 	sendJson(
 		res,

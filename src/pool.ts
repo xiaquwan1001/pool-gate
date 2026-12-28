@@ -4,15 +4,16 @@ import {
 	makeKeyState,
 	normalizeInfo,
 	resolveBudgetUntil,
+	userBudgetRejection,
 	trimRpmTimes,
 	type KeyState,
 	type PoolConfig,
 } from "./core.ts";
 import {
 	cachePath,
-	configPath,
 	loadConfig,
 	readJson,
+	sessionKeysPath,
 	signalPath,
 	writeJsonAtomic,
 } from "./config.ts";
@@ -34,6 +35,43 @@ import {
 	type UpstreamConfig,
 	type UpstreamHealth,
 } from "./upstreams.ts";
+
+export const DEFAULT_SESSION_HEADER = "x-session-affinity";
+export type HeaderBag = Record<string, string | string[] | undefined>;
+
+export interface Route {
+	key: KeyState;
+	upstream: UpstreamConfig;
+	/** 该路由由会话级 key 绑定决定，请求内不得轮换账号。 */
+	bound?: boolean;
+}
+
+interface SessionBinding {
+	upstream: string;
+	session: string;
+	key: string;
+	at: number;
+}
+
+function headerValue(headers: HeaderBag | undefined, name: string): string | undefined {
+	if (!headers) return undefined;
+	const lower = name.toLowerCase();
+	let raw: string | string[] | undefined = headers[lower];
+	if (raw === undefined) {
+		for (const [k, v] of Object.entries(headers)) {
+			if (k.toLowerCase() === lower) { raw = v; break; }
+		}
+	}
+	const value = Array.isArray(raw) ? raw[0] : raw;
+	if (typeof value !== "string") return undefined;
+	const id = value.trim();
+	return id && id.length <= 256 && !/[\r\n\0]/.test(id) ? id : undefined;
+}
+
+function sessionIdFor(u: UpstreamConfig, headers?: HeaderBag): string | undefined {
+	if (u.key_binding !== "session") return undefined;
+	return headerValue(headers, u.session_header ?? DEFAULT_SESSION_HEADER);
+}
 
 type FetchKeyInfo = (
 	cfg: PoolConfig,
@@ -79,12 +117,19 @@ function upstreamFingerprint(u: UpstreamConfig): string {
 		protocol: u.protocol ?? "openai-chat",
 		models: u.models ?? [],
 		key_info: u.key_info !== false,
+		retry_policy: u.retry_policy ?? "rotate",
+		key_binding: u.key_binding ?? "rotate",
+		session_header: u.key_binding === "session" ? u.session_header ?? DEFAULT_SESSION_HEADER : null,
 		stream_buffer: u.stream_buffer ?? null,
 		inputModalities: u.inputModalities ?? null,
 		maxContextTokens: u.maxContextTokens ?? null,
 		maxConversationTurns: u.maxConversationTurns ?? null,
 		headers: stableHeaders(u.headers) ?? null,
 	});
+}
+
+function supportsModel(u: UpstreamConfig, model?: string): boolean {
+	return !model || !u.models?.length || u.models.includes(model);
 }
 
 export class Pool {
@@ -95,6 +140,7 @@ export class Pool {
 	lastRefresh = 0;
 	readonly policy: SchedulerPolicy;
 	private keyGroup = new Map<string, string>();
+	private sessionBindings = new Map<string, SessionBinding>();
 	private rrCounter = 0;
 	private cache: Record<string, Record<string, number>>;
 	private fetchImpl: FetchKeyInfo;
@@ -116,7 +162,111 @@ export class Pool {
 			((u, timeoutMs) => probeUpstreamHealth(u.url, timeoutMs / 1000));
 		this.now = opts.now ?? (() => Date.now());
 		this.cache = readJson(cachePath(), {});
+		this.sessionBindings = this.loadSessionBindings();
 		this.applyConfig(cfg);
+	}
+
+	private sessionKey(upstream: string, session: string): string {
+		return `${upstream}\0${session}`;
+	}
+
+	private loadSessionBindings(): Map<string, SessionBinding> {
+		const out = new Map<string, SessionBinding>();
+		const data: any = readJson(sessionKeysPath(), { version: 1, bindings: [] });
+		if (!data || data.version !== 1 || !Array.isArray(data.bindings)) return out;
+		for (const row of data.bindings.slice(0, 5000) as any[]) {
+			if (!row || typeof row.upstream !== "string" || typeof row.session !== "string" ||
+				typeof row.key !== "string" || !row.upstream || !row.session || !row.key) continue;
+			const binding: SessionBinding = {
+				upstream: row.upstream,
+				session: row.session,
+				key: row.key,
+				at: Number.isFinite(row.at) ? row.at : 0,
+			};
+			out.set(this.sessionKey(binding.upstream, binding.session), binding);
+		}
+		return out;
+	}
+
+	private saveSessionBindings(): void {
+		const bindings = [...this.sessionBindings.values()]
+			.sort((a, b) => a.at - b.at)
+			.slice(-5000);
+		try {
+			writeJsonAtomic(sessionKeysPath(), { version: 1, bindings }, 0o600);
+		} catch (e: any) {
+			console.error(`[pool-gate] write session binding failed: ${e?.message || e}`);
+		}
+	}
+
+	private recordSessionBinding(upstream: UpstreamConfig, session: string, keyName: string): void {
+		const key = this.sessionKey(upstream.name, session);
+		if (this.sessionBindings.has(key)) return;
+		this.sessionBindings.set(key, { upstream: upstream.name, session, key: keyName, at: this.now() });
+		this.saveSessionBindings();
+	}
+
+	private existingSessionBinding(
+		model: string | undefined,
+		headers?: HeaderBag,
+	): { upstream: UpstreamConfig; binding: SessionBinding } | undefined {
+		for (const upstream of this.upstreams) {
+			if (upstream.key_binding !== "session" || !supportsModel(upstream, model)) continue;
+			const session = sessionIdFor(upstream, headers);
+			if (!session) continue;
+			const binding = this.sessionBindings.get(this.sessionKey(upstream.name, session));
+			if (binding) return { upstream, binding };
+		}
+		return undefined;
+	}
+
+	private availableSessionKey(
+		upstream: UpstreamConfig,
+		nowMs: number,
+		exclude: Set<string>,
+	): KeyState | null {
+		const candidates: KeyState[] = [];
+		for (const k of this.keys.values()) {
+			if (this.keyGroup.get(k.name) !== upstream.name) continue;
+			if (exclude.has(k.name)) continue;
+			if (this.policy.blockReason(k, nowMs) !== null) continue;
+			candidates.push(k);
+		}
+		if (!candidates.length) return null;
+		const load = new Map<string, number>();
+		for (const b of this.sessionBindings.values()) {
+			if (b.upstream === upstream.name) load.set(b.key, (load.get(b.key) ?? 0) + 1);
+		}
+		candidates.sort((a, b) => (load.get(a.name) ?? 0) - (load.get(b.name) ?? 0));
+		return candidates[0];
+	}
+
+	private boundSessionKey(
+		upstream: UpstreamConfig,
+		keyName: string,
+		nowMs: number,
+		exclude: Set<string>,
+	): KeyState | null {
+		const key = this.keys.get(keyName);
+		if (!key || this.keyGroup.get(key.name) !== upstream.name) return null;
+		if (exclude.has(key.name) || this.policy.blockReason(key, nowMs) !== null) return null;
+		return key;
+	}
+
+	routeError(
+		model?: string,
+		headers: HeaderBag = {},
+	): { status: number; code: string; message: string } | null {
+		const supporting = this.upstreams.filter((u) => supportsModel(u, model));
+		if (!supporting.length) return null;
+		const routable = supporting.some((u) => u.key_binding !== "session" || !!sessionIdFor(u, headers));
+		if (routable) return null;
+		const header = supporting.find((u) => u.key_binding === "session")?.session_header ?? DEFAULT_SESSION_HEADER;
+		return {
+			status: 400,
+			code: "session_header_required",
+			message: `pool-gate: missing or invalid session binding header ${header}`,
+		};
 	}
 
 	/**
@@ -352,8 +502,13 @@ export class Pool {
 	 */
 	acquireRoute(
 		exclude: Set<string> = new Set(),
-		opts: { model?: string; preflight?: (target: UpstreamConfig) => boolean } = {},
-	): { key: KeyState; upstream: UpstreamConfig } | null {
+		opts: {
+			model?: string;
+			headers?: HeaderBag;
+			preflight?: (target: UpstreamConfig) => boolean;
+			pinned?: { key: KeyState; upstream: UpstreamConfig };
+		} = {},
+	): Route | null {
 		const now = this.now();
 		const cfg = this.cfg;
 		// Run the check synchronously on this candidate, before taking a slot. Do
@@ -364,12 +519,45 @@ export class Pool {
 			return { key: this.takeKey(key, now), upstream };
 		};
 		const model = typeof opts.model === "string" && opts.model ? opts.model : undefined;
-		const supportsModel = (u: UpstreamConfig) =>
-			!model || !u.models || u.models.length === 0 || u.models.includes(model);
+		if (opts.pinned) {
+			// 重新占用原 key（含 RPM/并发记账），绝不按同名匹配替换后的凭据或端点。
+			const { key, upstream } = opts.pinned;
+			const current = this.upstreams.find((u) => u.name === upstream.name);
+			if (!current || upstreamFingerprint(current) !== upstreamFingerprint(upstream) ||
+				this.keys.get(key.name) !== key || this.keyGroup.get(key.name) !== upstream.name ||
+				!supportsModel(current, model) || this.policy.pickKey([key], now, exclude) !== key) return null;
+			return reserve(key, current);
+		}
+		// 已有会话绑定：严格沿用原上游和原 key；不可用就失败，绝不换号重放。
+		const existing = this.existingSessionBinding(model, opts.headers);
+		if (existing) {
+			const key = this.boundSessionKey(existing.upstream, existing.binding.key, now, exclude);
+			if (!key) return null;
+			const route = reserve(key, existing.upstream);
+			return route ? { ...route, bound: true } : null;
+		}
+		const pickForUpstream = (upstream: UpstreamConfig): KeyState | null => {
+			if (upstream.key_binding === "session") {
+				if (!sessionIdFor(upstream, opts.headers)) return null;
+				return this.availableSessionKey(upstream, now, exclude);
+			}
+			return this.pickKeyForUpstream(upstream, now, exclude);
+		};
+		const finalize = (key: KeyState, upstream: UpstreamConfig, wasHealthy: boolean) => {
+			const route = reserve(key, upstream);
+			if (!route) return null;
+			if (upstream.key_binding === "session") {
+				const session = sessionIdFor(upstream, opts.headers);
+				if (session) this.recordSessionBinding(upstream, session, key.name);
+				return { ...route, bound: true };
+			}
+			if (wasHealthy) this.rrCounter++;
+			return route;
+		};
 		const healthy: UpstreamConfig[] = [];
 		const degraded: UpstreamConfig[] = [];
 		for (const u of this.upstreams) {
-			if (!supportsModel(u)) continue;
+			if (!supportsModel(u, model)) continue;
 			if (isUpstreamAvailable(this.upstreamHealth.get(u.name), now)) healthy.push(u);
 			else degraded.push(u);
 		}
@@ -381,12 +569,8 @@ export class Pool {
 				const u = slots[(start + i) % slots.length];
 				if (seen.has(u.name)) continue;
 				seen.add(u.name);
-				const k = this.pickKeyForUpstream(u, now, exclude);
-				if (k) {
-					const route = reserve(k, u);
-					if (route) this.rrCounter++;
-					return route;
-				}
+				const k = pickForUpstream(u);
+				if (k) return finalize(k, u, true);
 			}
 		}
 		degraded.sort((a, b) => {
@@ -395,8 +579,8 @@ export class Pool {
 			return ua - ub;
 		});
 		for (const u of degraded) {
-			const k = this.pickKeyForUpstream(u, now, exclude);
-			if (k) return reserve(k, u);
+			const k = pickForUpstream(u);
+			if (k) return finalize(k, u, false);
 		}
 		return null;
 	}
@@ -454,6 +638,8 @@ export class Pool {
 		if (kind === "budget") {
 			await this.refreshKey(k, 5);
 			now = this.now();
+			const userBudget = userBudgetRejection(body, now);
+			if (userBudget) k.h24 = userBudget;
 			const until = resolveBudgetUntil(k, now, body);
 			k.exhaustedUntil = Math.max(k.exhaustedUntil, until);
 			k.cooldownUntil = 0;
@@ -473,7 +659,7 @@ export class Pool {
 			k.failCount += 1;
 			k.inflight = Math.max(0, k.inflight - 1);
 		} else if (kind === "rpm") {
-			const delayMs = failureCooldownMs("rpm", k.failCount, opts.retryAfter);
+			const delayMs = failureCooldownMs("rpm", k.failCount, opts.retryAfter, now);
 			k.cooldownUntil = Math.max(k.cooldownUntil, now + delayMs);
 			k.lastStatus = "rate_limited";
 			k.lastError = "rpm";
@@ -496,14 +682,38 @@ export class Pool {
 		return n;
 	}
 
-	nextRetryAfter(nowMs?: number, includeQuota = true): number {
-		return this.policy.nextRetryAfter(this.keys.values(), nowMs ?? this.now(), includeQuota);
+	private keysForRequest(model?: string, headers: HeaderBag = {}): KeyState[] {
+		if (!model) return [...this.keys.values()];
+		const existing = this.existingSessionBinding(model, headers);
+		if (existing) {
+			const key = this.keys.get(existing.binding.key);
+			return key && this.keyGroup.get(key.name) === existing.upstream.name ? [key] : [];
+		}
+		const out: KeyState[] = [];
+		const seen = new Set<string>();
+		for (const u of this.upstreams) {
+			if (!supportsModel(u, model)) continue;
+			if (u.key_binding === "session" && !sessionIdFor(u, headers)) continue;
+			for (const k of this.keys.values()) {
+				if (this.keyGroup.get(k.name) === u.name && !seen.has(k.name)) {
+					seen.add(k.name);
+					out.push(k);
+				}
+			}
+		}
+		return out;
 	}
 
-	computeSignal(nowMs?: number): Record<string, any> {
+	nextRetryAfter(nowMs?: number, includeQuota = true, model?: string, headers: HeaderBag = {}): number {
+		return this.policy.nextRetryAfter(this.keysForRequest(model, headers), nowMs ?? this.now(), includeQuota);
+	}
+
+	computeSignal(nowMs?: number, model?: string, headers: HeaderBag = {}): Record<string, any> {
 		const now = nowMs ?? this.now();
-		return this.policy.computeSignal(this.keys.values(), this.lastRefresh, now, {
-			upstreams: this.upstreams,
+		const existing = model ? this.existingSessionBinding(model, headers) : undefined;
+		return this.policy.computeSignal(this.keysForRequest(model, headers), this.lastRefresh, now, {
+			upstreams: this.upstreams.filter((u) => supportsModel(u, model) &&
+				(!existing || u.name === existing.upstream.name)),
 			upstreamHealth: this.upstreamHealth,
 			keyGroups: this.keyGroup,
 		});

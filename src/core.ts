@@ -54,6 +54,8 @@ export interface Bucket {
 	reset: number | null; // ms epoch
 	stale: boolean;
 	derived?: boolean;
+	/** 来自用户级预算拒绝，不是单 key 的分时桶拼接。 */
+	userReported?: boolean;
 }
 
 export interface KeyInfo {
@@ -248,7 +250,7 @@ export function normalizeInfo(
 	const stale24 = Boolean(reset24 != null && reset24 <= nowMs);
 	const h24: Bucket =
 		maxBudget == null
-			? {
+			? buckets["24h"] ?? {
 					limit: null,
 					spend: derive24h(buckets, cacheEntry, nowMs),
 					reset: reset24,
@@ -274,6 +276,18 @@ export function normalizeInfo(
 // ---------------------------------------------------------------------------
 // Key 状态：纯查询
 // ---------------------------------------------------------------------------
+
+/** 只提取用户级拒绝里的两个金额；不存用户标识、报错原文或回显的请求内容。 */
+export function userBudgetRejection(body: string, nowMs: number): Bucket | null {
+	const error = httpErrorText(body);
+	if (/\b(?:3h|12h)\b/i.test(error)) return null;
+	const match = /\bExceededBudget:\s*User=[^\r\n]{1,128}?\s+Spend=\$?([\d.]+),?\s+Budget=\$?([\d.]+)/i.exec(error);
+	if (!match) return null;
+	const spend = Number(match[1]);
+	const limit = Number(match[2]);
+	if (!Number.isFinite(spend) || !Number.isFinite(limit) || limit <= 0 || spend < limit) return null;
+	return { spend, limit, reset: cstNextMidnightMs(nowMs), stale: false, userReported: true };
+}
 
 export function budgetExhaustedUntil(k: KeyState, nowMs: number): number {
 	const resets: number[] = [];
@@ -375,12 +389,9 @@ export function nextRetryAfter(
 	const waits: number[] = [];
 	for (const k of keys) {
 		if (k.disabled) continue;
-		const eps = [k.cooldownUntil];
-		if (includeQuota) eps.push(k.exhaustedUntil, budgetExhaustedUntil(k, nowMs));
-		for (const ep of eps) {
-			if (ep && ep > nowMs) waits.push(ep - nowMs);
-		}
-		if (rpmBlocked(k, nowMs)) waits.push(5000);
+		const quota = includeQuota ? Math.max(k.exhaustedUntil, budgetExhaustedUntil(k, nowMs)) : 0;
+		const wait = Math.max(k.cooldownUntil - nowMs, quota - nowMs, rpmBlocked(k, nowMs) ? 5000 : 0);
+		if (wait > 0) waits.push(wait);
 	}
 	if (!waits.length) return 5;
 	return Math.max(1, Math.round(Math.min(...waits) / 1000));
@@ -407,9 +418,9 @@ export function parseRetryAfterSeconds(
 }
 
 /** 失败后的冷却毫秒数（rpm: 1..60s；upstream: 2,4,8,16,30s 退避）。 */
-export function failureCooldownMs(kind: string, failCount: number, retryAfter?: string | null): number {
+export function failureCooldownMs(kind: string, failCount: number, retryAfter?: string | null, nowMs = 0): number {
 	if (kind === "rpm") {
-		const parsed = parseRetryAfterSeconds(retryAfter);
+		const parsed = parseRetryAfterSeconds(retryAfter, nowMs);
 		const delay = parsed != null && parsed > 0 ? parsed : 2;
 		return Math.round(Math.max(1, Math.min(60, delay)) * 1000);
 	}
@@ -651,7 +662,9 @@ export function computeSignal(
 
 	const nextResets: number[] = [];
 	for (const k of inf) {
-		const ep = resetAtEpoch(k);
+		// 被多个窗口同时限制时，最早滚动的桶并不一定能释放该 key。
+		const blockedUntil = Math.max(k.exhaustedUntil, budgetExhaustedUntil(k, nowMs));
+		const ep = blockedUntil > nowMs ? blockedUntil : resetAtEpoch(k);
 		if (ep != null) nextResets.push(ep);
 	}
 	const nextResetEpoch = nextResets.length ? Math.min(...nextResets) : null;
@@ -803,6 +816,7 @@ export function computeSignal(
 		},
 		keys: states.map((k) => ({
 			name: k.name,
+			upstream: contextLookup(context?.keyGroups, k.name),
 			state: blockReason(k, nowMs) ?? "ok",
 			disabled: k.disabled,
 			cooldown_until: k.cooldownUntil > nowMs ? Math.floor(k.cooldownUntil / 1000) : null,
@@ -819,6 +833,8 @@ export function computeSignal(
 							spend: b.spend,
 							limit: b.limit,
 							reset: isoFromMs(b.reset),
+							...(b.derived ? { derived: true } : {}),
+							...(b.userReported ? { user_reported: true } : {}),
 						},
 					]),
 			),
@@ -854,7 +870,8 @@ export function makeKeyState(name: string, value: string, disabled = false): Key
 
 export function applyInfo(k: KeyState, norm: KeyInfo, nowMs: number): void {
 	k.buckets = norm.buckets;
-	k.h24 = norm.h24;
+	// /key/info 只含分时桶时，不能覆盖同一天已确认的用户级拒绝。
+	if (!k.h24.userReported || (k.h24.reset ?? 0) <= nowMs || !norm.h24.derived) k.h24 = norm.h24;
 	k.rpmLimit = norm.rpm;
 	k.maxParallel = norm.parallel;
 	k.infoError = "";

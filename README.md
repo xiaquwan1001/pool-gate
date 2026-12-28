@@ -106,12 +106,14 @@ pool-gate signal [--json]    # 输出 pool-signal/1 契约信号
   - `protocol`: `"openai-chat"`（默认，转发 `/v1/chat/completions`）或 `"openai-responses"`（上游只开放 `/v1/responses` 时，网关把 Chat 请求翻译为 Responses 请求，将响应和 SSE 事件翻译回 Chat 格式）。
   - `models`: 该上游支持的模型 id 白名单；请求里的 `model` 只会路由到包含它的上游（缺省/空数组接受任意模型，旧行为）。
   - `key_info`: 默认 `true`；上游没有 `/key/info` 额度接口时设 `false`，跳过额度拉取。
+  - `retry_policy`: 默认 `"rotate"`（轮换 key 和端点）；`"same_key"` 将**本次请求**固定到首次选中的该端点和 key。502 等 5xx、连接错误、响应提交前的断流及短时 RPM 限流退避后原样重传。遵守 `Retry-After`（超过 60 秒直接交还客户端）；预算、鉴权、付费、请求级拒绝不重放。原 key 已更换、停用或仍受限时停止；失败保留最后的错误，不改写成全池 429。新请求独立选路。
+  - `key_binding` / `session_header`: 默认 `key_binding: "rotate"`（按剩余额度逐请求选 key）。设为 `"session"` 后，网关按 `session_header`（默认 `x-session-affinity`）里的会话 id **把同一个 Pi 会话固定到一把 key**：同一会话内的后续轮次、工具续答、切换模型（同上游组）都沿用原 key；新会话按当前绑定数分摊到可用 key。首次绑定持久化到 `~/.local/state/pool-signal/session-keys.json`（`POOL_SIGNAL_SESSION_KEYS` 可覆盖），网关重启/热重载后同一 session id 仍用原 key。绑定 key 不可用（额度耗尽、冷却、限流、并发满、停用）时返回 429/原错误，绝不自动切到另一账号；绑定路由的单请求重试也不换号。上游启用此模式时，缺少或非法会话头的请求直接 400 `session_header_required`，不会落到上游。注意：会话 id 必须由客户端发送——Pi 可在 `models.json` 的 provider `compat` 开启 `sendSessionAffinityHeaders: true`（`sessionAffinityFormat: "openai"`）让 Pi 自动带 `x-session-affinity`；`session_handoff` / `subagent` 会开新的 Pi 会话（新 session id），因此按新会话独立绑定，不继承旧会话的 key。
   - `headers`: 转发到该上游时附加/覆盖的请求头（例如 `X-Project`）；默认透传客户端的 `User-Agent`。
 - 旧 `upstream` 字段继续兼容，等价于单元素 `default` 组；`upstreams` 存在时优先使用后者。
 - key 的 `upstream` 或 `group` 字段指定它归属的端点组（两者等价，`upstream` 优先）；未指定时落到默认上游（名为 `default` 的条目，否则第一个）。
 - `value` 支持 `$ENV` / `${ENV}` 引用；配置加载时展开。
 - `keys` 命令修改后向网关 pid 发 `SIGHUP` 热重载；手动编辑文件后发 `kill -HUP $(...)` 即可。热重载是细粒度的：网关对比新旧配置，只重建发生变化的 upstream/key，只刷新受影响 key 的额度，未变更上游的健康状态、探测节流与未变更 key 的冷却/额度/inflight/运行期停用状态全部保留，不重启进程、不打断其他上游的在途请求。
-- `max_attempts` 默认 6（单请求最多轮换几个 key）；`timeout_s` 默认 1200 秒。
+- `max_attempts` 默认 6（含首次请求的总尝试次数；`same_key` 即使只有一把 key 也能重试）；`timeout_s` 默认 1200 秒。
 - `first_byte_timeout_s`（默认 120 秒，0 = 关闭）：流式响应首块数据的等待上限。未提交、没有工具输出或终止证据的临时故障才可按策略重试；客户端尚未收到字节本身不保证重放安全。
 - `stream_idle_timeout_s`（默认 300 秒，0 = 关闭）：已经开始向客户端透传后，上游流连续无数据的静默超时；超时按断流处理（同一套失败记账 + 断开客户端连接）。
 - schema 严格校验：`version` 仅支持 `1`（缺省兼容旧文件）；上述字段之外的未知字段（含 `keys[]` 项、`upstreams[]` 项、`health_check` 子字段）加载即报错。
@@ -123,6 +125,7 @@ pool-gate signal [--json]    # 输出 pool-signal/1 契约信号
 | key 配置（0600） | `~/.config/pool-signal/keys.json` | `POOL_SIGNAL_CONFIG` |
 | 信号契约文件 | `~/.local/state/pool-signal/signal.json` | `POOL_SIGNAL_STATE_DIR` |
 | 12h 桶缓存 | `~/.cache/pool-signal/buckets.json` | `POOL_SIGNAL_CACHE` |
+| 会话→key 绑定 | `~/.local/state/pool-signal/session-keys.json` | `POOL_SIGNAL_SESSION_KEYS` |
 | pid | `~/.local/state/pool-signal/gateway.pid` | `POOL_SIGNAL_STATE_DIR` |
 | 监听地址覆盖 | 配置内 `listen` | `POOL_SIGNAL_LISTEN` |
 | 关闭时在途连接宽限 | 300ms | `POOL_SIGNAL_SHUTDOWN_GRACE_MS` |
@@ -148,19 +151,20 @@ pool-gate signal [--json]    # 输出 pool-signal/1 契约信号
 
 | 方法与路径 | 行为 |
 | --- | --- |
-| `POST /v1/*` | 透传到上游 `/v1/*`（OpenAI 兼容，SSE 流式透传），失败按矩阵换 key |
+| `POST /v1/*` | 透传到上游 `/v1/*`（OpenAI 兼容，SSE 流式透传），失败按端点策略重试 |
 | `GET /v1/models` | 返回配置里的 `models` |
 | `GET /healthz` | `{"ok":true,"service":"pool-gate"}` |
 | `GET /pool/status` / `GET /pool/signal` | 当前 `pool-signal/1` 信号 |
 
-全池不可用时返回 `429` + `Retry-After` + `x-pool-state`，JSON 错误 `type: "pool_unavailable"`。
+无可选路由时返回 `429` + `Retry-After` + `x-pool-state`，JSON 错误 `type: "pool_unavailable"`。状态与等待时间只统计支持所请求模型的上游，`/pool/status` 仍是全池视图。
 
 ## 调度口径
 
-- 启动时和每 60s 按每把 key 归属的目标上游拉取 `/key/info`，解析 3h/12h/24h 额度桶；24h 用户级上限按 12h 桶本地拼接估计。
+- 启动时和每 60s 按 key 所属上游拉取 `/key/info`，解析 3h/12h/24h 额度桶。`budget` 按组报告 `quota_state` 和 `exhausted_until`；任一窗口或上游预算拒绝即可判为耗尽。只有 12h 桶时按 CST 当天拼接估算（`~`），USTC 的日上限缺失时按 100 展示；估算不是用户级实耗，不参与调度。已确认耗尽但没有确切日实耗时显示 `?/100.0`，JSON 将估算单列为 `estimated_spend`。
+- 对用户级 `ExceededBudget`，只提取已用金额和上限，不保存用户标识和错误原文。`budget` 与网关快速重启时会读取最近 90 秒且不早于配置修改的信号快照，沿用未过期的预算拒绝，不恢复临时冷却或并发计数。
 - 选上游：在健康端点中按 `weight` 加权轮询；选中的端点再按 key 组挑 key。
 - 选 key：可用 key 中剩余比例最大者；平手看 inflight 最小、最久未用。
-- 失败矩阵（表驱动分类，区分凭证问题与请求问题）：
+- 以下失败矩阵和断流说明使用默认 `rotate` 策略，`same_key` 的重试范围和例外见上文：
   - **凭证问题**（`credential: true`，冷却/停用 key 并轮换）：
     - `422` 含预算文本 / `429` 额度文本 → 该 key 标 exhausted 到 reset（无 reset 时按 12h/24h 桶或 CST 次日零点兜底）。
     - `429` RPM 文本 → 按 `Retry-After` 或 2s 短冷却，上限 60s。

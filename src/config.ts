@@ -40,6 +40,10 @@ export function cachePath(env: NodeJS.ProcessEnv = process.env): string {
 	return env.POOL_SIGNAL_CACHE || path.join(homeDir(), ".cache", "pool-signal", "buckets.json");
 }
 
+export function sessionKeysPath(env: NodeJS.ProcessEnv = process.env): string {
+	return env.POOL_SIGNAL_SESSION_KEYS || path.join(stateDir(env), "session-keys.json");
+}
+
 export function pidPath(env: NodeJS.ProcessEnv = process.env): string {
 	return path.join(stateDir(env), "gateway.pid");
 }
@@ -78,6 +82,9 @@ const UPSTREAM_FIELDS = new Set([
 	"protocol",
 	"models",
 	"key_info",
+	"retry_policy",
+	"key_binding",
+	"session_header",
 	"headers",
 	"stream_buffer",
 	"inputModalities",
@@ -179,6 +186,20 @@ export function validateConfigObject(raw: unknown, source = configPath()): Recor
 			if (item.key_info !== undefined && typeof item.key_info !== "boolean") {
 				throw new Error(`config ${source}: upstreams[${idx}].key_info 必须是布尔值`);
 			}
+			if (item.retry_policy !== undefined && item.retry_policy !== "rotate" && item.retry_policy !== "same_key") {
+				throw new Error(`config ${source}: upstreams[${idx}].retry_policy 仅支持 "rotate" 或 "same_key"`);
+			}
+			if (item.key_binding !== undefined && item.key_binding !== "rotate" && item.key_binding !== "session") {
+				throw new Error(`config ${source}: upstreams[${idx}].key_binding 仅支持 "rotate" 或 "session"`);
+			}
+			if (item.session_header !== undefined) {
+				if (typeof item.session_header !== "string" || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(item.session_header.trim())) {
+					throw new Error(`config ${source}: upstreams[${idx}].session_header 必须是合法 HTTP 头名`);
+				}
+				if (item.key_binding !== "session") {
+					throw new Error(`config ${source}: upstreams[${idx}].session_header 需要配合 key_binding: "session"`);
+				}
+			}
 			if (item.stream_buffer !== undefined && typeof item.stream_buffer !== "boolean") {
 				throw new Error(`config ${source}: upstreams[${idx}].stream_buffer 必须是布尔值`);
 			}
@@ -232,14 +253,16 @@ export function loadConfig(): PoolConfig {
 	}
 	const upstreams = normalizeUpstreams(raw.upstreams, String(raw.upstream || DEFAULT_UPSTREAM));
 	const defaultUpstream = upstreams.find((u) => u.name === "default") ?? upstreams[0];
+	const keys = normalizeEntries(raw.keys);
+	const disabledKeys = normalizeEntries(raw.disabledKeys);
 	const cfg: PoolConfig = {
 		version: CONFIG_VERSION,
 		upstream: defaultUpstream?.url ?? String(raw.upstream || DEFAULT_UPSTREAM).replace(/\/+$/, ""),
 		upstreams,
 		listen: String(raw.listen || DEFAULT_LISTEN),
 		models: Array.isArray(raw.models) ? raw.models.map(String) : [...DEFAULT_MODELS],
-		keys: normalizeEntries(raw.keys),
-		disabledKeys: normalizeEntries(raw.disabledKeys),
+		keys,
+		disabledKeys,
 		max_attempts: raw.max_attempts,
 		timeout_s: raw.timeout_s,
 		first_byte_timeout_s: raw.first_byte_timeout_s,

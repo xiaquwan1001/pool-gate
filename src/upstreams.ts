@@ -39,6 +39,15 @@ export interface UpstreamConfig {
 	/** Trusted host-provided limits; the gateway never estimates tokens or turns from user text. */
 	maxContextTokens?: number;
 	maxConversationTurns?: number;
+	/** 单请求内失败后轮换（默认），或仅重试原端点和原 key。 */
+	retry_policy?: "rotate" | "same_key";
+	/**
+	 * key 绑定范围：`"rotate"`（默认，按剩余额度逐请求选 key）或 `"session"`
+	 * （按请求头里的会话 id 固定一把 key；同会话内、含切换模型都不换账号）。
+	 */
+	key_binding?: "rotate" | "session";
+	/** `key_binding: "session"` 时读取的请求头名（默认 `x-session-affinity`）。 */
+	session_header?: string;
 	/** 转发到该上游时附加/覆盖的请求头（例如特定客户端 User-Agent）。 */
 	headers?: Record<string, string>;
 	/**
@@ -116,6 +125,10 @@ export function normalizeUpstreams(rawUpstreams: unknown, legacyUpstream?: strin
 		for (const limit of [maxContextTokens, maxConversationTurns]) {
 			if (limit !== undefined && (!Number.isSafeInteger(limit) || limit <= 0)) throw new Error("Invalid request limit");
 		}
+		const key_binding = raw?.key_binding === "session" ? "session" : undefined;
+		const session_header = typeof raw?.session_header === "string" && raw.session_header.trim()
+			? raw.session_header.trim().toLowerCase()
+			: undefined;
 		let headers: Record<string, string> | undefined;
 		if (raw?.headers && typeof raw.headers === "object" && !Array.isArray(raw.headers)) {
 			const pairs: Record<string, string> = {};
@@ -132,6 +145,9 @@ export function normalizeUpstreams(rawUpstreams: unknown, legacyUpstream?: strin
 			...(protocol !== "openai-chat" ? { protocol } : {}),
 			...(models && models.length ? { models } : {}),
 			...(key_info === false ? { key_info: false } : {}),
+			...(raw?.retry_policy === "same_key" ? { retry_policy: "same_key" } : {}),
+			...(key_binding ? { key_binding } : {}),
+			...(key_binding === "session" && session_header ? { session_header } : {}),
 			...(stream_buffer !== undefined ? { stream_buffer } : {}),
 			...(inputModalities ? { inputModalities: [...inputModalities] } : {}),
 			...(maxContextTokens !== undefined ? { maxContextTokens } : {}),

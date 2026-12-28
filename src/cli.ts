@@ -2,10 +2,11 @@ import fs from "node:fs";
 import http from "node:http";
 import readline from "node:readline";
 
-import { loadConfig, saveConfig, listenerAddr, configPath, pidPath, signalPath, stateDir } from "./config.ts";
+import { DEFAULT_UPSTREAM, loadConfig, saveConfig, listenerAddr, configPath, pidPath, readJson, signalPath, stateDir } from "./config.ts";
 import { createGatewayServer } from "./server.ts";
 import { Pool } from "./pool.ts";
-import { isoFromMs, parseIsoMs, budgetExhaustedUntil, blockReason, type Bucket, type KeyState } from "./core.ts";
+import type { UpstreamConfig } from "./upstreams.ts";
+import { SCHEMA, isoFromMs, parseIsoMs, budgetExhaustedUntil, type Bucket, type KeyState } from "./core.ts";
 
 function parseArgs(argv: string[]): { cmd: string; rest: string[] } {
 	if (!argv.length) return { cmd: "budget", rest: [] };
@@ -30,6 +31,36 @@ function hasFlag(args: string[], name: string): boolean {
 // ---------------------------------------------------------------------------
 // serve
 // ---------------------------------------------------------------------------
+
+/** 只接续近期网关明确记录、且仍在有效期内的预算拒绝；不从估算或旧窗口推断。 */
+export function restoreBudgetHolds(pool: Pool, snapshot: any, now: number): void {
+	if (snapshot?.schema !== SCHEMA || !Array.isArray(snapshot.keys) || !Number.isFinite(snapshot.ts)) return;
+	const age = now - snapshot.ts * 1000;
+	if (age < 0 || age > 90_000) return;
+	for (const row of snapshot.keys) {
+		const k = pool.keys.get(row?.name);
+		if (!k || k.disabled || !Number.isFinite(row.exhausted_until)) continue;
+		if (row.upstream != null && row.upstream !== pool.upstreamForKey(k).name) continue;
+		const until = row.exhausted_until * 1000;
+		if (until <= now || !Number.isFinite(new Date(until).getTime())) continue;
+		k.exhaustedUntil = Math.max(k.exhaustedUntil, until);
+		const day = row.buckets?.["24h"];
+		const reset = parseIsoMs(day?.reset);
+		if (day?.user_reported && reset && reset > now && reset <= until && Number.isFinite(day.spend) &&
+			Number.isFinite(day.limit) && day.limit > 0 && day.spend >= day.limit) {
+			k.h24 = { spend: day.spend, limit: day.limit, reset, stale: false, userReported: true };
+		}
+	}
+}
+
+function restoreRecentSignal(pool: Pool): void {
+	const snapshot = readJson(signalPath(), { ts: 0 });
+	// 配置更新后可能有同名新 key，不沿用更新前的快照。
+	const modified = fs.statSync(configPath(), { throwIfNoEntry: false })?.mtimeMs;
+	if (modified != null && snapshot?.ts >= Math.floor(modified / 1000)) {
+		restoreBudgetHolds(pool, snapshot, Date.now());
+	}
+}
 
 async function cmdServe(args: string[]): Promise<number> {
 	const cfg = loadConfig();
@@ -67,6 +98,7 @@ async function cmdServe(args: string[]): Promise<number> {
 	} catch {
 		/* pid 文件失败不影响服务 */
 	}
+	restoreRecentSignal(pool);
 	pool.startBackground();
 
 	const shutdown = (sig: string) => {
@@ -147,19 +179,57 @@ function fmtDur(ms: number | null, now: number): string {
 	return `${Math.floor(s / 60)}m`;
 }
 
-function bar(spend: number | null, limit: number | null): string {
-	if (!limit || spend == null) return "";
-	const pct = Math.max(0, Math.min(1.2, spend / limit));
-	const width = 10;
-	const filled = Math.round(pct * width);
-	const color = pct >= 1 ? "\x1b[31m" : pct >= 0.8 ? "\x1b[33m" : "\x1b[32m";
-	const body = "#".repeat(Math.min(filled, width)) + ".".repeat(width - Math.min(filled, width));
-	return `${color}[${body}${"!".repeat(Math.max(0, filled - width))}]\x1b[0m`;
+function bar(pct: number, colorize: boolean): string {
+	const filled = Math.max(0, Math.min(10, Math.round(pct * 10)));
+	const body = "[" + "#".repeat(filled) + ".".repeat(10 - filled) + "]";
+	if (!colorize || !process.stdout.isTTY || process.env.NO_COLOR) return body;
+	const color = pct >= 1 ? 31 : pct >= 0.8 ? 33 : 32;
+	return `\x1b[${color}m${body}\x1b[0m`;
 }
 
-function pctStr(spend: number | null, limit: number | null): string {
-	if (!limit || spend == null) return "";
-	return `${((spend / limit) * 100).toFixed(1).padStart(5)}%`;
+const quotaLabels = { disabled: "已停用", exhausted: "已耗尽", unknown: "未知", estimated: "估算", within_limits: "未超限" };
+
+function isUstc(upstream: UpstreamConfig): boolean {
+	return upstream.url === DEFAULT_UPSTREAM || upstream.url.startsWith(DEFAULT_UPSTREAM + "/");
+}
+
+export function budgetRow(k: KeyState, upstream: UpstreamConfig, now: number) {
+	const until = Math.max(k.exhaustedUntil, budgetExhaustedUntil(k, now));
+	const exhausted = until > now;
+	const day = bucketOut(k.h24);
+	// USTC 用户级 key 的顶层 spend 是累计值，不是日花销。统一日上限只用于展示。
+	if (isUstc(upstream) && day.limit == null) day.limit = 100;
+	const unknown = upstream.key_info === false || k.infoError || day.stale || day.spend == null || day.limit == null ||
+		Object.values(k.buckets).some((b) => b.stale || b.spend == null);
+	let state: keyof typeof quotaLabels;
+	if (k.disabled) state = "disabled";
+	else if (exhausted) state = "exhausted";
+	else if (unknown) state = "unknown";
+	else state = day.derived ? "estimated" : "within_limits";
+	return {
+		name: k.name,
+		upstream: upstream.name,
+		disabled: k.disabled,
+		quota_state: state,
+		exhausted_until: exhausted ? isoFromMs(until) : null,
+		buckets: Object.fromEntries(Object.entries(k.buckets).map(([dur, b]) => [dur, bucketOut(b)])),
+		h24: exhausted && day.derived
+			? { ...day, spend: null, estimated_spend: day.spend }
+			: day,
+		rpm: k.rpmLimit,
+		error: k.infoError.replace(/^(HTTP \d+):[\s\S]*/, "$1"),
+	};
+}
+
+function budgetCell(b: ReturnType<typeof bucketOut> | undefined, colorize: boolean): string {
+	if (!b) return "-";
+	if (b.stale) return "*";
+	const { spend, limit } = b;
+	const used = spend == null ? "?" : (b.derived ? "~" : "") + spend.toFixed(2);
+	const amount = used.padStart(7) + "/" + (limit == null ? "?" : limit.toFixed(1)).padEnd(5);
+	if (spend == null || !limit) return amount;
+	const pct = spend / limit;
+	return `${amount} ${bar(pct, colorize && !b.derived)} ${(pct * 100).toFixed(1).padStart(5)}%`;
 }
 
 async function cmdBudget(args: string[]): Promise<number> {
@@ -169,49 +239,45 @@ async function cmdBudget(args: string[]): Promise<number> {
 		console.error("没有找到 keys（检查 ~/.config/pool-signal/keys.json）");
 		return 1;
 	}
+	restoreRecentSignal(pool);
 	await pool.refreshAll();
 	const now = Date.now();
-	const states = [...pool.keys.values()];
-	const rows = states.map((k) => ({
-		name: k.name,
-		disabled: k.disabled,
-		buckets: Object.fromEntries(
-			Object.entries(k.buckets).map(([dur, b]) => [dur, bucketOut(b)]),
-		),
-		h24: bucketOut(k.h24),
-		rpm: k.rpmLimit,
-		error: k.infoError,
-	}));
+	const rows = [...pool.keys.values()].map((k) => budgetRow(k, pool.upstreamForKey(k), now));
 	if (hasFlag(args, "--json")) {
 		console.log(JSON.stringify(rows, null, 2));
 		return 0;
 	}
-	console.log(`${"key".padEnd(5)} ${"3h (used/limit)".padEnd(28)} ${"12h (used/limit)".padEnd(28)} ${"24h (used/limit)".padEnd(28)} rpm  reset`);
-	console.log("-".repeat(118));
-	for (const r of rows) {
-		if (r.disabled) {
-			console.log(`${r.name.padEnd(5)} (disabled)`);
-			continue;
+	const width = Math.max(5, ...rows.map((r) => r.name.length));
+	const pad = (s: string) => s + " ".repeat(Math.max(0, 34 - s.replace(/\x1b\[[0-9;]*m/g, "").length));
+	for (const upstream of pool.upstreams) {
+		const group = rows.filter((r) => r.upstream === upstream.name);
+		if (!group.length) continue;
+		const enabled = group.filter((r) => !r.disabled);
+		const count = enabled.filter((r) => r.quota_state === "exhausted").length;
+		const uncertain = enabled.filter((r) => r.quota_state === "unknown" || r.quota_state === "estimated").length;
+		const title = upstream.key_info === false && !count ? "不提供额度查询" :
+			`${count}/${enabled.length} 把已耗尽${uncertain ? `，${uncertain} 把额度未确认` : ""}`;
+		console.log(`[${upstream.name}${isUstc(upstream) ? " · USTC" : ""}] ${title}`);
+		if (upstream.key_info !== false) {
+			console.log(`${"key".padEnd(width)} 状态    ${["3h", "12h", "24h"].map((d) => pad(d + " (used/limit)")).join(" ")} rpm  reset`);
 		}
-		if (r.error) console.log(`${r.name.padEnd(5)} WARN: ${r.error.slice(0, 90)}`);
-		const b3 = r.buckets["3h"] ?? {};
-		const b12 = r.buckets["12h"] ?? {};
-		const h24 = r.h24 ?? {};
-		const cell = (b: any) => {
-			if (!b || b.spend == null) return "-";
-			const sp = b.spend;
-			const lim = b.limit;
-			const star = b.stale ? "*" : " ";
-			if (lim == null) return `~${String(sp.toFixed(2)).padStart(6)}/?   ${bar(sp, null)}${star}`;
-			return `${String(sp.toFixed(2)).padStart(6)}/${lim.toFixed(1).padEnd(5)} ${bar(sp, lim)} ${pctStr(sp, lim)}${star}`;
-		};
-		const resetCell = (b: any) => (b?.reset ? `@${fmtDur(parseIsoMs(b.reset), now)}` : "");
-		const resets = [resetCell(b3), resetCell(b12), resetCell(h24)].filter(Boolean).join(" ");
-		console.log(
-			`${r.name.padEnd(5)} ${cell(b3).padEnd(28)} ${cell(b12).padEnd(28)} ${cell(h24).padEnd(28)} ${String(r.rpm || "-").padEnd(4)} ${resets}`,
-		);
+		for (const r of group) {
+			const label = quotaLabels[r.quota_state];
+			const name = r.name.padEnd(width) + " " + label + (label.length === 2 ? "    " : "  ");
+			const until = r.exhausted_until;
+			const hold = until ? "预计至 " + until.slice(5, 16).replace("T", " ") + " CST" : "";
+			if (r.disabled || upstream.key_info === false) {
+				console.log((name + hold).trimEnd());
+				continue;
+			}
+			const buckets = [r.buckets["3h"], r.buckets["12h"], r.h24];
+			const cells = buckets.map((b) => pad(budgetCell(b, !until))).join(" ");
+			const resets = buckets.map((b) => b?.reset && !b.stale ? "@" + fmtDur(parseIsoMs(b.reset), now) : "-");
+			console.log(`${name}${cells} ${String(r.rpm ?? "-").padEnd(4)} ${hold || resets.join(" ")}`);
+			if (r.error) console.log("  额度查询失败");
+		}
 	}
-	console.log("\n* 上游读数还是上一窗口的；~ = max_budget 在用户层，按 12h 桶本地拼接估计");
+	console.log("\n各窗口显示已用量；任一窗口或用户预算耗尽即不可用。~ 为分时桶估算，不代表用户总额；? 未知；* 上一窗口。");
 	return 0;
 }
 
@@ -219,10 +285,11 @@ function bucketOut(b: Bucket) {
 	return {
 		limit: b.limit,
 		spend: b.spend,
-		raw_spend: b.rawSpend ?? b.spend,
+		raw_spend: b.derived ? null : b.rawSpend ?? b.spend,
 		reset: isoFromMs(b.reset),
 		stale: b.stale,
 		...(b.derived ? { derived: true } : {}),
+		...(b.userReported ? { user_reported: true } : {}),
 	};
 }
 
