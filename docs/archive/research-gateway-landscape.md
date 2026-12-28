@@ -23,8 +23,6 @@
 
 ## 3. 本地拉取与逐项结论
 
-拉取位置：`/home/xuqianhui/agent-utility/npm-packages/refs/`
-
 | 目录 | 语言/体量 | 许可证 | 关键发现 | 结论 |
 |---|---|---|---|---|
 | `llm-gateway` | Go，18k LOC，单二进制 | Apache-2.0 | 无 DB；`providers.local.endpoints` 多端点 + `weight` + `health_check`；weighted round-robin、健康探测、网络错误 failover、失败指数退避；配置严格校验；虚拟 API key 支持 file/http 热重载源 | **抄设计并微调 pool-gate**：多上游与配置形态的首选参考 |
