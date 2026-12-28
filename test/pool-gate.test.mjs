@@ -1064,6 +1064,28 @@ test("single endpoint 5xx marks unhealthy and fails over to the other upstream",
 	}
 });
 
+test("invalid upstream URL releases the acquired key and fails over", async (t) => {
+	const up = new FakeUpstream();
+	up.mode = "ok";
+	await up.start();
+	t.after(() => up.stop());
+	const g = await new GatewayHarness(0, [
+		{ name: "first", value: "v1", upstream: "broken" },
+		{ name: "second", value: "v2", upstream: "good" },
+	], undefined, {
+		upstreams: [
+			{ name: "broken", url: "not-a-url" },
+			{ name: "good", url: `http://127.0.0.1:${up.port}` },
+		],
+	}).start();
+	t.after(() => g.stop());
+	const r = await g.request("POST", "/v1/chat/completions", { model: "deepseek-flash", messages: [] });
+	assert.equal(g.pool.keys.get("first").inflight, 0);
+	assert.equal(g.pool.upstreamState("broken").healthy, false);
+	assert.equal(r.status, 200);
+	assert.equal(up.chatCalls().length, 1);
+});
+
 test("network error fails over to the other upstream", async () => {
 	const dead = new FakeUpstream();
 	const live = new FakeUpstream();

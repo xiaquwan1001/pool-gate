@@ -4,7 +4,7 @@ import https from "node:https";
 import type { Readable } from "node:stream";
 
 import { HOP_HEADERS, isRequestScopedFailure, type KeyState } from "./core.ts";
-import { upstreamParts } from "./upstream.ts";
+import { upstreamParts, type UpstreamParts } from "./upstream.ts";
 import type { UpstreamConfig } from "./upstreams.ts";
 
 export interface GatewayServer {
@@ -267,7 +267,7 @@ interface UpstreamResponse {
 
 function sendUpstream(
 	cfg: GatewayPool["cfg"],
-	upstreamUrl: string,
+	up: UpstreamParts,
 	method: string,
 	upstreamPath: string,
 	body: Buffer,
@@ -275,7 +275,6 @@ function sendUpstream(
 	key: string,
 ): Promise<UpstreamResponse> {
 	return new Promise((resolve, reject) => {
-		const up = upstreamParts({ url: upstreamUrl });
 		const mod = up.scheme === "https" ? https : http;
 		const hdrs = { ...headers, Authorization: `Bearer ${key}`, "Content-Length": String(body.length) };
 		const creq = mod.request(
@@ -355,12 +354,13 @@ async function proxy(
 		const route = pool.acquireRoute(excluded);
 		if (!route) break;
 		const { key: k, upstream } = route;
-		const upParts = upstreamParts({ url: upstream.url });
-		const upstreamPath = upParts.prefix + path.slice("/v1".length);
 		try {
+			// 路由已占用一个并发槽；解析地址失败也必须走下方的释放和故障转移。
+			const upParts = upstreamParts(upstream);
+			const upstreamPath = upParts.prefix + path.slice("/v1".length);
 			const upRes = await sendUpstream(
 				cfg,
-				upstream.url,
+				upParts,
 				req.method || "POST",
 				upstreamPath,
 				body,

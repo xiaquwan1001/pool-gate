@@ -1,6 +1,6 @@
 {
   "name": "pool-gate",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Lightweight local model-pool gateway: OpenAI-compatible reverse proxy that schedules API keys by upstream quota/rate-limit state, with a pure-function core, injectable scheduling policy and the pool-signal/1 signal contract. Zero runtime dependencies.",
   "keywords": [
     "ai-gateway",
