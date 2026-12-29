@@ -28,6 +28,24 @@ function hasFlag(args: string[], name: string): boolean {
 	return args.includes(name);
 }
 
+const USAGE = `用法：pool-gate [命令] [选项]
+
+命令：
+  budget [--json]              打表看每把 key 额度（默认命令，--json 输出结构化数据）
+  serve [--host H] [--port P]
+                               启动网关（默认 127.0.0.1:4000）
+  keys list | add <name> [value] [--upstream <组名>] | enable <name> | disable <name> | rm <name>
+                               管理 key（写入配置并通知网关热重载）
+  signal [--json]              输出 pool-signal/1 契约信号
+  -h, --help                   显示本帮助
+
+配置：~/.config/pool-signal/keys.json（POOL_SIGNAL_CONFIG 可覆盖）`;
+
+function printHelp(): number {
+	console.log(USAGE);
+	return 0;
+}
+
 // ---------------------------------------------------------------------------
 // serve
 // ---------------------------------------------------------------------------
@@ -518,6 +536,7 @@ async function cmdSignal(args: string[]): Promise<number> {
 }
 
 export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
+	if (argv.includes("-h") || argv.includes("--help")) return printHelp();
 	const { cmd, rest } = parseArgs(argv);
 	if (cmd === "serve") return cmdServe(rest);
 	if (cmd === "budget") return cmdBudget(rest);

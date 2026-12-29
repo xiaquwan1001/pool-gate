@@ -51,6 +51,7 @@ pool-gate serve [--host H] [--port P]
 pool-gate budget [--json]    # 打表看每把 key 额度（--json 输出结构化数据）
 pool-gate keys list|add <name> [value] [--upstream <组名>]|enable <name>|disable <name>|rm <name>
 pool-gate signal [--json]    # 输出 pool-signal/1 契约信号
+pool-gate -h | --help        # 显示帮助
 ```
 
 兼容别名：npm 同时安装 `pool-signal` bin（pi-pool-signal 扩展仍调用它）；配置/状态路径与契约 schema 保持 `pool-signal` 旧名。
