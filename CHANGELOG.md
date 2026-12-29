@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.1 — 2026-12-29
+
+- 修复 `same_key` 和会话绑定请求因并发失败延长冷却而提前返回上游错误的问题。补等期间不占并发槽、不消耗 RPM 或尝试次数，重发前重新检查原 key 和端点。
+- 单请求退避和补等共用 60 秒等待上限。剩余时间不足以等满冷却或 `Retry-After` 时，保留最后一次错误。日志区分补等与停止原因。
+
 ## 0.8.0 — 2026-12-29
 
 - 配置密钥支持 `keyring:<service>/<account>` 引用（`src/keyring.ts`，经 `secret-tool` 读写系统 keyring），明文不再落 `keys.json`；`npm run check` 纳入 keyring 模块。
