@@ -49,7 +49,7 @@ HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选
 
 - `Pool` 的 key 状态（额度桶、冷却、exhausted、inflight、rpm 窗口）、key→上游组映射、端点健康状态在进程内存中维护；12h 桶缓存写 `buckets.json` 用于 24h 估算。
 - `server.ts` 通过 `GatewayServerOptions` 提供请求生命周期挂载点：`onRequest` 进入时、`routes` 在自定义路由匹配时、`transformRequest` 在 `POST /v1/*` 转发前改写请求体、`transformResponse` 在上游 2xx 响应流透传前改写响应流；均只作为可选接入点，不改变核心纯函数与 Pool 状态机。
-- 多上游配置：`upstreams: [{ name, url, weight?, health_check?, models?, protocol?, key_info?, retry_policy?, key_binding?, session_header?, headers?, stream_buffer? }]`；旧 `upstream` 字段归一化为单元素 `default` 组。key 的 `upstream`/`group` 字段指定所属组，未指定落入默认上游；转发与 `/key/info` 刷新都按目标端点解析 URL。
+- 多上游配置：`upstreams: [{ name, url, weight?, health_check?, models?, protocol?, key_info?, concurrency_only_limit?, retry_policy?, key_binding?, session_header?, headers?, stream_buffer? }]`；旧 `upstream` 字段归一化为单元素 `default` 组。key 的 `upstream`/`group` 字段指定所属组，未指定落入默认上游；转发与 `/key/info` 刷新都按目标端点解析 URL。
 - 会话绑定：`key_binding: "session"` 的上游在选路前先按 `(upstream, session id)` 查找持久化绑定；已绑定的会话只尝试原 key（不可用即返回空，绝不换 key/上游）。首次出现的会话在可用 key 中按已有绑定数最少者分配并落盘，因此不同新会话会分摊到两把 key，同一会话始终一把。绑定路由在请求内等价于强制 `same_key`；`computeSignal`/`nextRetryAfter` 按请求模型和会话头也只统计该会话绑定的 key，避免另一把健康 key 造成误报可用。
 - 加权轮询把端点按 `weight` 展开为槽位并按计数器轮转；网络错误/5xx 将该端点标为不可用（指数退避 2/4/8/16/32/60s，到点后半开重试，成功清零）；应用层 4xx 不切换上游。`core.ts` 纯函数仍不感知上游，端点选择与健康转移都在 `upstreams.ts` / `Pool` 层。
 - 主动健康探测：配置了 `health_check` 的端点由 `Pool.startBackground()` 的 1s 定时器调用 `probeUpstreamsOnce()`，按各端点 `interval_s` 节流、首轮立即探测；`probeUpstreamHealth` 直连端点基础 URL（GET，无鉴权、不走系统代理），<500 响应算可达，5xx/网络错误/超时按失败记录（`markUpstreamFailure` 退避），成功则 `markUpstreamSuccess` 清零恢复；`probeUpstream` 可在 `PoolOptions` 注入替换（测试/自定义探测）。
@@ -79,8 +79,12 @@ HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选
 
 下表为默认 `rotate`。`retry_policy: "same_key"` 或会话绑定的请求固定到首次选中的 key 和端点，仅对响应提交前可安全重放的 `upstream`、短时 `rpm` 退避重试，失败保留最后错误。
 
-- 每次重发前重新选取原路由并预检。若并发失败延长了临时冷却，且没有其他阻塞，`acquireRoute` 通过 `onPinnedBlocked` 同步报告剩余冷却时间，网关补等后再检查。原路由已变更、存在其他限制或未报告原因时停止。首次选路不排队。
+- 每次重发前重新选取原路由并预检。若并发失败延长了临时冷却，且没有其他阻塞，`acquireRoute` 通过 `onPinnedBlocked` 同步报告剩余冷却时间，网关补等后再检查。原路由已变更、存在其他限制或未报告原因时停止。普通模式的首次选路不排队。
 - 每请求的计划退避（含 `Retry-After`）和补等共用 60 秒，不算上游处理时间。剩余时间不足则停止，不截短等待。等待不占并发槽、不计 RPM 和 `max_attempts`，客户端断开即取消。
+
+**仅并发模式**（`upstreams[].concurrency_only_limit` 为正整数）：强制 `same_key`，整组共享槽位，忽略 `/key/info` 的 RPM 和单 key 并发字段，但保留预算。内置 HTTP 网关在有合格候选且组已满时通过 `acquireRoute` 的 `queue` 回调等候；首次和重试均在唤醒后重新选路、预检，再同步占槽。没有 `queue` 的同步调用满载时返回 `null`。按组名记账，换 key 后旧在途请求仍占槽直到结算。每组队列上限 256，取消和关闭时移除等待者，排队不计入重试预算。
+
+该模式将通用分类 `rpm` 视为并发繁忙（`concurrency`），与 `upstream` 一样仅结算槽位，不更新共享冷却、失败计数或被动健康。能安全重放时按上游明确的 `Retry-After` 等待，否则用当前请求的尝试次数计算退避（2/4/8/16/30 秒）；仍受次数和 60 秒预算约束。主动健康探测独立。预算、支付、鉴权及终止错误的处理不变。
 
 | 上游结果 | 分类（reason） | 状态变化 | 是否换 key |
 | --- | --- | --- | --- |
@@ -111,7 +115,7 @@ HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选
 
 | 阶段 / 预算 | 计费范围 | 起止与重置 | 超时 / 取消结果 |
 | --- | --- | --- | --- |
-| 等响应头 + 上游 socket 静默 | `timeout_s`（默认 1200s） | 单次尝试的 `ClientRequest.setTimeout`；等待响应头与读取响应体都生效；任意 socket 数据都会刷新，慢速滴流可延长总耗时 | 当前尝试按 `upstream` 失败记账（key 短冷却、端点退避），未提交时按策略轮换/重试 |
+| 等响应头 + 上游 socket 静默 | `timeout_s`（默认 1200s） | 单次尝试的 `ClientRequest.setTimeout`；等待响应头与读取响应体都生效；任意 socket 数据都会刷新，慢速滴流可延长总耗时 | 当前尝试按 `upstream` 失败记账（仅并发模式不触发共享冷却），未提交时按策略轮换/重试 |
 | 流式首块 | `first_byte_timeout_s`（默认 120s，0 关闭） | **收到上游响应头后**才开始，到首个 SSE 数据前为止；不包含等待响应头时间 | `first_byte_timeout`：仅在允许重放时按端点策略重试；绑定路由不换 key |
 | 响应体静默 | `stream_idle_timeout_s`（默认 300s，0 关闭） | 非流式缓冲从收到响应头起；流式收到首块后按块/读取重置；等待客户端 `drain` 期间暂停计时 | `stream_idle_timeout`：记账并断开客户端 |
 | 单请求重试等待 | 60s 计划预算（`same_key` / 绑定路由） | 只计计划退避、`Retry-After` 与并发冷却补等；不含网络/上游处理时间和定时器容差 | 剩余不足则不截短、直接返回最后错误；客户端断开立即取消 |
@@ -132,7 +136,7 @@ HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选
 - `retry`: `{ meaningful, after_s, until, until_in_s, reason }`
 - `signal.quota`: `binding`、`pool_pct.{3h,12h,24h}`、`exhausted_keys`、`cooling_keys`、`next_reset_in_s`
 - `signal.rpm`: `window_s=60`、`saturated`、`saturated_keys`、`available_keys`
-- `signal.upstream`: `groups`、`degraded_groups`、`inflight`。`groups[组名]` 包含 `{ status, healthy, available_keys, enabled_keys, inflight, fail_count, unavailable_until, last_error }`；`status` 为 `healthy | degraded | exhausted | no_keys | unavailable`（`unavailable` 表示端点被动健康退避中，`exhausted` 表示组内启用 key 均不可用）。`degraded_groups` 列出端点不可用或组内 key 因 upstream 错误冷却的组名；无多上游上下文时保持空 `groups` 与旧 `degraded_groups` 语义。
+- `signal.upstream`: `groups`、`degraded_groups`、`inflight`。`groups[组名]` 包含 `{ status, healthy, available_keys, enabled_keys, inflight, fail_count, unavailable_until, last_error }`；`status` 为 `healthy | degraded | exhausted | no_keys | unavailable`（`unavailable` 表示端点被动健康退避中，`exhausted` 表示组内启用 key 均不可用）。仅并发组另有 `concurrency_limit`、`queued`，`inflight` 统计整组占槽；满载不等于 key 不健康。`degraded_groups` 列出端点不可用或组内 key 因 upstream 错误冷却的组名；无多上游上下文时保持空 `groups` 与旧 `degraded_groups` 语义。
 - `data_sources`: key 数、启用数、刷新年龄
 - `keys[]`: 每 key 状态摘要（不含 key 明文；`signal --json` CLI 输出会删掉 `keys`）
 

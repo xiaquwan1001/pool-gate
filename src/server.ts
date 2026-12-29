@@ -4,7 +4,7 @@ import https from "node:https";
 import { Readable } from "node:stream";
 import { createBrotliDecompress, createUnzip } from "node:zlib";
 
-import { HOP_HEADERS, isRequestScopedFailure, parseRetryAfterSeconds, type KeyState } from "./core.ts";
+import { failureCooldownMs, HOP_HEADERS, isRequestScopedFailure, parseRetryAfterSeconds, type KeyState } from "./core.ts";
 import { classifyTerminal, poolError, type UpstreamErrorCode } from "./upstream-error.ts";
 import { bufferedFrames, jsonIssue, MAX_BUFFER_BYTES, ResponseInspection, type ResponseIssue } from "./response-stream.ts";
 import type { HeaderBag, PinnedBlock, Route, RouteOptions } from "./pool.ts";
@@ -48,7 +48,7 @@ export interface GatewayPool {
 	noteFailure(
 		k: KeyState,
 		kind: string,
-		opts?: { retryAfter?: string | null; body?: string },
+		opts?: { retryAfter?: string | null; body?: string; upstream?: UpstreamConfig },
 	): Promise<void>;
 	computeSignal(nowMs?: number, model?: string, headers?: HeaderBag): Record<string, any>;
 	nextRetryAfter(nowMs?: number, includeQuota?: boolean, model?: string, headers?: HeaderBag): number;
@@ -421,9 +421,13 @@ async function proxy(
 	let last: { status: number; headers: http.IncomingHttpHeaders; body: Buffer } | null = null;
 	let attempts = 0;
 	let retryAllowed = true;
+	const cancellation = new AbortController();
 	let clientGone = res.destroyed;
 	res.on("close", () => {
-		if (!res.writableEnded) clientGone = true;
+		if (!res.writableEnded) {
+			clientGone = true;
+			cancellation.abort();
+		}
 	});
 
 	// 只计计划退避，不计网络耗时和定时器容差；默认 2+4+8+16+30 秒恰好可用完。
@@ -462,11 +466,22 @@ async function proxy(
 			return true;
 		};
 		let blocked: PinnedBlock | undefined;
+		let queued: Promise<boolean> | undefined;
 		const route = pool.acquireRoute(excluded, {
 			model: requestModel, headers: req.headers, pinned, preflight,
 			onPinnedBlocked: block => { blocked = block; },
+			queue: { signal: cancellation.signal, wait: ready => { queued = ready; } },
 		});
 		if (res.headersSent) return;
+		if (!route && queued) {
+			// 等槽位不计尝试、不占退避预算；唤醒并非预留，每次都重新选路和预检。
+			if (await queued) continue;
+			if (clientGone || res.destroyed) return;
+			if (last) break;
+			noteTerminal(res, "upstream_unavailable");
+			sendJson(res, 503, poolError("upstream_unavailable"), { "x-pool-error": "upstream_unavailable" });
+			return;
+		}
 		if (!route) {
 			if (!pinned || !last) break;
 			const log = `[pool-gate] upstream=${pinned.upstream.name} key=${pinned.key.name} status=${last.status}`;
@@ -486,7 +501,11 @@ async function proxy(
 		attempts += 1;
 		noteAttempt(res, attempts);
 		const { key: k, upstream } = route;
-		if (upstream.retry_policy === "same_key" || route.bound) pinned = route;
+		const requestBackoff = !!upstream.concurrency_only_limit;
+		if (requestBackoff || upstream.retry_policy === "same_key" || route.bound) pinned = route;
+		const markFailure = (reason: string) => {
+			if (!requestBackoff) pool.markUpstreamFailure(upstream, reason);
+		};
 		// Both releaseKey and noteFailure consume the slot, including on the overflow path.
 		let settled = false;
 		const release = (success: boolean) => {
@@ -497,14 +516,14 @@ async function proxy(
 		const failAttempt = async (kind: string, detail: string, text = "", retryAfter?: string) => {
 			if (settled) return;
 			settled = true;
-			await pool.noteFailure(k, kind, { body: text, retryAfter });
+			await pool.noteFailure(k, kind, { body: text, retryAfter, upstream });
 			const log = `[pool-gate] upstream=${upstream.name} key=${k.name} ${detail} kind=${kind}`;
 			if (!pinned) {
 				excluded.add(k.name);
 				console.log(`${log} action=rotate path=${path}`);
 				return;
 			}
-			const reason = kind !== "upstream" && kind !== "rpm" ? "not_retryable"
+			const reason = kind !== "upstream" && kind !== "rpm" && kind !== "concurrency" ? "not_retryable"
 				: attempts >= maxAttempts ? "max_attempts"
 				: clientGone ? "client_gone"
 				: res.headersSent ? "committed" : null;
@@ -515,7 +534,9 @@ async function proxy(
 			}
 			const now = Date.now();
 			const retryMs = (parseRetryAfterSeconds(retryAfter, now) ?? 0) * 1000;
-			const delay = Math.ceil(Math.max(0, k.cooldownUntil - now, retryMs));
+			const delay = Math.ceil(requestBackoff
+				? retryMs || failureCooldownMs("upstream", attempts - 1)
+				: Math.max(0, k.cooldownUntil - now, retryMs));
 			retryAllowed = await waitPinned(log, "retry_same_key", delay);
 		};
 		try {
@@ -579,12 +600,12 @@ async function proxy(
 			}
 			if (result.failure) {
 				const reason = result.failure;
-				pool.markUpstreamFailure(upstream, reason);
+				markFailure(reason);
 				if (res.headersSent || result.toolOutput || result.interrupted) {
 					noteTerminal(res, "stream_interrupted");
 					// Irreversible: no retry, including same_key and buffered tool deltas.
 					settled = true;
-					await pool.noteFailure(k, "upstream");
+					await pool.noteFailure(k, "upstream", { upstream });
 					console.log(`[pool-gate] upstream=${upstream.name} key=${k.name} action=truncate reason=${reason}`);
 					// A committed tool delta followed by a bare socket reset invites an SDK retry.
 					// Only append an error when we own complete SSE frames (no arbitrary hook).
@@ -592,8 +613,13 @@ async function proxy(
 					else sendTerminalError(res, "stream_interrupted", native, Boolean(result.toolOutput));
 					return;
 				}
-				await failAttempt("upstream", `error=${reason}`);
-				last = { status: 502, headers: { "x-pool-error": "upstream_unavailable" }, body: Buffer.from(JSON.stringify(poolError("upstream_unavailable"))) };
+				const retryAfter = requestBackoff ? upRes.headers["retry-after"] : undefined;
+				await failAttempt("upstream", `error=${reason}`, "", retryAfter);
+				last = {
+					status: 502,
+					headers: { "x-pool-error": "upstream_unavailable", ...(retryAfter ? { "retry-after": retryAfter } : {}) },
+					body: Buffer.from(JSON.stringify(poolError("upstream_unavailable"))),
+				};
 				continue;
 			}
 			if (status < 500) pool.markUpstreamSuccess(upstream);
@@ -605,7 +631,8 @@ async function proxy(
 			}
 			const errBody = result.body!;
 			const text = errBody.toString("utf8");
-			const kind = pool.classifyResponse(status, text);
+			const classified = pool.classifyResponse(status, text);
+			const kind = requestBackoff && classified === "rpm" ? "concurrency" : classified;
 			const retryAfter = upRes.headers["retry-after"];
 			if (isRequestScopedFailure(kind)) {
 				release(false);
@@ -613,7 +640,7 @@ async function proxy(
 				else sendUpstreamError(res, status, upRes.headers, errBody);
 				return;
 			}
-			if (status >= 500) pool.markUpstreamFailure(upstream, `HTTP ${status}`);
+			if (status >= 500) markFailure(`HTTP ${status}`);
 			await failAttempt(kind, `status=${status}`, text, retryAfter);
 			last = { status, headers: upRes.headers, body: errBody };
 		} catch {
@@ -622,7 +649,7 @@ async function proxy(
 				if (!clientGone && !res.writableEnded) res.destroy();
 				return;
 			}
-			pool.markUpstreamFailure(upstream, "connection_error");
+			markFailure("connection_error");
 			await failAttempt("upstream", "error=connection_error");
 			last = { status: 502, headers: { "x-pool-error": "upstream_unavailable" }, body: Buffer.from(JSON.stringify(poolError("upstream_unavailable"))) };
 		}

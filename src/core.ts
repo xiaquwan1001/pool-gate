@@ -587,6 +587,8 @@ export interface SignalContext {
 	upstreams: readonly UpstreamConfig[];
 	keyGroups?: ReadonlyMap<string, string> | Record<string, string>;
 	upstreamHealth?: ReadonlyMap<string, UpstreamHealth> | Record<string, UpstreamHealth>;
+	/** 整组并发，不受按会话、模型过滤候选 key 的影响。 */
+	concurrency?: ReadonlyMap<string, { inflight: number; queued: number }>;
 }
 
 function contextLookup<T>(
@@ -765,12 +767,16 @@ export function computeSignal(
 			else if (available < enabled) status = "degraded";
 			else status = "healthy";
 			if (!healthy || keyDegraded) degradedGroups.push(u.name);
+			const concurrency = context.concurrency?.get(u.name);
 			upstreamGroups[u.name] = {
 				status,
 				healthy,
 				available_keys: available,
 				enabled_keys: enabled,
-				inflight: groupInflight,
+				inflight: concurrency?.inflight ?? groupInflight,
+				...(u.concurrency_only_limit ? {
+					concurrency_limit: u.concurrency_only_limit, queued: concurrency?.queued ?? 0,
+				} : {}),
 				fail_count: health?.failCount ?? 0,
 				unavailable_until:
 					health && health.unavailableUntil > nowMs ? Math.floor(health.unavailableUntil / 1000) : null,

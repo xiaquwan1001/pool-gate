@@ -109,6 +109,7 @@ pool-gate -h | --help        # 显示帮助
   - `protocol`: `"openai-chat"`（默认，转发 `/v1/chat/completions`）或 `"openai-responses"`（上游只开放 `/v1/responses` 时，网关把 Chat 请求翻译为 Responses 请求，将响应和 SSE 事件翻译回 Chat 格式）。
   - `models`: 该上游支持的模型 id 白名单；请求里的 `model` 只会路由到包含它的上游（缺省/空数组接受任意模型，旧行为）。
   - `key_info`: 默认 `true`；上游没有 `/key/info` 额度接口时设 `false`，跳过额度拉取。
+  - `concurrency_only_limit`: 正整数，整组（所有 key 和模型合计）的在途请求上限。`https://api.pirten.com` 且 `key_info: false` 默认 **32**，可显式改值或用 `false` 关闭预设。其他上游默认不启用。该模式强制单请求 `same_key`，不统计 RPM，不因非预算类 429、5xx、断流或连接错误冷却整把 key 或熔断端点。仅当前请求按上游 `Retry-After`（缺失时 2/4/8/16/30 秒）有限退避；鉴权、付费、预算和禁止重放的错误照常处理。
   - `retry_policy`: 默认 `"rotate"`（轮换 key 和端点）；`"same_key"` 将**本次请求**固定到首次选中的该端点和 key。502 等 5xx、连接错误、响应提交前的断流及短时 RPM 限流退避后原样重传。若同一把 key 上的并发失败延长了冷却，重试会等到冷却结束再检查，不占并发槽、不消耗 RPM 或尝试次数。每个请求的退避和补等累计最多 60 秒；若剩余时间不足以等满冷却或 `Retry-After`，直接返回最后的错误，不提前重发，也不改写成全池 429。原 key 或端点变更、停用、额度耗尽、本地 RPM 窗口或并发已满时停止；鉴权、付费、请求级拒绝不重放。新请求独立选路。
   - `key_binding` / `session_header`: 默认 `key_binding: "rotate"`（按剩余额度逐请求选 key）。设为 `"session"` 后，网关按 `session_header`（默认 `x-session-affinity`）里的会话 id **把同一个 Pi 会话固定到一把 key**：同一会话内的后续轮次、工具续答、切换模型（同上游组）都沿用原 key；新会话按当前绑定数分摊到可用 key。首次绑定持久化到 `~/.local/state/pool-signal/session-keys.json`（`POOL_SIGNAL_SESSION_KEYS` 可覆盖），网关重启/热重载后同一 session id 仍用原 key。绑定 key 不可用（额度耗尽、冷却、限流、并发满、停用）时返回 429/原错误，绝不自动切到另一账号；绑定路由的单请求重试也不换号。上游启用此模式时，缺少或非法会话头的请求直接 400 `session_header_required`，不会落到上游。注意：会话 id 必须由客户端发送——Pi 可在 `models.json` 的 provider `compat` 开启 `sendSessionAffinityHeaders: true`（`sessionAffinityFormat: "openai"`）让 Pi 自动带 `x-session-affinity`；`session_handoff` / `subagent` 会开新的 Pi 会话（新 session id），因此按新会话独立绑定，不继承旧会话的 key。
   - `headers`: 转发到该上游时附加/覆盖的请求头（例如 `X-Project`）；默认透传客户端的 `User-Agent`。
@@ -163,6 +164,8 @@ pool-gate -h | --help        # 显示帮助
 | `GET /v1/models` | 返回配置里的 `models` |
 | `GET /healthz` | `{"ok":true,"service":"pool-gate"}` |
 | `GET /pool/status` / `GET /pool/signal` | 当前 `pool-signal/1` 信号 |
+
+仅并发模式下，组内满载的首次请求和重试都排队，释放槽位后按顺序重新检查路由；排队不占槽、不计重试次数或 60 秒退避预算，客户端断开即出队。每组最多排队 256 个请求，队满时新请求返回 503，已有失败的重试保留最后错误。`/pool/status` 的 `signal.upstream.groups[组名]` 中可看 `inflight`、`concurrency_limit` 和 `queued`。
 
 无可选路由时返回 `429` + `Retry-After` + `x-pool-state`，JSON 错误 `type: "pool_unavailable"`。状态与等待时间只统计支持所请求模型的上游，`/pool/status` 仍是全池视图。
 

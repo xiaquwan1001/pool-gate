@@ -34,6 +34,8 @@ export interface UpstreamConfig {
 	models?: string[];
 	/** 是否拉取 /key/info 额度信息；默认 true，不支持该接口的上游显式设 false。 */
 	key_info?: boolean;
+	/** 仅按端点并发调度，瞬时错误只在本次请求内退避；false 关闭端点预设。 */
+	concurrency_only_limit?: number | false;
 	/** Input modalities this endpoint has explicitly verified. Missing means legacy/unrestricted. */
 	inputModalities?: InputModality[];
 	/** Trusted host-provided limits; the gateway never estimates tokens or turns from user text. */
@@ -119,6 +121,15 @@ export function normalizeUpstreams(rawUpstreams: unknown, legacyUpstream?: strin
 			? raw.models.map((m: unknown) => String(m).trim()).filter(Boolean)
 			: undefined;
 		const key_info = raw?.key_info === false ? false : undefined;
+		// 只匹配官方源，不根据可任意命名的组名或 key_info 本身猜测限流策略。
+		let concurrency_only_limit = raw?.concurrency_only_limit;
+		if (concurrency_only_limit === undefined && key_info === false && URL.parse(url)?.origin === "https://api.pirten.com") {
+			concurrency_only_limit = 32;
+		}
+		if (concurrency_only_limit !== undefined && concurrency_only_limit !== false &&
+			(!Number.isSafeInteger(concurrency_only_limit) || concurrency_only_limit <= 0)) {
+			throw new Error("Invalid concurrency_only_limit");
+		}
 		const stream_buffer = typeof raw?.stream_buffer === "boolean" ? raw.stream_buffer : undefined;
 		const { inputModalities, maxContextTokens, maxConversationTurns } = raw;
 		if (inputModalities !== undefined && !validModalities(inputModalities)) throw new Error("Invalid inputModalities");
@@ -145,7 +156,8 @@ export function normalizeUpstreams(rawUpstreams: unknown, legacyUpstream?: strin
 			...(protocol !== "openai-chat" ? { protocol } : {}),
 			...(models && models.length ? { models } : {}),
 			...(key_info === false ? { key_info: false } : {}),
-			...(raw?.retry_policy === "same_key" ? { retry_policy: "same_key" } : {}),
+			...(concurrency_only_limit !== undefined ? { concurrency_only_limit } : {}),
+			...(concurrency_only_limit || raw?.retry_policy === "same_key" ? { retry_policy: "same_key" } : {}),
 			...(key_binding ? { key_binding } : {}),
 			...(key_binding === "session" && session_header ? { session_header } : {}),
 			...(stream_buffer !== undefined ? { stream_buffer } : {}),

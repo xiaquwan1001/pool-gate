@@ -87,6 +87,7 @@ const UPSTREAM_FIELDS = new Set([
 	"protocol",
 	"models",
 	"key_info",
+	"concurrency_only_limit",
 	"retry_policy",
 	"key_binding",
 	"session_header",
@@ -190,6 +191,10 @@ export function validateConfigObject(raw: unknown, source = configPath()): Recor
 			}
 			if (item.key_info !== undefined && typeof item.key_info !== "boolean") {
 				throw new Error(`config ${source}: upstreams[${idx}].key_info 必须是布尔值`);
+			}
+			const cap = item.concurrency_only_limit;
+			if (cap !== undefined && cap !== false && (!Number.isSafeInteger(cap) || cap <= 0)) {
+				throw new Error(`config ${source}: upstreams[${idx}].concurrency_only_limit 必须是正整数或 false`);
 			}
 			if (item.retry_policy !== undefined && item.retry_policy !== "rotate" && item.retry_policy !== "same_key") {
 				throw new Error(`config ${source}: upstreams[${idx}].retry_policy 仅支持 "rotate" 或 "same_key"`);

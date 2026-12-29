@@ -36,6 +36,7 @@ import {
 	type UpstreamHealth,
 } from "./upstreams.ts";
 
+const MAX_QUEUED_PER_GROUP = 256;
 export const DEFAULT_SESSION_HEADER = "x-session-affinity";
 export type HeaderBag = Record<string, string | string[] | undefined>;
 
@@ -57,6 +58,8 @@ export interface RouteOptions {
 	pinned?: Route;
 	/** 同步报告原路由不可用的原因；仅临时冷却可以补等。 */
 	onPinnedBlocked?: (block: PinnedBlock) => void;
+	/** 仅 HTTP 调用方选择排队。唤醒只表示重新选路，尚未占槽或建立会话绑定。 */
+	queue?: { signal: AbortSignal; wait: (ready: Promise<boolean>) => void };
 }
 
 interface SessionBinding {
@@ -130,6 +133,7 @@ function upstreamFingerprint(u: UpstreamConfig): string {
 		protocol: u.protocol ?? "openai-chat",
 		models: u.models ?? [],
 		key_info: u.key_info !== false,
+		concurrency_only_limit: u.concurrency_only_limit || null,
 		retry_policy: u.retry_policy ?? "rotate",
 		key_binding: u.key_binding ?? "rotate",
 		session_header: u.key_binding === "session" ? u.session_header ?? DEFAULT_SESSION_HEADER : null,
@@ -153,6 +157,9 @@ export class Pool {
 	lastRefresh = 0;
 	readonly policy: SchedulerPolicy;
 	private keyGroup = new Map<string, string>();
+	// 保留占槽时的组名：即使热重载替换或移除 key，旧请求仍占用该组容量直到结算。
+	private activeKeys = new Map<KeyState, string>();
+	private waiters = new Map<string, Set<() => void>>();
 	private sessionBindings = new Map<string, SessionBinding>();
 	private rrCounter = 0;
 	private cache: Record<string, Record<string, number>>;
@@ -395,6 +402,18 @@ export class Pool {
 		}
 		this.keys = newKeys;
 		this.keyGroup = newGroups;
+		for (const key of newKeys.values()) {
+			if (!this.upstreamForKey(key).concurrency_only_limit) continue;
+			key.rpmLimit = key.maxParallel = null;
+			key.rpmTimes = [];
+			if (key.lastError === "rpm" || key.lastError === "upstream") {
+				key.cooldownUntil = key.failCount = 0;
+				key.lastError = "";
+				key.lastStatus = "unknown";
+			}
+		}
+		// 限额、模型、绑定和凭据可能已变化。重新选路时会复查原路由代际。
+		for (const queue of this.waiters.values()) for (const wake of queue) wake();
 		return {
 			addedUpstreams,
 			changedUpstreams,
@@ -455,6 +474,7 @@ export class Pool {
 			try {
 				const norm = normalizeInfo(res.info, k.name, this.cache, now);
 				this.cache = norm.cacheEntry;
+				if (this.upstreamForKey(k).concurrency_only_limit) norm.rpm = norm.parallel = null;
 				applyInfo(k, norm, now);
 				this.saveCache();
 			} catch (e: any) {
@@ -488,18 +508,62 @@ export class Pool {
 		return this.refreshPromise;
 	}
 
-	private takeKey(k: KeyState, now: number): KeyState {
+	private groupInflight(name: string): number {
+		let active = 0;
+		for (const [key, group] of this.activeKeys) {
+			if (group === name) active += key.inflight;
+		}
+		return active;
+	}
+
+	private atCapacity(upstream: UpstreamConfig): boolean {
+		return !!upstream.concurrency_only_limit && this.groupInflight(upstream.name) >= upstream.concurrency_only_limit;
+	}
+
+	private waitForSlot(upstream: UpstreamConfig, model: string | undefined, signal: AbortSignal): Promise<boolean> {
+		const group = upstream.name;
+		const queue = this.waiters.get(group) ?? new Set<() => void>();
+		// 每个等待者持有请求体，不能无限累积。
+		if (this.stopped || signal.aborted || queue.size >= MAX_QUEUED_PER_GROUP) return Promise.resolve(false);
+		this.waiters.set(group, queue);
+		return new Promise(resolve => {
+			const wake = () => {
+				queue.delete(wake);
+				if (!queue.size) this.waiters.delete(group);
+				signal.removeEventListener("abort", wake);
+				// 排队期间可以调并发数，但不能因端点或会话路由被移除而转发到其他组。
+				const current = this.upstreams.find(u => u.name === group);
+				resolve(!this.stopped && !signal.aborted && current?.url === upstream.url &&
+					current.key_binding === upstream.key_binding && current.session_header === upstream.session_header &&
+					supportsModel(current, model));
+			};
+			queue.add(wake);
+			signal.addEventListener("abort", wake, { once: true });
+		});
+	}
+
+	private wakeNext(group: string): void {
+		const queue = this.waiters.get(group);
+		if (!queue?.size || this.stopped || this.atCapacity(this.upstreamByName(group))) return;
+		queue.values().next().value!();
+		// 先让队首同步重选并占槽。若已取消或预检拒绝，空位继续交给下一个。
+		if (queue.size) queueMicrotask(() => this.wakeNext(group));
+	}
+
+	private takeKey(k: KeyState, now: number, upstream: UpstreamConfig): KeyState {
+		this.activeKeys.set(k, upstream.name);
 		k.inflight += 1;
-		k.rpmTimes = trimRpmTimes([...k.rpmTimes, now], now);
+		if (!upstream.concurrency_only_limit) k.rpmTimes = trimRpmTimes([...k.rpmTimes, now], now);
 		k.lastUsed = now;
 		return k;
 	}
 
 	acquireKey(exclude: Set<string> = new Set()): KeyState | null {
 		const now = this.now();
-		const k = this.policy.pickKey(this.keys.values(), now, exclude);
+		const candidates = [...this.keys.values()].filter(k => !this.atCapacity(this.upstreamForKey(k)));
+		const k = this.policy.pickKey(candidates, now, exclude);
 		if (!k) return null;
-		return this.takeKey(k, now);
+		return this.takeKey(k, now, this.upstreamForKey(k));
 	}
 
 	private pickKeyForUpstream(
@@ -544,12 +608,17 @@ export class Pool {
 		const cfg = this.cfg;
 		// Run the check synchronously on this candidate, before taking a slot. Do
 		// not fall through to a different candidate on rejection or reload.
+		const model = typeof opts.model === "string" && opts.model ? opts.model : undefined;
 		const reserve = (key: KeyState, upstream: UpstreamConfig) => {
 			if (opts.preflight && !opts.preflight(upstream)) return null;
 			if (this.cfg !== cfg || !this.upstreams.includes(upstream) || this.keys.get(key.name) !== key) return null;
-			return { key: this.takeKey(key, now), upstream };
+			if (this.atCapacity(upstream)) {
+				if (opts.queue) opts.queue.wait(this.waitForSlot(upstream, model, opts.queue.signal));
+				else if (opts.pinned) opts.onPinnedBlocked?.({ reason: "parallel" });
+				return null;
+			}
+			return { key: this.takeKey(key, now, upstream), upstream };
 		};
-		const model = typeof opts.model === "string" && opts.model ? opts.model : undefined;
 		if (opts.pinned) {
 			// 重新占用原 key（含 RPM/并发记账），绝不按同名匹配替换后的凭据或端点。
 			const { key, upstream } = opts.pinned;
@@ -664,21 +733,35 @@ export class Pool {
 	}
 
 	releaseKey(k: KeyState, success = false): void {
-		k.inflight = Math.max(0, k.inflight - 1);
-		if (success) {
+		// 并发成功不能解除同一把 key 上尚未到期的付费、鉴权或额度拒绝。
+		const hold = k.disabled || Math.max(k.cooldownUntil, k.exhaustedUntil) > this.now();
+		if (success && !(hold && this.upstreamForKey(k).concurrency_only_limit)) {
 			k.cooldownUntil = 0;
 			k.failCount = 0;
 			k.lastStatus = "ok";
 			k.lastError = "";
 		}
+		this.finishAttempt(k);
+	}
+
+	private finishAttempt(k: KeyState): void {
+		const group = this.activeKeys.get(k);
+		k.inflight = Math.max(0, k.inflight - 1);
+		if (!k.inflight) this.activeKeys.delete(k);
+		if (group) this.wakeNext(group);
 		this.writeSignal();
 	}
 
 	async noteFailure(
 		k: KeyState,
 		kind: string,
-		opts: { retryAfter?: string | null; body?: string } = {},
+		opts: { retryAfter?: string | null; body?: string; upstream?: UpstreamConfig } = {},
 	): Promise<void> {
+		if ((kind === "upstream" || kind === "rpm" || kind === "concurrency") &&
+			(opts.upstream?.concurrency_only_limit || this.upstreamForKey(k).concurrency_only_limit)) {
+			// 瞬时故障的重试计数归单次请求，不改同组其他请求的准入状态。
+			return this.finishAttempt(k);
+		}
 		const body = opts.body ?? "";
 		let now = this.now();
 		if (kind === "budget") {
@@ -691,35 +774,30 @@ export class Pool {
 			k.cooldownUntil = 0;
 			k.lastStatus = "exhausted";
 			k.lastError = "budget";
-			k.inflight = Math.max(0, k.inflight - 1);
 		} else if (kind === "auth") {
 			k.disabled = true;
 			k.lastStatus = "auth";
 			k.lastError = "auth";
-			k.inflight = Math.max(0, k.inflight - 1);
 		} else if (kind === "payment") {
 			const delayMs = failureCooldownMs("payment", k.failCount);
 			k.cooldownUntil = Math.max(k.cooldownUntil, now + delayMs);
 			k.lastStatus = "payment_required";
 			k.lastError = "payment";
 			k.failCount += 1;
-			k.inflight = Math.max(0, k.inflight - 1);
 		} else if (kind === "rpm") {
 			const delayMs = failureCooldownMs("rpm", k.failCount, opts.retryAfter, now);
 			k.cooldownUntil = Math.max(k.cooldownUntil, now + delayMs);
 			k.lastStatus = "rate_limited";
 			k.lastError = "rpm";
 			k.failCount += 1;
-			k.inflight = Math.max(0, k.inflight - 1);
 		} else {
 			const delayMs = failureCooldownMs("upstream", k.failCount);
 			k.cooldownUntil = Math.max(k.cooldownUntil, now + delayMs);
 			k.lastStatus = "error";
 			k.lastError = "upstream";
 			k.failCount += 1;
-			k.inflight = Math.max(0, k.inflight - 1);
 		}
-		this.writeSignal();
+		this.finishAttempt(k);
 	}
 
 	enabledCount(): number {
@@ -762,6 +840,9 @@ export class Pool {
 				(!existing || u.name === existing.upstream.name)),
 			upstreamHealth: this.upstreamHealth,
 			keyGroups: this.keyGroup,
+			concurrency: new Map(this.upstreams.filter(u => u.concurrency_only_limit).map(u => [u.name, {
+				inflight: this.groupInflight(u.name), queued: this.waiters.get(u.name)?.size ?? 0,
+			}])),
 		});
 	}
 
@@ -829,6 +910,7 @@ export class Pool {
 
 	stop(): void {
 		this.stopped = true;
+		for (const queue of this.waiters.values()) for (const wake of queue) wake();
 		if (this.timer) clearInterval(this.timer);
 		this.timer = null;
 		if (this.healthTimer) clearInterval(this.healthTimer);

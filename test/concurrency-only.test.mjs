@@ -1,0 +1,300 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { loadConfig, validateConfigObject } from "../src/config.ts";
+import { Pool } from "../src/pool.ts";
+import { createGatewayServer } from "../src/server.ts";
+import { normalizeUpstreams } from "../src/upstreams.ts";
+
+const json = (res, status = 200, message = "busy", headers = {}) => {
+	res.writeHead(status, { "content-type": "application/json", ...headers });
+	res.end(JSON.stringify(status === 200 ? { ok: true } : { error: { message } }));
+};
+
+test("Pirten preset is origin-specific, overridable and stable across config normalization", () => {
+	const base = { name: "p", url: "https://api.pirten.com/v1/", key_info: false };
+	const [preset] = normalizeUpstreams([base]);
+	assert.equal(preset.concurrency_only_limit, 32);
+	assert.equal(preset.retry_policy, "same_key");
+	assert.deepEqual(normalizeUpstreams([preset]), [preset]);
+	for (const limit of [false, 8]) {
+		const [u] = normalizeUpstreams([{ ...base, concurrency_only_limit: limit }]);
+		assert.equal(normalizeUpstreams([u])[0].concurrency_only_limit, limit);
+	}
+	for (const url of ["https://api.pirten.com.example.org", "https://api.llm.ustc.edu.cn", "http://test.local"]) {
+		const [u] = normalizeUpstreams([{ ...base, name: "pirten", url }]);
+		assert.equal(u.concurrency_only_limit, undefined);
+		assert.equal(u.retry_policy, undefined);
+	}
+	for (const bad of [0, -1, 0.5, true, "32", null]) {
+		const upstreams = [{ ...base, concurrency_only_limit: bad }];
+		assert.throws(() => validateConfigObject({ upstreams }), /concurrency_only_limit/);
+		assert.throws(() => normalizeUpstreams(upstreams), /concurrency_only_limit/);
+	}
+});
+
+/** Use only loopback, fake credentials, and a private signal/session directory. */
+async function fixture(t, serve, { limit = 1, keys = 1, attempts = 1 } = {}) {
+	const dir = mkdtempSync(join(tmpdir(), "pool-concurrency-"));
+	const paths = { POOL_SIGNAL_STATE_DIR: dir, POOL_SIGNAL_CONFIG: join(dir, "cfg.json"),
+		POOL_SIGNAL_SESSION_KEYS: join(dir, "bindings.json"), POOL_SIGNAL_CACHE: join(dir, "cache.json") };
+	const previous = Object.keys(paths).map(k => [k, process.env[k]]);
+	Object.assign(process.env, paths);
+	const hits = [];
+	const mock = http.createServer((req, res) => {
+		req.resume();
+		req.once("end", () => {
+			const session = req.headers["x-session-affinity"];
+			hits.push({ session, key: req.headers.authorization, time: Date.now() });
+			serve(res, session, hits.length);
+		});
+	});
+	mock.listen(0, "127.0.0.1");
+	await once(mock, "listening");
+	const config = {
+		upstreams: [{ name: "p", url: `http://127.0.0.1:${mock.address().port}`, key_info: false,
+			key_binding: "session", concurrency_only_limit: limit, models: ["test"] }],
+		keys: Array.from({ length: keys }, (_, i) => ({ name: `k${i}`, value: `fake${i}` })),
+		max_attempts: attempts, timeout_s: 5,
+	};
+	const save = () => writeFileSync(paths.POOL_SIGNAL_CONFIG, JSON.stringify(config));
+	save();
+	const pool = new Pool(loadConfig());
+	const gateway = createGatewayServer(pool);
+	gateway.server.listen(0, "127.0.0.1");
+	await once(gateway.server, "listening");
+	t.after(async () => {
+		pool.stop();
+		await gateway.close(0);
+		mock.closeAllConnections();
+		await new Promise(resolve => mock.close(resolve));
+		for (const [k, v] of previous) {
+			if (v === undefined) delete process.env[k];
+			else process.env[k] = v;
+		}
+		rmSync(dir, { recursive: true, force: true });
+	});
+	const call = async (id, signal) => {
+		const res = await fetch(`http://127.0.0.1:${gateway.server.address().port}/v1/responses`, {
+			method: "POST", signal: signal ?? AbortSignal.timeout(8000),
+			headers: { "content-type": "application/json", "x-session-affinity": id },
+			body: JSON.stringify({ model: "test", input: id }),
+		});
+		return { status: res.status, headers: res.headers, text: await res.text() };
+	};
+	const group = () => pool.computeSignal().signal.upstream.groups.p;
+	return { pool, call, hits, group, config, reload: () => { save(); return pool.reload(); } };
+}
+
+test("32 slots are shared across keys; request 33 waits and resumes on the first release", async t => {
+	const held = [];
+	const { call, hits, group, pool } = await fixture(t, (res, id) => {
+		if (id === "33") json(res);
+		else held.push(res);
+	}, { limit: 32, keys: 2 });
+	const batch = Promise.all(Array.from({ length: 32 }, (_, i) => call(String(i + 1))));
+	await t.waitFor(() => assert.equal(held.length, 32));
+	const extra = call("33");
+	await t.waitFor(() => assert.equal(group().queued, 1));
+	assert.equal(hits.length, 32);
+	assert.equal(new Set(hits.map(h => h.key)).size, 2);
+	assert.equal(group().concurrency_limit, 32);
+	assert.equal(group().inflight, 32);
+	assert.equal(pool.acquireKey(), null);
+	json(held.shift());
+	assert.equal((await extra).status, 200);
+	assert.equal(group().inflight, 31);
+	assert.equal(group().queued, 0);
+	for (const res of held) json(res);
+	assert.ok((await batch).every(r => r.status === 200));
+	assert.equal(group().inflight, 0);
+	for (const k of pool.keys.values()) assert.deepEqual(k.rpmTimes, []);
+});
+
+test("queued cancellation is removed without sending or consuming the next free slot", async t => {
+	let held;
+	const { call, group, hits } = await fixture(t, (res, id) => {
+		if (id === "hold") held = res;
+		else json(res);
+	});
+	const first = call("hold");
+	await t.waitFor(() => assert.ok(held));
+	const controller = new AbortController();
+	const cancelled = call("cancelled", controller.signal);
+	await t.waitFor(() => assert.equal(group().queued, 1));
+	const next = call("next");
+	await t.waitFor(() => assert.equal(group().queued, 2));
+	controller.abort();
+	await assert.rejects(cancelled, { name: "AbortError" });
+	await t.waitFor(() => assert.equal(group().queued, 1));
+	json(held);
+	assert.deepEqual((await Promise.all([first, next])).map(r => r.status), [200, 200]);
+	assert.deepEqual(hits.map(h => h.session), ["hold", "next"]);
+	assert.equal(group().inflight, 0);
+});
+
+test("three concurrent 503s do not synthesize a fourth pool 429; connection loss also stays local", async t => {
+	const held = [];
+	const { call, hits, pool, group } = await fixture(t, (res, session) => {
+		if (session === "other") return json(res);
+		if (session === "disconnect") return res.destroy();
+		held.push(res);
+		if (held.length === 3) for (const r of held) json(r, 503);
+	}, { limit: 32 });
+	const failed = await Promise.all(["a", "b", "c"].map(s => call(s)));
+	assert.deepEqual(failed.map(r => r.status), [503, 503, 503]);
+	assert.equal(pool.computeSignal().state, "healthy");
+	assert.equal((await call("other")).status, 200);
+	assert.equal((await call("disconnect")).status, 502);
+	assert.equal(group().fail_count, 0);
+	assert.equal(group().inflight, 0);
+	assert.equal(group().unavailable_until, null);
+	assert.equal(pool.keys.get("k0").cooldownUntil, 0);
+	assert.equal(pool.keys.get("k0").failCount, 0);
+	assert.equal(hits.length, 5);
+});
+
+test("a 429 waits only for this request's Retry-After, then rejoins the queue with its original key", async t => {
+	let held;
+	const { call, hits, group, pool } = await fixture(t, (res, id, index) => {
+		if (index === 1) return json(res, 429, "Too many concurrent tasks", { "retry-after": "1" });
+		if (id === "other") held = res;
+		else json(res);
+	}, { attempts: 2 });
+	const first = call("first");
+	await t.waitFor(() => assert.ok(hits.length === 1 && group().inflight === 0));
+	assert.equal(pool.keys.get("k0").cooldownUntil, 0);
+	const other = call("other");
+	await t.waitFor(() => assert.ok(held));
+	await t.waitFor(() => assert.equal(group().queued, 1), { timeout: 3000 });
+	assert.equal(hits.length, 2);
+	json(held);
+	assert.deepEqual((await Promise.all([first, other])).map(r => r.status), [200, 200]);
+	assert.deepEqual(hits.map(h => h.session), ["first", "other", "first"]);
+	assert.equal(hits[0].key, hits[2].key);
+	assert.ok(hits[2].time - hits[0].time >= 990);
+	assert.equal(group().inflight, 0);
+});
+
+test("a 503 backs off per request without blocking new sessions; oversized Retry-After is not shortened", async t => {
+	const { call, hits, group } = await fixture(t, (res, id, index) => {
+		if (index === 1) return json(res, 503);
+		if (id === "long") return json(res, 429, "busy", { "retry-after": "90" });
+		json(res);
+	}, { attempts: 2 });
+	const retry = call("retry");
+	await t.waitFor(() => assert.ok(hits.length === 1 && group().inflight === 0));
+	const long = await call("long");
+	assert.equal(long.status, 429);
+	assert.equal(long.headers.get("retry-after"), "90");
+	assert.equal(JSON.parse(long.text).error.message, "busy");
+	assert.equal((await call("new")).status, 200);
+	assert.equal((await retry).status, 200);
+	assert.deepEqual(hits.map(h => h.session), ["retry", "long", "new", "retry"]);
+	assert.ok(hits[3].time - hits[0].time >= 1990);
+});
+
+test("committed SSE truncation cannot replay or block another session", async t => {
+	const { call, hits, group, pool } = await fixture(t, (res, id) => {
+		if (id !== "stream") return json(res);
+		res.writeHead(200, { "content-type": "text/event-stream" });
+		res.write('data: {"type":"response.output_text.delta","delta":"hello"}\n\n');
+		setTimeout(() => res.destroy(), 50);
+	}, { attempts: 2 });
+	await assert.rejects(call("stream"));
+	assert.equal(pool.keys.get("k0").cooldownUntil, 0);
+	assert.equal(group().fail_count, 0);
+	assert.equal((await call("next")).status, 200);
+	assert.equal(hits.length, 2);
+});
+
+for (const [status, message, reason] of [[401, "auth", "disabled"], [402, "payment", "cooldown"], [429, "ExceededBudget", "exhausted"]]) {
+	test(`concurrency-only retains ${status} ${reason} and never replays it`, async t => {
+		const { call, hits, pool } = await fixture(t, res => json(res, status, message), { attempts: 2 });
+		assert.equal((await call("blocked")).status, status);
+		assert.equal(pool.keyState(pool.keys.get("k0")), reason);
+		assert.equal((await call("blocked")).status, 429);
+		assert.equal(hits.length, 1);
+	});
+}
+
+test("concurrency mode ignores RPM but does not change another group's rate or failure policy", async t => {
+	const { pool, config, reload, group } = await fixture(t, res => json(res));
+	config.upstreams[0].key_info = true;
+	config.upstreams.push({ name: "ordinary", url: "https://example.test", models: ["other"] });
+	config.keys.push({ name: "other", value: "dummy", upstream: "ordinary" });
+	reload();
+	pool.fetchImpl = async () => ({ ok: true, info: { rpm_limit: 1, max_parallel_requests: 2 } });
+	await pool.refreshAll();
+	const p = pool.keys.get("k0");
+	const other = pool.keys.get("other");
+	assert.equal(p.rpmLimit, null);
+	assert.equal(p.maxParallel, null);
+	assert.equal(other.rpmLimit, 1);
+	assert.equal(other.maxParallel, 2);
+	const route = pool.acquireRoute(new Set(), { model: "other" });
+	assert.equal(route.key, other);
+	await pool.noteFailure(other, "upstream");
+	assert.ok(other.cooldownUntil > Date.now());
+	assert.equal(other.rpmTimes.length, 1);
+	assert.equal(group().inflight, 0);
+	assert.equal(group().fail_count, 0);
+});
+
+test("full queue rejects overflow without a pool 429 and stop drains waiters", async t => {
+	const { call, group, pool, hits } = await fixture(t, res => json(res));
+	const key = pool.acquireKey();
+	const waits = [];
+	for (let i = 0; i < 256; i++) {
+		const route = pool.acquireRoute(new Set(), { model: "test", headers: { "x-session-affinity": "queued" },
+			queue: { signal: new AbortController().signal, wait: ready => waits.push(ready) } });
+		assert.equal(route, null);
+	}
+	assert.equal(group().queued, 256);
+	assert.equal((await call("overflow")).status, 503);
+	assert.equal(hits.length, 0);
+	pool.stop();
+	assert.ok((await Promise.all(waits)).every(ready => !ready));
+	assert.equal(group().queued, 0);
+	pool.releaseKey(key);
+});
+
+test("removing a busy endpoint cannot reroute its queued session to another group", async t => {
+	const { call, hits, config, reload, group, pool } = await fixture(t, res => json(res));
+	assert.equal((await call("bound")).status, 200);
+	const key = pool.acquireKey();
+	const waiting = call("bound");
+	await t.waitFor(() => assert.equal(group().queued, 1));
+	config.upstreams[0].name = "replacement";
+	reload();
+	assert.equal((await waiting).status, 503);
+	assert.equal(hits.length, 1);
+	pool.releaseKey(key);
+});
+
+test("reload applies new capacity, accounts for retired in-flight keys and rechecks waiting requests", async t => {
+	let held;
+	const { call, hits, config, reload, group } = await fixture(t, (res, id) => {
+		if (id === "held") held = res;
+		else json(res);
+	});
+	const first = call("held");
+	await t.waitFor(() => assert.ok(held));
+	const next = call("new");
+	await t.waitFor(() => assert.equal(group().queued, 1));
+	config.keys[0].value = "replacement";
+	reload();
+	await t.waitFor(() => assert.equal(group().queued, 1));
+	assert.equal(group().inflight, 1);
+	config.upstreams[0].concurrency_only_limit = 2;
+	assert.deepEqual(reload().changedUpstreams, ["p"]);
+	assert.equal((await next).status, 200);
+	assert.notEqual(hits[0].key, hits[1].key);
+	json(held);
+	assert.equal((await first).status, 200);
+	assert.equal(group().inflight, 0);
+});
