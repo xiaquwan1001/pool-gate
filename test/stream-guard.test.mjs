@@ -269,6 +269,36 @@ test("conversation limit in the protocol error is terminal, not a transient fail
 	g.check();
 });
 
+const turnLimit = {
+	code: "invalid_request_error", type: "invalid_request_error",
+	message: "This session has reached its limit of 100 turns. Start a new session to continue. Completed turns are unaffected.",
+};
+
+test("session turn exhaustion is terminal for flat/nested HTTP 400 and failed SSE, without key penalties", async (t) => {
+	const g = await fixture(t, (res, i) => {
+		if (i < 3) return json(res, 400, i === 1 ? turnLimit : { error: turnLimit });
+		start(res);
+		res.end(event({ type: "response.failed", response: { error: turnLimit } }));
+	});
+	for (const stream of [false, false, true]) {
+		const r = await g.call({ stream });
+		terminal(r, "conversation_limit");
+		assert.match(r.tail, /Start a new session/);
+		assert.doesNotMatch(r.tail, /100 turns|Completed turns/);
+	}
+	g.check(3);
+});
+
+test("quoting a turn limit in assistant output does not fail the request", async (t) => {
+	const g = await fixture(t, res => {
+		start(res);
+		res.end(event({ choices: [{ delta: { content: turnLimit.message } }] }) + done);
+	});
+	const r = await g.call();
+	assert.ok(!r.aborted && r.tail.includes(turnLimit.message) && r.tail.includes("[DONE]"));
+	g.check();
+});
+
 test("a truncated JSON error frame is not forwarded piecemeal", async (t) => {
 	const tag = marker();
 	const g = await fixture(t, (res) => {

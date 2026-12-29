@@ -149,6 +149,8 @@ pool-gate -h | --help        # 显示帮助
 
 内置 Pool 选中目标后同步预检，允许才占用。每次尝试核对原始 JSON、transformRequest 结果和实际出站 JSON。受保护路由无法检查、含不支持的结构化媒体、转换会丢失内容时拒绝，不删图代发。凭据判据检查正文的已知值和高置信结构，不检查网关认证头，也不能证明安全。编程接口可注入同步 credentialDetector(value, { location }) 补充检测；可信计量由 contextTokenCounter(payload, stage) 和 conversationTurnCounter(payload, stage) 提供（stage 为 original/transformed/outbound）。计量未知时不推测；CLI 不内置计量器，不会仅凭配置数字提前拒绝。旧第三方 GatewayPool 应在占用前实现 acquireRoute 的同步 preflight 回调，未实现时仅能在占用后、发送前复检。
 
+上游在 HTTP 或 SSE 错误字段明确返回 `This session has reached its limit of … turns.` 时，按 `conversation_limit` 结束请求，不重试、不惩罚 key。请核对已完成的工作，在新会话继续。工具调用数不是会话轮数。
+
 本地拒绝 HTTP 400 + x-pool-error 和 error.code，网关到上游为零次。明确的上游凭据拦截（包括 HTTP、2xx 内嵌错误及 SSE 错误）优先于自定义重试，终因为 credential_risk，不轮换、不惩罚池、不回显原错误。已提交后使用协议错误或中断，不补写头。其它 pool-error v1 终因包括 unsupported_modality、context_limit、conversation_limit、content_refusal、stream_interrupted、request_cancelled、upstream_unavailable。不要把断流当作已完成或可安全重放；客户端 SDK 的重试独立于本服务。
 
 可选顶层 audit: true 或 { enabled: true, maxEntries: 256, ttlMs: 86400000 }。只在服务进程内存中保存内置 POST 反代的一条结算记录，默认关闭，最多 256 条、24 小时，读写时淘汰。通过 gateway.auditSnapshot() 取副本，无 HTTP 接口。模型只记配置列表序号，未知模型和未计量用量为 null；不保存请求正文、身份、工具参数或错误原文。

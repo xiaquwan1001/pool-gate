@@ -26,7 +26,7 @@ export function poolError(code: UpstreamErrorCode, partialOutput = false) {
 		credential_risk: "Request blocked because it may contain credentials. Review the input and history.",
 		unsupported_modality: "Request blocked because the selected upstream does not support all input modalities.",
 		context_limit: "Request blocked because the selected upstream context limit would be exceeded.",
-		conversation_limit: "Request blocked because the selected upstream conversation limit would be exceeded.",
+		conversation_limit: "Request blocked because the selected upstream conversation limit would be exceeded. Start a new session to continue.",
 		content_refusal: "The upstream refused this request.",
 		// Pi 1.12 retries some transport phrasings even after partial tool output.
 		stream_interrupted: "Stream interrupted. Check partial output and side effects before continuing.",
