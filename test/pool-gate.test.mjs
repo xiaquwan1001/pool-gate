@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { Transform } from "node:stream";
+import { spawnSync } from "node:child_process";
 import { budgetRow, restoreBudgetHolds } from "../src/cli.ts";
 
 import {
@@ -32,6 +33,8 @@ import {
 	SCHEMA,
 	trimRpmTimes,
 } from "../src/core.ts";
+import { keyringRef, parseKeyringRef } from "../src/keyring.ts";
+import { Pool } from "../src/pool.ts";
 import {
 	CONFIG_VERSION,
 	DEFAULT_UPSTREAM,
@@ -2247,4 +2250,176 @@ test("session binding persists across gateway restart for the same Pi session", 
 	await new Promise((resolve) => gw2.server.close(resolve));
 	fs.rmSync(g1.tmp, { recursive: true, force: true });
 	await up.stop();
+});
+
+
+test("keyring refs parse and keys add stores the secret in keyring instead of config", () => {
+	assert.deepEqual(parseKeyringRef(keyringRef("pool-gate", "k9")), { service: "pool-gate", account: "k9" });
+	assert.equal(parseKeyringRef("sk-plain"), null);
+	assert.equal(parseKeyringRef("keyring:no-slash"), null);
+
+	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pool-gate-keyring-"));
+	const storeFile = path.join(tmp, "store.json");
+	const fakeDir = path.join(tmp, "bin");
+	fs.mkdirSync(fakeDir);
+	const fake = path.join(fakeDir, "secret-tool");
+	fs.writeFileSync(
+		fake,
+		`#!/usr/bin/env node
+const fs = require("node:fs");
+const file = process.env.FAKE_KEYRING_FILE;
+const load = () => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return {}; } };
+const args = process.argv.slice(2);
+const cmd = args[0];
+const attrs = {};
+for (let i = 1; i < args.length; i++) {
+  if (args[i].startsWith("--")) continue;
+  attrs[args[i]] = args[i + 1];
+  i++;
+}
+const id = attrs.service + "/" + attrs.account;
+if (cmd === "lookup") {
+  const all = load();
+  if (!(id in all)) process.exit(1);
+  process.stdout.write(all[id] + "\\n");
+} else if (cmd === "store") {
+  const all = load();
+  all[id] = fs.readFileSync(0, "utf8").replace(/\\n$/, "");
+  fs.writeFileSync(file, JSON.stringify(all));
+} else if (cmd === "clear") {
+  const all = load();
+  delete all[id];
+  fs.writeFileSync(file, JSON.stringify(all));
+  process.exit(0);
+}
+`,
+	);
+	fs.chmodSync(fake, 0o755);
+	const cfgFile = path.join(tmp, "keys.json");
+	fs.writeFileSync(cfgFile, JSON.stringify({ version: 1, keys: [], disabledKeys: [] }));
+	const env = {
+		...process.env,
+		PATH: `${fakeDir}:${process.env.PATH}`,
+		FAKE_KEYRING_FILE: storeFile,
+		POOL_SIGNAL_CONFIG: cfgFile,
+		POOL_SIGNAL_STATE_DIR: path.join(tmp, "state"),
+	};
+	const bin = path.join(path.dirname(new URL(import.meta.url).pathname), "..", "bin", "pool-gate.mjs");
+	const secret = "sk-test-secret-value-123456";
+	const res = spawnSync(process.execPath, [bin, "keys", "add", "k9"], { env, input: `${secret}\n`, encoding: "utf8" });
+	assert.equal(res.status, 0, res.stderr);
+	const raw = JSON.parse(fs.readFileSync(cfgFile, "utf8"));
+	assert.equal(raw.keys.length, 1);
+	assert.equal(raw.keys[0].value, "keyring:pool-gate/k9");
+	assert.ok(!fs.readFileSync(cfgFile, "utf8").includes(secret));
+	assert.equal(JSON.parse(fs.readFileSync(storeFile, "utf8"))["pool-gate/k9"], secret);
+	const prevCfg = process.env.POOL_SIGNAL_CONFIG;
+	process.env.POOL_SIGNAL_CONFIG = cfgFile;
+	process.env.PATH = env.PATH;
+	process.env.FAKE_KEYRING_FILE = storeFile;
+	try {
+		const cfg = loadConfig();
+		assert.equal(cfg.keys[0].value, secret);
+	} finally {
+		if (prevCfg === undefined) delete process.env.POOL_SIGNAL_CONFIG;
+		else process.env.POOL_SIGNAL_CONFIG = prevCfg;
+		delete process.env.FAKE_KEYRING_FILE;
+	}
+	const bad = spawnSync(process.execPath, [bin, "keys", "add", "k10", secret], { env, encoding: "utf8" });
+	assert.equal(bad.status, 2);
+	assert.match(bad.stderr, /不要把 key 写在命令行/);
+	const rm = spawnSync(process.execPath, [bin, "keys", "rm", "k9"], { env, encoding: "utf8" });
+	assert.equal(rm.status, 0, rm.stderr);
+	assert.equal(JSON.parse(fs.readFileSync(storeFile, "utf8"))["pool-gate/k9"], undefined);
+	fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+
+test("hot reload isolates upstream generation: stale in-flight health/probe writes are dropped", async () => {
+	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pool-gate-reload-"));
+	const file = path.join(tmp, "keys.json");
+	const prev = {
+		cfg: process.env.POOL_SIGNAL_CONFIG,
+		state: process.env.POOL_SIGNAL_STATE_DIR,
+		cache: process.env.POOL_SIGNAL_CACHE,
+	};
+	process.env.POOL_SIGNAL_CONFIG = file;
+	process.env.POOL_SIGNAL_STATE_DIR = path.join(tmp, "state");
+	process.env.POOL_SIGNAL_CACHE = path.join(tmp, "cache.json");
+	const write = (obj) => fs.writeFileSync(file, JSON.stringify(obj));
+	try {
+		const base = {
+			version: 1,
+			upstreams: [
+				{ name: "a", url: "http://a.test", health_check: { interval_s: 30, timeout_s: 1 } },
+				{ name: "b", url: "http://b.test" },
+			],
+			keys: [],
+		};
+		write(base);
+		let resolveProbe;
+		const probeCalls = [];
+		const pool = new Pool(loadConfig(), {
+			probeUpstream: (u) => {
+				probeCalls.push(u.name);
+				return new Promise((resolve) => {
+					resolveProbe = resolve;
+				});
+			},
+		});
+		const oldA = pool.upstreams.find((u) => u.name === "a");
+		const oldB = pool.upstreams.find((u) => u.name === "b");
+
+		// 新增无关上游：未变更的 a/b 必须复用原对象，在途健康写入仍然有效。
+		write({ ...base, upstreams: [...base.upstreams, { name: "c", url: "http://c.test" }] });
+		const diffAdd = pool.reload();
+		assert.deepEqual(diffAdd.addedUpstreams, ["c"]);
+		assert.equal(pool.upstreams.find((u) => u.name === "a"), oldA);
+		pool.markUpstreamFailure(oldA, "HTTP 500");
+		assert.equal(pool.upstreamState("a").failCount, 1);
+
+		// 启动旧代 a 的探测，然后在探测返回前改掉 a 的 URL。
+		const probePromise = pool.probeUpstreamsOnce();
+		await Promise.resolve();
+		assert.deepEqual(probeCalls, ["a"]);
+		write({
+			version: 1,
+			upstreams: [
+				{ name: "a", url: "http://a2.test", health_check: { interval_s: 30, timeout_s: 1 } },
+				{ name: "c", url: "http://c.test" },
+			],
+			keys: [],
+		});
+		const diffChange = pool.reload();
+		assert.deepEqual(diffChange.changedUpstreams, ["a"]);
+		assert.deepEqual(diffChange.removedUpstreams, ["b"]);
+		assert.notEqual(pool.upstreams.find((u) => u.name === "a"), oldA);
+		assert.equal(pool.upstreamState("a").failCount, 0);
+		// 旧探测失败结果不得污染新代 a，也不得复活已移除 b。
+		resolveProbe({ ok: false, error: "stale-timeout" });
+		await probePromise;
+		assert.equal(pool.upstreamState("a").failCount, 0);
+		assert.equal(pool.upstreamState("a").healthy, true);
+		pool.markUpstreamFailure(oldA, "stale-request");
+		pool.markUpstreamFailure(oldB, "stale-request");
+		assert.equal(pool.upstreamState("a").failCount, 0);
+		assert.equal(pool.upstreamHealth.has("b"), false);
+		assert.equal(pool.upstreamHealth.has("a2"), false);
+
+		// 新代 a 仍可正常发起探测（旧探测的 finally 不能误删新在途标记）。
+		resolveProbe = null;
+		const nextProbe = pool.probeUpstreamsOnce();
+		await Promise.resolve();
+		assert.deepEqual(probeCalls, ["a", "a"]);
+		resolveProbe({ ok: true });
+		await nextProbe;
+	} finally {
+		if (prev.cfg === undefined) delete process.env.POOL_SIGNAL_CONFIG;
+		else process.env.POOL_SIGNAL_CONFIG = prev.cfg;
+		if (prev.state === undefined) delete process.env.POOL_SIGNAL_STATE_DIR;
+		else process.env.POOL_SIGNAL_STATE_DIR = prev.state;
+		if (prev.cache === undefined) delete process.env.POOL_SIGNAL_CACHE;
+		else process.env.POOL_SIGNAL_CACHE = prev.cache;
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
 });

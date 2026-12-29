@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 
 import type { PoolConfig } from "./core.ts";
+import { KEYRING_PREFIX, keyringLookup, parseKeyringRef } from "./keyring.ts";
 import {
 	DEFAULT_UPSTREAM,
 	normalizeUpstreams,
@@ -49,6 +50,10 @@ export function pidPath(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 export function expandSecret(val: unknown): string {
+	if (typeof val === "string" && val.startsWith(KEYRING_PREFIX)) {
+		const ref = parseKeyringRef(val);
+		return ref ? keyringLookup(ref) ?? "" : "";
+	}
 	if (typeof val === "string" && val.startsWith("$")) {
 		const name = val.replace(/^\$/, "").replace(/^\{|\}$/g, "").trim();
 		return process.env[name] || "";

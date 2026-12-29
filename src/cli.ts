@@ -7,6 +7,13 @@ import { createGatewayServer } from "./server.ts";
 import { Pool } from "./pool.ts";
 import type { UpstreamConfig } from "./upstreams.ts";
 import { SCHEMA, isoFromMs, parseIsoMs, budgetExhaustedUntil, type Bucket, type KeyState } from "./core.ts";
+import {
+	DEFAULT_KEYRING_SERVICE,
+	keyringClear,
+	keyringRef,
+	keyringStore,
+	parseKeyringRef,
+} from "./keyring.ts";
 
 function parseArgs(argv: string[]): { cmd: string; rest: string[] } {
 	if (!argv.length) return { cmd: "budget", rest: [] };
@@ -34,8 +41,8 @@ const USAGE = `用法：pool-gate [命令] [选项]
   budget [--json]              打表看每把 key 额度（默认命令，--json 输出结构化数据）
   serve [--host H] [--port P]
                                启动网关（默认 127.0.0.1:4000）
-  keys list | add <name> [value] [--upstream <组名>] | enable <name> | disable <name> | rm <name>
-                               管理 key（写入配置并通知网关热重载）
+  keys list | add <name> [--upstream <组名>] [--plaintext] | enable <name> | disable <name> | rm <name>
+                               管理 key；add 交互/stdin 读入 key，优先存 keyring（config 只写引用）
   signal [--json]              输出 pool-signal/1 契约信号
   -h, --help                   显示本帮助
 
@@ -325,14 +332,55 @@ function findNamed(entries: Array<{ name: string; value: string }>, target: stri
 	return undefined;
 }
 
+/** TTY 下无回显读取（不回显、不进 shell 历史）；非 TTY 从 stdin 读第一行。 */
 async function readSecret(): Promise<string> {
-	if (process.stdin.isTTY) process.stderr.write("API key: ");
-	const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-	for await (const line of rl) {
-		rl.close();
-		return line.trim();
+	if (!process.stdin.isTTY) {
+		const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+		for await (const line of rl) {
+			rl.close();
+			return line.trim();
+		}
+		return "";
 	}
-	return "";
+	return new Promise((resolve, reject) => {
+		const stdin = process.stdin;
+		process.stderr.write("API key（输入不回显）: ");
+		stdin.setRawMode(true);
+		stdin.resume();
+		stdin.setEncoding("utf8");
+		let value = "";
+		let settled = false;
+		const finish = (err?: Error) => {
+			if (settled) return;
+			settled = true;
+			stdin.removeListener("data", onData);
+			try {
+				stdin.setRawMode(false);
+			} catch {
+				/* ignore */
+			}
+			stdin.pause();
+			process.stderr.write("\n");
+			if (err) reject(err);
+			else resolve(value.trim());
+		};
+		const onData = (chunk: string) => {
+			for (const ch of chunk) {
+				if (ch === "\u0003") return finish(new Error("已取消"));
+				if (ch === "\r" || ch === "\n" || ch === "\u0004") return finish();
+				if (ch === "\u007f" || ch === "\b") {
+					value = value.slice(0, -1);
+					continue;
+				}
+				if (ch === "\u0015") {
+					value = "";
+					continue;
+				}
+				if (ch >= " ") value += ch;
+			}
+		};
+		stdin.on("data", onData);
+	});
 }
 
 function notifyReload(): void {
@@ -376,6 +424,7 @@ async function cmdKeys(args: string[]): Promise<number> {
 
 	if (action === "add") {
 		const upstreamFlag = flagValue(args, "--upstream") ?? flagValue(args, "--group");
+		const plaintextFlag = hasFlag(args, "--plaintext");
 		const positionals: string[] = [];
 		for (let i = 1; i < args.length; i++) {
 			const a = args[i];
@@ -383,40 +432,66 @@ async function cmdKeys(args: string[]): Promise<number> {
 				i += 1;
 				continue;
 			}
+			if (a === "--plaintext") continue;
 			if (a.startsWith("--upstream=") || a.startsWith("--group=")) continue;
 			positionals.push(a);
 		}
 		if (!positionals.length) {
-			console.error("用法：pool-gate keys add <name> [<value>] [--upstream <upstream-name>]");
+			console.error("用法：pool-gate keys add <name> [--upstream <upstream-name>] [--plaintext]（执行后交互或 stdin 输入 key，不放在命令行）");
+			return 2;
+		}
+		if (positionals.length > 1) {
+			console.error("不要把 key 写在命令行参数里（会进 shell 历史）；运行后按提示输入，或用 stdin 管道传入");
 			return 2;
 		}
 		const name = positionals[0];
-		let value = positionals[1] ?? (await readSecret());
+		let value = await readSecret();
 		if (value.startsWith("$")) value = process.env[value.replace(/^\$/, "").replace(/^\{|\}$/g, "")] || "";
 		if (!value) {
 			console.error("key value 为空（也支持 $ENV 变量）");
 			return 2;
 		}
+		let storedValue = value;
+		let inKeyring = false;
+		if (!plaintextFlag) {
+			const ref = {
+				service: process.env.POOL_GATE_KEYRING_SERVICE || DEFAULT_KEYRING_SERVICE,
+				account: name,
+			};
+			if (keyringStore(ref, value, `pool-gate key ${name}`)) {
+				storedValue = keyringRef(ref.service, ref.account);
+				inKeyring = true;
+			} else {
+				console.error("提示：keyring（secret-tool）不可用，回退为明文写入 0600 配置文件；安装 libsecret-tools 后可重新 add 迁移");
+			}
+		}
 		const hitA = findNamed(active, name);
 		const hitD = findNamed(disabled, name);
+		const dropOldKeyring = (oldEntry: any) => {
+			const oldRef = parseKeyringRef(oldEntry?.value);
+			if (oldRef && oldEntry.value !== storedValue) keyringClear(oldRef);
+		};
 		const applyUpstream = (entry: any) => {
 			if (upstreamFlag) entry.upstream = upstreamFlag;
 		};
+		const where = inKeyring ? `（keyring: ${storedValue.slice("keyring:".length)}）` : "";
 		if (hitA) {
-			hitA.value = value;
+			dropOldKeyring(hitA);
+			hitA.value = storedValue;
 			applyUpstream(hitA);
-			console.log(`已更新 ${hitA.name}${upstreamFlag ? ` group=${upstreamFlag}` : ""} → ${configPath()}`);
+			console.log(`已更新 ${hitA.name}${where}${upstreamFlag ? ` group=${upstreamFlag}` : ""} → ${configPath()}`);
 		} else if (hitD) {
-			hitD.value = value;
+			dropOldKeyring(hitD);
+			hitD.value = storedValue;
 			applyUpstream(hitD);
 			disabled.splice(disabled.indexOf(hitD), 1);
 			active.push(hitD);
-			console.log(`已启用并更新 ${hitD.name}${upstreamFlag ? ` group=${upstreamFlag}` : ""} → ${configPath()}`);
+			console.log(`已启用并更新 ${hitD.name}${where}${upstreamFlag ? ` group=${upstreamFlag}` : ""} → ${configPath()}`);
 		} else {
-			const entry: any = { name, value };
+			const entry: any = { name, value: storedValue };
 			applyUpstream(entry);
 			active.push(entry);
-			console.log(`已加入 ${name}${upstreamFlag ? ` group=${upstreamFlag}` : ""} → ${configPath()}`);
+			console.log(`已加入 ${name}${where}${upstreamFlag ? ` group=${upstreamFlag}` : ""} → ${configPath()}`);
 		}
 		saveConfig(raw);
 		notifyReload();
@@ -432,6 +507,10 @@ async function cmdKeys(args: string[]): Promise<number> {
 		if (!hitA && !hitD) {
 			console.error(`没有名为 ${args[1]} 的 key`);
 			return 2;
+		}
+		for (const entry of [hitA, hitD]) {
+			const ref = parseKeyringRef(entry?.value);
+			if (ref) keyringClear(ref);
 		}
 		if (hitA) active.splice(active.indexOf(hitA), 1);
 		if (hitD) disabled.splice(disabled.indexOf(hitD), 1);

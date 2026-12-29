@@ -49,12 +49,14 @@ curl http://127.0.0.1:4000/v1/chat/completions \
 pool-gate                    # 默认同 budget（看额度表）
 pool-gate serve [--host H] [--port P]
 pool-gate budget [--json]    # 打表看每把 key 额度（--json 输出结构化数据）
-pool-gate keys list|add <name> [value] [--upstream <组名>]|enable <name>|disable <name>|rm <name>
+pool-gate keys list|add <name> [--upstream <组名>] [--plaintext]|enable <name>|disable <name>|rm <name>
 pool-gate signal [--json]    # 输出 pool-signal/1 契约信号
 pool-gate -h | --help        # 显示帮助
 ```
 
 兼容别名：npm 同时安装 `pool-signal` bin（pi-pool-signal 扩展仍调用它）；配置/状态路径与契约 schema 保持 `pool-signal` 旧名。
+
+`pool-gate keys add <name>` 不再从命令行接收 key 值（避免进 shell 历史）：TTY 下无回显提示输入，或用 stdin 管道传入（`printf '%s' "$KEY" | pool-gate keys add k1`）。默认先把 key 写入系统 keyring（`secret-tool` / libsecret，service 可用 `POOL_GATE_KEYRING_SERVICE` 覆盖），配置文件只保存引用 `"value": "keyring:pool-gate/<name>"`；keyring 不可用时才回退明文写入 0600 配置文件并提示。加 `--plaintext` 可强制明文；`keys rm` 会同时清除 keyring 条目。旧配置里明文 key 和 `$ENV` 引用继续兼容，重新 `keys add <name>` 即可迁移到 keyring。
 
 ## 配置
 
@@ -113,7 +115,7 @@ pool-gate -h | --help        # 显示帮助
 - 旧 `upstream` 字段继续兼容，等价于单元素 `default` 组；`upstreams` 存在时优先使用后者。
 - key 的 `upstream` 或 `group` 字段指定它归属的端点组（两者等价，`upstream` 优先）；未指定时落到默认上游（名为 `default` 的条目，否则第一个）。
 - `value` 支持 `$ENV` / `${ENV}` 引用；配置加载时展开。
-- `keys` 命令修改后向网关 pid 发 `SIGHUP` 热重载；手动编辑文件后发 `kill -HUP $(...)` 即可。热重载是细粒度的：网关对比新旧配置，只重建发生变化的 upstream/key，只刷新受影响 key 的额度，未变更上游的健康状态、探测节流与未变更 key 的冷却/额度/inflight/运行期停用状态全部保留，不重启进程、不打断其他上游的在途请求。
+- `keys` 命令修改后向网关 pid 发 `SIGHUP` 热重载；手动编辑文件后发 `kill -HUP $(...)` 即可。热重载是细粒度的：网关对比新旧配置，只重建发生变化的 upstream/key，只刷新受影响 key 的额度，未变更上游的健康状态、探测节流与未变更 key 的冷却/额度/inflight/运行期停用状态全部保留，不重启进程、不打断其他上游的在途请求。未变更上游复用原对象（配置代际身份），旧代上游的在途探测/请求结果不会写入已替换或已移除的新配置。
 - `max_attempts` 默认 6（含首次请求的总尝试次数；`same_key` 即使只有一把 key 也能重试）；`timeout_s` 默认 1200 秒。
 - `first_byte_timeout_s`（默认 120 秒，0 = 关闭）：流式响应首块数据的等待上限。未提交、没有工具输出或终止证据的临时故障才可按策略重试；客户端尚未收到字节本身不保证重放安全。
 - `stream_idle_timeout_s`（默认 300 秒，0 = 关闭）：已经开始向客户端透传后，上游流连续无数据的静默超时；超时按断流处理（同一套失败记账 + 断开客户端连接）。

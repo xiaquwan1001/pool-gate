@@ -42,7 +42,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "node --test --test-concurrency=1 'test/*.test.mjs'",
-    "check": "node --input-type=module -e \"for (const m of ['core','policy','upstreams','upstream','upstream-error','config','pool','responses','server','cli','api']) await import('./src/' + m + '.ts'); console.log('import smoke ok')\"",
+    "check": "node --input-type=module -e \"for (const m of ['core','policy','upstreams','upstream','upstream-error','config','keyring','pool','responses','server','cli','api']) await import('./src/' + m + '.ts'); console.log('import smoke ok')\"",
     "validate": "npm test && npm run check && npm run typecheck",
     "pack:dry": "npm pack --dry-run"
   },

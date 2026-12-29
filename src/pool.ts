@@ -146,7 +146,8 @@ export class Pool {
 	private fetchImpl: FetchKeyInfo;
 	private probeImpl: ProbeUpstream;
 	private lastProbe = new Map<string, number>();
-	private probing = new Set<string>();
+	/** 按上游对象身份记账：热重载换掉的旧对象不会清掉新上游的在途探测标记。 */
+	private probing = new WeakSet<UpstreamConfig>();
 	private now: () => number;
 	private refreshPromise: Promise<void> | null = null;
 	private timer: NodeJS.Timeout | null = null;
@@ -278,8 +279,13 @@ export class Pool {
 		const wasDisabled = new Set((this.cfg.disabledKeys ?? []).map((item) => item.name));
 		const prevUpstreams = this.upstreams;
 		const prevHealth = this.upstreamHealth;
-		const nextUpstreams = normalizeUpstreams(nextCfg.upstreams, nextCfg.upstream);
+		const normalizedUpstreams = normalizeUpstreams(nextCfg.upstreams, nextCfg.upstream);
 		const prevByName = new Map(prevUpstreams.map((u) => [u.name, u]));
+		// 未变更上游复用旧对象：对象身份即配置代际，旧在途探测/请求可据此拒绝写入。
+		const nextUpstreams = normalizedUpstreams.map((u) => {
+			const prev = prevByName.get(u.name);
+			return prev && upstreamFingerprint(prev) === upstreamFingerprint(u) ? prev : u;
+		});
 		const nextNames = new Set(nextUpstreams.map((u) => u.name));
 		const addedUpstreams: string[] = [];
 		const changedUpstreams: string[] = [];
@@ -585,7 +591,13 @@ export class Pool {
 		return null;
 	}
 
+	/** 仅接受当前配置中同一代际上游对象的健康写入；已替换/移除的旧对象结果直接丢弃。 */
+	private isCurrentUpstream(upstream: UpstreamConfig): boolean {
+		return this.upstreams.find((u) => u.name === upstream.name) === upstream;
+	}
+
 	markUpstreamFailure(upstream: UpstreamConfig, error = ""): void {
+		if (!this.isCurrentUpstream(upstream)) return;
 		const now = this.now();
 		const prev = this.upstreamHealth.get(upstream.name);
 		const wasAvailable = isUpstreamAvailable(prev, now);
@@ -601,6 +613,7 @@ export class Pool {
 	}
 
 	markUpstreamSuccess(upstream: UpstreamConfig): void {
+		if (!this.isCurrentUpstream(upstream)) return;
 		const now = this.now();
 		const prev = this.upstreamHealth.get(upstream.name);
 		if (prev && (!prev.healthy || prev.failCount > 0 || !isUpstreamAvailable(prev, now))) {
@@ -736,11 +749,11 @@ export class Pool {
 		for (const u of this.upstreams) {
 			const hc = u.health_check;
 			if (!hc) continue;
-			if (this.probing.has(u.name)) continue;
+			if (this.probing.has(u)) continue;
 			const last = this.lastProbe.get(u.name);
 			if (last !== undefined && now - last < hc.interval_s * 1000) continue;
 			this.lastProbe.set(u.name, now);
-			this.probing.add(u.name);
+			this.probing.add(u);
 			jobs.push(
 				Promise.resolve()
 					.then(() => this.probeImpl(u, hc.timeout_s * 1000))
@@ -751,7 +764,7 @@ export class Pool {
 						},
 						(e) => this.markUpstreamFailure(u, String(e?.message || e)),
 					)
-					.finally(() => this.probing.delete(u.name)),
+					.finally(() => this.probing.delete(u)),
 			);
 		}
 		if (jobs.length) await Promise.all(jobs);
