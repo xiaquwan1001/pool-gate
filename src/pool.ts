@@ -46,6 +46,19 @@ export interface Route {
 	bound?: boolean;
 }
 
+export type PinnedBlock =
+	| { reason: "cooldown"; waitMs: number }
+	| { reason: "key_changed" | "upstream_changed" | "disabled" | "exhausted" | "budget" | "rpm" | "parallel" | "payment" | "policy" };
+
+export interface RouteOptions {
+	model?: string;
+	headers?: HeaderBag;
+	preflight?: (target: UpstreamConfig) => boolean;
+	pinned?: Route;
+	/** 同步报告原路由不可用的原因；仅临时冷却可以补等。 */
+	onPinnedBlocked?: (block: PinnedBlock) => void;
+}
+
 interface SessionBinding {
 	upstream: string;
 	session: string;
@@ -501,20 +514,32 @@ export class Pool {
 		return this.policy.pickKey(candidates, nowMs, exclude);
 	}
 
+	private pinnedBlock(key: KeyState, now: number, exclude: Set<string>): PinnedBlock {
+		if (exclude.has(key.name)) return { reason: "policy" };
+		let reason = this.policy.blockReason(key, now);
+		if (reason === "cooldown" && key.cooldownUntil > now) {
+			// 默认策略先查冷却，不能让它掩盖 RPM 窗口或并发已满。
+			reason = this.policy.blockReason({ ...key, cooldownUntil: 0 }, now);
+			if (reason === null) {
+				if (key.lastError === "payment") return { reason: "payment" };
+				if (key.lastError === "upstream" || key.lastError === "rpm") {
+					return { reason: "cooldown", waitMs: Math.ceil(key.cooldownUntil - now) };
+				}
+			}
+		}
+		// 不把自定义策略的任意文本传给日志。
+		switch (reason) {
+			case "disabled": case "exhausted": case "budget": case "rpm": case "parallel": return { reason };
+			default: return { reason: "policy" };
+		}
+	}
+
 	/**
 	 * 按加权轮询 + 被动健康选择下一个 (upstream, key)。
 	 * 优先健康端点；全部不可用（或健康端点都无可用 key）时退回退避最短的端点做尽力重试，
 	 * 以保留旧单上游配置在 5xx 时继续轮换 key 的行为。
 	 */
-	acquireRoute(
-		exclude: Set<string> = new Set(),
-		opts: {
-			model?: string;
-			headers?: HeaderBag;
-			preflight?: (target: UpstreamConfig) => boolean;
-			pinned?: { key: KeyState; upstream: UpstreamConfig };
-		} = {},
-	): Route | null {
+	acquireRoute(exclude: Set<string> = new Set(), opts: RouteOptions = {}): Route | null {
 		const now = this.now();
 		const cfg = this.cfg;
 		// Run the check synchronously on this candidate, before taking a slot. Do
@@ -528,11 +553,19 @@ export class Pool {
 		if (opts.pinned) {
 			// 重新占用原 key（含 RPM/并发记账），绝不按同名匹配替换后的凭据或端点。
 			const { key, upstream } = opts.pinned;
-			const current = this.upstreams.find((u) => u.name === upstream.name);
-			if (!current || upstreamFingerprint(current) !== upstreamFingerprint(upstream) ||
-				this.keys.get(key.name) !== key || this.keyGroup.get(key.name) !== upstream.name ||
-				!supportsModel(current, model) || this.policy.pickKey([key], now, exclude) !== key) return null;
-			return reserve(key, current);
+			if (!this.isCurrentUpstream(upstream) || !supportsModel(upstream, model)) {
+				opts.onPinnedBlocked?.({ reason: "upstream_changed" });
+				return null;
+			}
+			if (this.keys.get(key.name) !== key || this.keyGroup.get(key.name) !== upstream.name) {
+				opts.onPinnedBlocked?.({ reason: "key_changed" });
+				return null;
+			}
+			if (this.policy.pickKey([key], now, exclude) !== key) {
+				opts.onPinnedBlocked?.(this.pinnedBlock(key, now, exclude));
+				return null;
+			}
+			return reserve(key, upstream);
 		}
 		// 已有会话绑定：严格沿用原上游和原 key；不可用就失败，绝不换号重放。
 		const existing = this.existingSessionBinding(model, opts.headers);

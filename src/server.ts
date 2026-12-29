@@ -7,7 +7,7 @@ import { createBrotliDecompress, createUnzip } from "node:zlib";
 import { HOP_HEADERS, isRequestScopedFailure, parseRetryAfterSeconds, type KeyState } from "./core.ts";
 import { classifyTerminal, poolError, type UpstreamErrorCode } from "./upstream-error.ts";
 import { bufferedFrames, jsonIssue, MAX_BUFFER_BYTES, ResponseInspection, type ResponseIssue } from "./response-stream.ts";
-import type { HeaderBag } from "./pool.ts";
+import type { HeaderBag, PinnedBlock, Route, RouteOptions } from "./pool.ts";
 import { chatToResponsesRequest, createResponsesToChatStream, responsesToChatResponse } from "./responses.ts";
 import { upstreamParts, type UpstreamParts } from "./upstream.ts";
 import type { UpstreamConfig } from "./upstreams.ts";
@@ -22,8 +22,6 @@ export interface GatewayServer {
 	auditSnapshot(): AuditRecord[];
 	close(graceMs?: number): Promise<void>;
 }
-
-type Route = { key: KeyState; upstream: UpstreamConfig; bound?: boolean };
 
 /**
  * server.ts 只依赖 Pool 的窄接口，不直接触碰 key 表、上游健康表等内部字段。
@@ -44,10 +42,7 @@ export interface GatewayPool {
 	};
 	enabledCount(): number;
 	acquireKey(exclude?: Set<string>): KeyState | null;
-	acquireRoute(
-		exclude?: Set<string>,
-		opts?: { preflight?: (target: UpstreamConfig) => boolean; model?: string; headers?: HeaderBag; pinned?: Route },
-	): Route | null;
+	acquireRoute(exclude?: Set<string>, opts?: RouteOptions): Route | null;
 	routeError?(model?: string, headers?: HeaderBag): { status: number; code: string; message: string } | null;
 	releaseKey(k: KeyState, success?: boolean): void;
 	noteFailure(
@@ -428,6 +423,20 @@ async function proxy(
 		if (!res.writableEnded) clientGone = true;
 	});
 
+	// 只计计划退避，不计网络耗时和定时器容差；默认 2+4+8+16+30 秒恰好可用完。
+	let remainingWaitMs = 60_000;
+	async function waitPinned(log: string, action: "retry_same_key" | "wait_cooldown", delay: number): Promise<boolean> {
+		// 预算不足直接交还最后的错误，不截短 Retry-After 或冷却时间。
+		if (!Number.isSafeInteger(delay) || delay > remainingWaitMs) {
+			console.log(`${log} action=return reason=wait_budget wait_ms=${delay} remaining_ms=${remainingWaitMs} path=${path}`);
+			return false;
+		}
+		remainingWaitMs -= delay;
+		console.log(`${log} action=${action} attempt=${attempts + 1}/${maxAttempts} wait_ms=${delay} path=${path}`);
+		await waitForRetry(res, delay + 1);
+		return true;
+	}
+
 	while (retryAllowed && attempts < maxAttempts && !clientGone && !res.headersSent) {
 		const active = pool.cfg;
 		let prepared: UpstreamConfig | undefined;
@@ -449,9 +458,23 @@ async function proxy(
 			prepared = target;
 			return true;
 		};
-		const route: Route | null = pool.acquireRoute(excluded, { model: requestModel, headers: req.headers, pinned, preflight });
+		let blocked: PinnedBlock | undefined;
+		const route = pool.acquireRoute(excluded, {
+			model: requestModel, headers: req.headers, pinned, preflight,
+			onPinnedBlocked: block => { blocked = block; },
+		});
 		if (res.headersSent) return;
-		if (!route) break;
+		if (!route) {
+			if (!pinned || !last) break;
+			const log = `[pool-gate] upstream=${pinned.upstream.name} key=${pinned.key.name} status=${last.status}`;
+			if (blocked?.reason !== "cooldown" || !(blocked.waitMs > 0)) {
+				console.log(`${log} action=return reason=${blocked?.reason ?? "route_unavailable"} path=${path}`);
+				break;
+			}
+			// 同 key 的其他请求可能延长冷却。补等后重新选路和预检，不占槽、不计尝试。
+			if (!await waitPinned(log, "wait_cooldown", blocked.waitMs)) break;
+			continue;
+		}
 		// Older external GatewayPool implementations may not yet implement preflight.
 		if (prepared !== route.upstream && !preflight(route.upstream)) {
 			pool.releaseKey(route.key, false);
@@ -478,18 +501,19 @@ async function proxy(
 				console.log(`${log} action=rotate path=${path}`);
 				return;
 			}
-			const now = Date.now();
-			const retryMs = (parseRetryAfterSeconds(retryAfter, now) ?? 0) * 1000;
-			const delay = Math.max(0, k.cooldownUntil - now, Math.ceil(retryMs));
-			// 不重放鉴权/付费/预算拒绝，也不提前重试长时间的 Retry-After。
-			if ((kind !== "upstream" && kind !== "rpm") || attempts >= maxAttempts || delay > 60_000 || clientGone || res.headersSent) {
-				console.log(`${log} action=return path=${path}`);
+			const reason = kind !== "upstream" && kind !== "rpm" ? "not_retryable"
+				: attempts >= maxAttempts ? "max_attempts"
+				: clientGone ? "client_gone"
+				: res.headersSent ? "committed" : null;
+			if (reason) {
+				console.log(`${log} action=return reason=${reason} path=${path}`);
 				retryAllowed = false;
 				return;
 			}
-			console.log(`${log} action=retry_same_key attempt=${attempts + 1}/${maxAttempts} wait_ms=${delay} path=${path}`);
-			// 定时器可能略早触发，重新选路时仍须通过原 key 的冷却检查。
-			await waitForRetry(res, delay + 1);
+			const now = Date.now();
+			const retryMs = (parseRetryAfterSeconds(retryAfter, now) ?? 0) * 1000;
+			const delay = Math.ceil(Math.max(0, k.cooldownUntil - now, retryMs));
+			retryAllowed = await waitPinned(log, "retry_same_key", delay);
 		};
 		try {
 			// 地址解析在占用并发槽之后，失败时必须释放并执行故障转移。

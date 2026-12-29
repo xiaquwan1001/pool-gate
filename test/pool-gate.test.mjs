@@ -503,6 +503,17 @@ class FakeUpstream {
 				res.setHeader("Retry-After", "1");
 				return this.json(res, 429, { error: { message: "rate limit exceeded" } });
 			}
+			if (mode === "concurrent_503" && idx <= 2) {
+				// Both requests must hold a slot before either failure cools the key.
+				if (idx === 1) {
+					this.pending503 = res;
+					return;
+				}
+				const busy = { error: { message: "upstream overloaded" } };
+				this.json(this.pending503, 503, busy);
+				setTimeout(() => this.json(res, 503, busy), 50);
+				return;
+			}
 			if (mode === "server_error") {
 				this.json(res, 503, { error: { message: "upstream overloaded" } });
 				return;
@@ -809,7 +820,7 @@ async function sameKeyGateway(t, mode, options = {}) {
 	const g = await new GatewayHarness(up.port, options.keys, null, {
 		max_attempts: 2,
 		upstreams: [{ name: "p", url: "http://127.0.0.1:" + up.port, key_info: false,
-			retry_policy: "same_key", protocol: options.protocol }],
+			retry_policy: "same_key", protocol: options.protocol, key_binding: options.keyBinding }],
 	}).start();
 	t.after(async () => { await g.stop(); await up.stop(); });
 	return { g, up };
@@ -829,6 +840,63 @@ test("same_key: 502 then Responses SSE success replays identical bytes with orig
 	assert.equal([...g.pool.keys.values()].reduce((sum, k) => sum + k.rpmTimes.length, 0), 2);
 	assertPoolKeysHealthy(g, "recovered");
 	assert.equal(g.pool.upstreamState("p").failCount, 0);
+});
+
+test("same_key: concurrent 503s extend cooldown without spending a slot, RPM or attempt", async (t) => {
+	const { g, up } = await sameKeyGateway(t, "concurrent_503", {
+		keys: [{ name: "only", value: "fake" }], keyBinding: "session",
+	});
+	const key = g.pool.keys.get("only");
+	const acquire = g.pool.acquireRoute.bind(g.pool);
+	const waiting = [];
+	t.mock.method(g.pool, "acquireRoute", (exclude, opts) => {
+		const route = acquire(exclude, opts);
+		if (!route && opts.pinned) waiting.push([key.inflight, key.rpmTimes.length]);
+		return route;
+	});
+	const sessions = ["a", "b"];
+	const results = await Promise.all(sessions.map(input => g.request("POST", "/v1/responses",
+		{ model: "gpt-test", input }, { "x-session-affinity": input })));
+	assert.deepEqual(results.map(r => r.status), [200, 200]);
+	assert.ok(waiting.length > 0);
+	for (const snapshot of waiting) assert.deepEqual(snapshot, [0, 2]);
+	const calls = up.chatCalls();
+	assert.deepEqual(calls.map(c => c[1]), Array(4).fill("fake"));
+	for (const session of sessions) {
+		const pair = calls.filter(c => JSON.parse(c[2]).input === session);
+		assert.equal(pair.length, 2);
+		assert.deepEqual(pair[0], pair[1]);
+	}
+	assert.equal(key.rpmTimes.length, 4);
+	assert.equal(key.inflight, 0);
+});
+
+test("same_key: extension shares the 60s wait budget with the first backoff", { timeout: 8000 }, async (t) => {
+	const { g, up } = await sameKeyGateway(t, "server_error");
+	const acquire = g.pool.acquireRoute.bind(g.pool);
+	let extended = false;
+	t.mock.method(g.pool, "acquireRoute", (exclude, opts) => {
+		// After the first 2s, another 59s would fit a per-wait cap, but not the request budget.
+		if (opts.pinned && !extended) {
+			opts.pinned.key.cooldownUntil = Date.now() + 59_000;
+			extended = true;
+		}
+		return acquire(exclude, opts);
+	});
+	const r = await g.request("POST", "/v1/responses", {});
+	assert.equal(r.status, 503);
+	assert.match(r.body.toString(), /upstream overloaded/);
+	assert.equal(up.chatCalls().length, 1);
+	assert.equal(g.pool.acquireRoute.mock.callCount(), 2);
+});
+
+test("same_key: long Retry-After returns the upstream error without replay", { timeout: 5000 }, async (t) => {
+	const { g, up } = await sameKeyGateway(t, "server_error");
+	up.server.prependListener("request", (_, res) => res.setHeader("Retry-After", "61"));
+	const r = await g.request("POST", "/v1/responses", {});
+	assert.equal(r.status, 503);
+	assert.equal(r.headers["retry-after"], "61");
+	assert.equal(up.chatCalls().length, 1);
 });
 
 test("same_key: a single key still retries; last HTTP 502 is not rewritten to pool 429", async (t) => {
@@ -888,17 +956,49 @@ test("same_key: no fallback or replay on terminal errors", async (t) => {
 	}
 });
 
-test("same_key: no retry with a disabled or replaced key", async (t) => {
+test("same_key: cooldown cannot mask other blockers or a changed route", async (t) => {
 	const { g } = await sameKeyGateway(t, "status_502");
 	const route = g.pool.acquireRoute();
-	g.pool.releaseKey(route.key);
-	route.key.disabled = true;
-	assert.equal(g.pool.acquireRoute(new Set(), { pinned: route }), null);
+	const { key } = route;
+	g.pool.releaseKey(key);
+	function assertBlocked(reason) {
+		let block;
+		assert.equal(g.pool.acquireRoute(new Set(), { pinned: route, onPinnedBlocked: b => { block = b; } }), null);
+		assert.equal(block?.reason, reason);
+	}
+	key.cooldownUntil = Date.now() + 30_000;
+	key.lastError = "upstream";
+	assertBlocked("cooldown");
+	key.rpmLimit = 1;
+	assertBlocked("rpm");
+	key.rpmLimit = null;
+	key.inflight = key.maxParallel = 1;
+	assertBlocked("parallel");
+	key.inflight = 0;
+	key.exhaustedUntil = key.cooldownUntil;
+	assertBlocked("exhausted");
+	key.exhaustedUntil = 0;
+	key.lastError = "payment";
+	assertBlocked("payment");
+	key.lastError = "rpm";
+	assertBlocked("cooldown");
+	key.buckets["3h"] = { spend: 10, limit: 10, reset: key.cooldownUntil };
+	assertBlocked("budget");
+	delete key.buckets["3h"];
+	const custom = t.mock.method(g.pool.policy, "blockReason", () => "untrusted policy detail");
+	assertBlocked("policy");
+	custom.mock.restore();
+	key.disabled = true;
+	assertBlocked("disabled");
 	const cfg = JSON.parse(fs.readFileSync(g.cfgPath));
-	cfg.keys.find((k) => k.name === route.key.name).value = "new";
+	cfg.keys.find((k) => k.name === key.name).value = "new";
 	fs.writeFileSync(g.cfgPath, JSON.stringify(cfg));
 	g.pool.reload();
-	assert.equal(g.pool.acquireRoute(new Set(), { pinned: route }), null);
+	assertBlocked("key_changed");
+	cfg.upstreams[0].url += "/changed";
+	fs.writeFileSync(g.cfgPath, JSON.stringify(cfg));
+	g.pool.reload();
+	assertBlocked("upstream_changed");
 });
 
 test("budget 422 rotates key and writes pool-signal/1 signal", async () => {
