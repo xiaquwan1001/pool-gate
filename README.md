@@ -17,7 +17,7 @@
 | --- | --- | --- |
 | pool-gate | 单次 HTTP 请求的选路、协议转换、额度/限流、端点健康与有限重试 | 不识别会话、计算 GPT 质量、注入提示或发起下一轮 |
 | Pi skill（如 `astra-quality`） | 说明工作流程、质量要求和异常后的处理步骤 | 不做实时计数、修改网关或轮换 key |
-| Pi 插件 | `pi-context-readout` 读数；`pi-astra-guard` 执行提醒、脱敏、去重等会话策略；`pi-agent-handoff` 执行交接 | 不重新调度单次 HTTP 请求；`pi-pool-signal` 只读消费 `pool-signal/1` |
+| Pi 插件 | `pi-context-readout` 提供读数；`pi-auto` 管理会话策略；`pi-agent-handoff` 执行交接 | 不重新调度单次 HTTP 请求；`pi-pool-signal` 只读消费 `pool-signal/1` |
 
 网关无需安装 Pi。上游明确拒绝时，网关把错误交还调用方，不换 key 重放。是否整理上下文、恢复或交接由会话层决定。普通断流只说明传输失败，不代表会话质量不合格。
 
