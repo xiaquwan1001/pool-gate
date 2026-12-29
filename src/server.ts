@@ -340,6 +340,9 @@ function sendUpstream(
 			},
 			(ures) => resolve({ status: ures.statusCode ?? 0, headers: ures.headers, res: ures, req: creq }),
 		);
+		// Layered timeout contract: timeout_s is per-attempt socket inactivity and covers
+		// the header wait; it is not an end-to-end deadline. first_byte/stream_idle timers
+		// start only after headers are received.
 		creq.setTimeout(Number(cfg.timeout_s || 1200) * 1000, () => {
 			creq.destroy(new Error("upstream timeout"));
 		});
@@ -706,6 +709,8 @@ async function consumeResponse(
 	};
 	const tick = () => {
 		clearTimeout(timer);
+		// first_byte_timeout_s clocks from the response headers (SSE only); non-streaming
+		// bodies and chunks after the first use stream_idle_timeout_s.
 		const first = !inspect.received && sse;
 		const ms = first ? firstByteTimeoutMs(cfg) : streamIdleTimeoutMs(cfg);
 		if (ms > 0) {

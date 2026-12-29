@@ -105,6 +105,20 @@ HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选
 
 `budget` 的 reset 优先级：已刷新额度桶正在耗尽 → 错误体里出现的 `3h/12h/24h` 对应桶 reset → `h24.reset` → CST 次日零点；最终不早于 `now + 300s`（若前面没有更晚的 reset）。全不可用且符合条件时返回 `429 + Retry-After + x-pool-state`。
 
+## 超时与等待预算（分层契约）
+
+网关没有单一端到端硬截止时间；各阶段独立计时，不能把任一字段当作整次请求的硬上限（`test/timeout-contract.test.mjs` 固定了迟到响应头、迟到首块、慢速滴流、客户端提前断开和关闭宽限的夹具）：
+
+| 阶段 / 预算 | 计费范围 | 起止与重置 | 超时 / 取消结果 |
+| --- | --- | --- | --- |
+| 等响应头 + 上游 socket 静默 | `timeout_s`（默认 1200s） | 单次尝试的 `ClientRequest.setTimeout`；等待响应头与读取响应体都生效；任意 socket 数据都会刷新，慢速滴流可延长总耗时 | 当前尝试按 `upstream` 失败记账（key 短冷却、端点退避），未提交时按策略轮换/重试 |
+| 流式首块 | `first_byte_timeout_s`（默认 120s，0 关闭） | **收到上游响应头后**才开始，到首个 SSE 数据前为止；不包含等待响应头时间 | `first_byte_timeout`：仅在允许重放时按端点策略重试；绑定路由不换 key |
+| 响应体静默 | `stream_idle_timeout_s`（默认 300s，0 关闭） | 非流式缓冲从收到响应头起；流式收到首块后按块/读取重置；等待客户端 `drain` 期间暂停计时 | `stream_idle_timeout`：记账并断开客户端 |
+| 单请求重试等待 | 60s 计划预算（`same_key` / 绑定路由） | 只计计划退避、`Retry-After` 与并发冷却补等；不含网络/上游处理时间和定时器容差 | 剩余不足则不截短、直接返回最后错误；客户端断开立即取消 |
+| 关闭清理宽限 | `gateway.close(graceMs)` 默认 1000ms；CLI `POOL_SIGNAL_SHUTDOWN_GRACE_MS` 默认 300ms（硬退出 `grace+1s`） | 从关闭开始计时，先断空闲连接，再给在途连接收尾窗口 | 宽限到点 `closeAllConnections()` 强制断开；不计入任何请求超时预算 |
+
+因此端到端最坏耗时不是 `timeout_s` 或 `first_byte_timeout_s` 中的某一个值：它包含（可能被慢速滴流延长的）响应头等待、`first_byte_timeout_s`、已提交后的流静默、重试计划等待，以及退出时的清理宽限。客户端提前断开不记失败、不重试，并只释放一次并发槽。重试安全门槛（何时可重放）与这套分层计时相互独立。
+
 ## `pool-signal/1` 契约
 
 顶层字段：
