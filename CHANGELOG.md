@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.0 — 2026-12-29
+
+- 配置密钥支持 `keyring:<service>/<account>` 引用（`src/keyring.ts`，经 `secret-tool` 读写系统 keyring），明文不再落 `keys.json`；`npm run check` 纳入 keyring 模块。
+- 热重载代际隔离：未变更的上游复用原对象并以对象身份区分新旧配置，`markUpstreamFailure` / `markUpstreamSuccess` 只接受当前配置中同一代上游的写入，旧代在途请求/探测结果被丢弃；健康探测在途标记 `probing` 改为按上游对象的 `WeakSet`，旧代探测结束不误删新代标记。
+- 新增回归测试（未变更对象保留且健康写入生效、改 URL 后旧探测/旧请求失败隔离、移除上游不复活、新代探测可发起）；用例 134，`npm run validate` 通过。
+
 ## 0.7.1 — 2026-12-29
 
 - CLI 支持 `-h` / `--help` 输出用法（含子命令），退出码 0。
