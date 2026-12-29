@@ -2,6 +2,7 @@
 
 ## 0.7.1 — 2026-12-29
 
+- CLI 支持 `-h` / `--help` 输出用法（含子命令），退出码 0。
 - 新增 `upstreams[].key_binding: "session"` 与 `session_header`（默认 `x-session-affinity`）：按 Pi 会话 id 把同一会话固定到同组一把 key，跨轮次、工具续答和同上游组内切换模型均不换账号；首次绑定持久化到 `state/pool-signal/session-keys.json`，重启后保留。新会话在可用 key 间分摊；绑定 key 不可用时返回 429/原错误，不自动切号；缺少或非法会话头返回 400 `session_header_required`。
 - 新增 `upstreams[].retry_policy: "same_key"`：单请求失败不换 key/端点，仅对响应提交前的 upstream/短时 RPM 退避重试并遵守 `Retry-After`（>60s 直接返回），计入 `max_attempts`；鉴权、付费、预算和请求级拒绝不重放。
 - `budget` 按上游组展示 `quota_state` / `exhausted_until`，区分未知、估算与未超限；`--json` 给出结构化字段。用户级 `ExceededBudget` 只提取已用金额与上限（不保存用户标识和错误原文），并优先于分时桶估算；`budget` / `serve` 可从最近 90 秒且不早于配置修改的信号快照恢复未过期预算拒绝。
