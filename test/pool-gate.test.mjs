@@ -2431,6 +2431,129 @@ test("max_parallel config validation accepts positive integers and rejects inval
 	}
 });
 
+test("probe_before_content: unbound session probes candidate keys before sending user content", async (t) => {
+	const calls = [];
+	const upstream = http.createServer((req, res) => {
+		const chunks = [];
+		req.on("data", (c) => chunks.push(c));
+		req.on("end", () => {
+			const body = Buffer.concat(chunks).toString("utf8");
+			const key = (req.headers.authorization || "").replace("Bearer ", "");
+			const session = req.headers["x-session-affinity"];
+			const parsed = JSON.parse(body);
+			const isProbe = parsed.input === "ping" && parsed.max_output_tokens === 1;
+			calls.push({ key, session, body, isProbe });
+			if (isProbe && key === "k1value") {
+				res.writeHead(429, { "content-type": "application/json" });
+				res.end(JSON.stringify({ error: { code: "rate_limit_error", message: "You have used your daily free quota. It resets at midnight Beijing time.", type: "rate_limit_error" } }));
+				return;
+			}
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ id: "resp", object: "response", status: "completed", output: [] }));
+		});
+	});
+	await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+	const port = upstream.address().port;
+	const g = await new GatewayHarness(port, [
+		{ name: "k1", value: "k1value" },
+		{ name: "k2", value: "k2value" },
+	], null, {
+		models: ["m-a"],
+		upstreams: [{
+			name: "p", url: "http://127.0.0.1:" + port, key_info: false,
+			models: ["m-a"], key_binding: "session", retry_policy: "same_key",
+			protocol: "openai-responses", probe_before_content: true,
+		}],
+	}).start();
+	t.after(async () => {
+		await g.stop();
+		await new Promise((resolve) => upstream.close(resolve));
+	});
+	const r = await g.request("POST", "/v1/responses",
+		{ model: "m-a", input: "user secret content" }, { "x-session-affinity": "sess-probe" });
+	assert.equal(r.status, 200);
+	assert.equal(calls.length, 3);
+	assert.deepEqual(calls.map((c) => [c.key, c.isProbe]), [
+		["k1value", true],
+		["k2value", true],
+		["k2value", false],
+	]);
+	assert.equal(calls[0].session, undefined, "probe must not carry the client session header");
+	assert.equal(calls[1].session, undefined, "probe must not carry the client session header");
+	assert.equal(calls[2].session, "sess-probe");
+	assert.match(calls[2].body, /user secret content/);
+	assert.doesNotMatch(calls[0].body, /user secret content/);
+	assert.doesNotMatch(calls[1].body, /user secret content/);
+	const binding = [...g.pool.state.sessionBindings.values()][0];
+	assert.equal(binding.session, "sess-probe");
+	assert.equal(binding.key, "k2");
+	assert.ok(g.pool.keys.get("k1").exhaustedUntil > Date.now());
+	// 已绑定后的下一轮不再探测，直接使用绑定 key。
+	assert.equal((await g.request("POST", "/v1/responses",
+		{ model: "m-a", input: "next turn" }, { "x-session-affinity": "sess-probe" })).status, 200);
+	assert.equal(calls.length, 4);
+	assert.equal(calls[3].key, "k2value");
+	assert.equal(calls[3].isProbe, false);
+});
+
+test("probe_before_content: probe failure never sends content; request-scoped probe error returns upstream", async (t) => {
+	const calls = [];
+	const upstream = http.createServer((req, res) => {
+		const chunks = [];
+		req.on("data", (c) => chunks.push(c));
+		req.on("end", () => {
+			const body = Buffer.concat(chunks).toString("utf8");
+			const parsed = JSON.parse(body);
+			const isProbe = parsed.input === "ping" && parsed.max_output_tokens === 1;
+			calls.push({ key: (req.headers.authorization || "").replace("Bearer ", ""), isProbe, body });
+			if (isProbe && parsed.model === "bad-model") {
+				res.writeHead(400, { "content-type": "application/json" });
+				res.end(JSON.stringify({ error: { message: "model not found" } }));
+				return;
+			}
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ id: "resp", object: "response", status: "completed", output: [] }));
+		});
+	});
+	await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+	const port = upstream.address().port;
+	const g = await new GatewayHarness(port, [
+		{ name: "k1", value: "k1value" },
+		{ name: "k2", value: "k2value" },
+	], null, {
+		models: ["m-a"],
+		upstreams: [{
+			name: "p", url: "http://127.0.0.1:" + port, key_info: false,
+			models: ["m-a", "bad-model"], key_binding: "session", retry_policy: "same_key",
+			protocol: "openai-responses", probe_before_content: true,
+		}],
+	}).start();
+	t.after(async () => {
+		await g.stop();
+		await new Promise((resolve) => upstream.close(resolve));
+	});
+	const bad = await g.request("POST", "/v1/responses",
+		{ model: "bad-model", input: "should not be sent" }, { "x-session-affinity": "sess-bad" });
+	assert.equal(bad.status, 400);
+	assert.equal(calls.length, 1);
+	assert.equal(calls[0].isProbe, true);
+	assert.doesNotMatch(calls[0].body, /should not be sent/);
+	assert.equal(g.pool.state.sessionBindings.size, 0);
+	assert.equal(g.pool.keys.get("k1").disabled, false);
+	assert.equal(g.pool.keys.get("k1").cooldownUntil, 0);
+});
+
+test("probe_before_content config validates boolean", () => {
+	const base = () => ({
+		upstreams: [{ name: "p", url: "http://p.test", models: ["m1"], key_info: false, probe_before_content: true }],
+		keys: [{ name: "k1", value: "v1", upstream: "p" }],
+	});
+	assert.doesNotThrow(() => validateConfigObject(base()));
+	const bad = base();
+	bad.upstreams[0].probe_before_content = "yes";
+	assert.throws(() => validateConfigObject(bad), /probe_before_content/);
+});
+
 test("session binding persists across gateway restart for the same Pi session", async (t) => {
 	const up = new FakeUpstream();
 	up.mode = "ok";

@@ -140,6 +140,7 @@ function upstreamFingerprint(u: UpstreamConfig): string {
 		key_binding: u.key_binding ?? "rotate",
 		session_header: u.key_binding === "session" ? u.session_header ?? DEFAULT_SESSION_HEADER : null,
 		stream_buffer: u.stream_buffer ?? null,
+		probe_before_content: u.probe_before_content ?? null,
 		inputModalities: u.inputModalities ?? null,
 		maxContextTokens: u.maxContextTokens ?? null,
 		maxConversationTurns: u.maxConversationTurns ?? null,
@@ -314,8 +315,7 @@ export class Pool {
 		}
 		// 新会话按「已有会话数 / 单 key 并发上限」分摊；无上限的 key 保持按会话数平摊。
 		const ratio = (k: KeyState) => {
-			const cap = k.maxParallel != null && k.maxParallel > 0 ? k.maxParallel : Infinity;
-			if (cap === Infinity) return 0;
+			const cap = k.maxParallel != null && k.maxParallel > 0 ? k.maxParallel : 1;
 			return (load.get(k.name) ?? 0) / cap;
 		};
 		candidates.sort((a, b) => {

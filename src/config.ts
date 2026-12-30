@@ -66,6 +66,7 @@ const UPSTREAM_FIELDS = new Set([
 	"session_header",
 	"headers",
 	"stream_buffer",
+	"probe_before_content",
 	"inputModalities",
 	"maxContextTokens",
 	"maxConversationTurns",
@@ -189,6 +190,9 @@ export function validateConfigObject(raw: unknown, source = configPath()): Recor
 			}
 			if (item.stream_buffer !== undefined && typeof item.stream_buffer !== "boolean") {
 				throw new Error(`config ${source}: upstreams[${idx}].stream_buffer 必须是布尔值`);
+			}
+			if (item.probe_before_content !== undefined && typeof item.probe_before_content !== "boolean") {
+				throw new Error(`config ${source}: upstreams[${idx}].probe_before_content 必须是布尔值`);
 			}
 			if (item.inputModalities !== undefined) {
 				if (!validModalities(item.inputModalities)) {

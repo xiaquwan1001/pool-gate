@@ -52,6 +52,8 @@ export interface UpstreamConfig {
 	session_header?: string;
 	/** 转发到该上游时附加/覆盖的请求头（例如特定客户端 User-Agent）。 */
 	headers?: Record<string, string>;
+	/** 发送用户内容前先用最小请求探测候选 key（不含用户内容/会话头），探测通过后再发内容。 */
+	probe_before_content?: boolean;
 	/**
 	 * 流式（SSE）响应整包缓冲后重放：整包收完并确认无错误事件后才写给客户端，
 	 * 期间断流/错误事件可透明换 key 重试（代价是失去逐 chunk 实时输出）。覆盖顶层 stream_buffer。
@@ -133,6 +135,7 @@ export function normalizeUpstreams(rawUpstreams: unknown, legacyUpstream?: strin
 			throw new Error("Invalid concurrency_only_limit");
 		}
 		const stream_buffer = typeof raw?.stream_buffer === "boolean" ? raw.stream_buffer : undefined;
+		const probe_before_content = typeof raw?.probe_before_content === "boolean" ? raw.probe_before_content : undefined;
 		const { inputModalities, maxContextTokens, maxConversationTurns } = raw;
 		if (inputModalities !== undefined && !validModalities(inputModalities)) throw new Error("Invalid inputModalities");
 		for (const limit of [maxContextTokens, maxConversationTurns]) {
@@ -163,6 +166,7 @@ export function normalizeUpstreams(rawUpstreams: unknown, legacyUpstream?: strin
 			...(key_binding ? { key_binding } : {}),
 			...(key_binding === "session" && session_header ? { session_header } : {}),
 			...(stream_buffer !== undefined ? { stream_buffer } : {}),
+			...(probe_before_content !== undefined ? { probe_before_content } : {}),
 			...(inputModalities ? { inputModalities: [...inputModalities] } : {}),
 			...(maxContextTokens !== undefined ? { maxContextTokens } : {}),
 			...(maxConversationTurns !== undefined ? { maxConversationTurns } : {}),

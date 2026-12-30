@@ -295,6 +295,7 @@ function sendUpstream(
 	key: string,
 	client: http.ServerResponse,
 	extraHeaders?: Record<string, string>,
+	timeoutMs?: number,
 ): Promise<UpstreamResponse> {
 	return new Promise((resolve, reject) => {
 		const mod = up.scheme === "https" ? https : http;
@@ -318,7 +319,7 @@ function sendUpstream(
 		// Layered timeout contract: timeout_s is per-attempt socket inactivity and covers
 		// the header wait; it is not an end-to-end deadline. first_byte/stream_idle timers
 		// start only after headers are received.
-		creq.setTimeout(Number(cfg.timeout_s || 1200) * 1000, () => {
+		creq.setTimeout(timeoutMs ?? Number(cfg.timeout_s || 1200) * 1000, () => {
 			creq.destroy(new Error("upstream timeout"));
 		});
 		// Cancellation must also interrupt the wait for upstream headers.
@@ -330,6 +331,69 @@ function sendUpstream(
 	});
 }
 
+
+interface ContentProbeResult {
+	status?: number;
+	headers?: http.IncomingHttpHeaders;
+	body?: Buffer;
+	error?: string;
+}
+
+const CONTENT_PROBE_BODY_LIMIT = 64 * 1024;
+
+/**
+ * 发送用户内容前的最小探测：固定极小 prompt、非流式、不带客户端会话头。
+ * 只用于确认候选 key 当前可用（额度/鉴权/并发）；不包含用户内容，失败可安全换 key。
+ */
+async function probeUpstreamContent(
+	cfg: GatewayPool["cfg"],
+	upstream: UpstreamConfig,
+	key: string,
+	model: string,
+	client: http.ServerResponse,
+): Promise<ContentProbeResult> {
+	const upParts = upstreamParts(upstream);
+	const responses = upstream.protocol === "openai-responses";
+	const probePath = upParts.prefix + (responses ? "/responses" : "/chat/completions");
+	const payload = responses
+		? { model, input: "ping", max_output_tokens: 1, stream: false }
+		: { model, messages: [{ role: "user", content: "ping" }], max_tokens: 1, stream: false };
+	const body = Buffer.from(JSON.stringify(payload));
+	const headers = { "Content-Type": "application/json", Accept: "application/json" };
+	const timeoutMs = Math.min(Number(cfg.timeout_s || 1200), 60) * 1000;
+	let upRes: UpstreamResponse;
+	try {
+		upRes = await sendUpstream(cfg, upParts, "POST", probePath, body, headers, key, client, upstream.headers, timeoutMs);
+	} catch (e: any) {
+		return { error: String(e?.message || e || "probe_error") };
+	}
+	const chunks: Buffer[] = [];
+	let size = 0;
+	try {
+		await new Promise<void>((resolve, reject) => {
+			upRes.res.on("data", (chunk: Buffer) => {
+				const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+				const room = CONTENT_PROBE_BODY_LIMIT - size;
+				if (room > 0) {
+					chunks.push(room >= part.length ? part : part.subarray(0, room));
+					size += Math.min(part.length, room);
+				}
+				if (part.length > room) {
+					upRes.req.destroy();
+					resolve();
+				}
+			});
+			upRes.res.once("end", () => resolve());
+			upRes.res.once("error", (e) => reject(e));
+			upRes.res.once("aborted", () => reject(new Error("aborted")));
+		});
+	} catch (e: any) {
+		upRes.req.destroy();
+		return { error: String(e?.message || e || "probe_body_error") };
+	}
+	upRes.req.destroy();
+	return { status: upRes.status, headers: upRes.headers, body: Buffer.concat(chunks) };
+}
 
 /** 退避期间不占并发槽，客户端离开时立即撤销定时器。 */
 function waitForRetry(res: http.ServerResponse, ms: number): Promise<void> {
@@ -473,14 +537,60 @@ async function proxy(
 			pool.releaseKey(route.key, false);
 			return;
 		}
-		attempts += 1;
-		noteAttempt(res, attempts);
 		const { key: k, upstream } = route;
 		const requestBackoff = !!upstream.concurrency_only_limit;
-		if (requestBackoff || upstream.retry_policy === "same_key" || route.bound) pinned = route;
 		const markFailure = (reason: string) => {
 			if (!requestBackoff) pool.markUpstreamFailure(upstream, reason);
 		};
+		// 发送真实内容前先探测候选 key：探测不含用户内容/会话头，失败可安全换 key；
+		// 探测通过后再发送内容并提交会话绑定（后续同会话固定该 key，不跨账号重放）。
+		const shouldProbe = upstream.probe_before_content === true && !pinned &&
+			(!route.bound || !!route.pendingSession) &&
+			typeof requestModel === "string" && requestModel.length > 0;
+		if (shouldProbe) {
+			const probe = await probeUpstreamContent(cfg, upstream, k.value, requestModel, res);
+			if (clientGone || res.destroyed) {
+				pool.releaseKey(k, false);
+				return;
+			}
+			const probeStatus = probe.status ?? 0;
+			const probeText = probe.body?.toString("utf8") ?? "";
+			const probeHttpError = probeStatus < 200 || probeStatus >= 300;
+			const probeIssue = !probe.error && !probeHttpError ? jsonIssue(probe.body ?? Buffer.alloc(0)) : undefined;
+			if (!probe.error && !probeHttpError && !probeIssue) {
+				console.log(`[pool-gate] upstream=${upstream.name} key=${k.name} probe=ok path=${path}`);
+				pool.commitSessionBinding?.(route);
+			} else if (probe.error) {
+				markFailure(`probe_${probe.error}`);
+				await pool.noteFailure(k, "upstream", { upstream });
+				excluded.add(k.name);
+				console.log(`[pool-gate] upstream=${upstream.name} key=${k.name} probe=error error=${probe.error} action=rotate path=${path}`);
+				last = { status: 502, headers: { "x-pool-error": "upstream_unavailable" }, body: Buffer.from(JSON.stringify(poolError("upstream_unavailable"))) };
+				continue;
+			} else {
+				const classified = probeIssue
+					? (pool.classifyResponse(429, probeText) === "budget" ? "budget" : "upstream")
+					: pool.classifyResponse(probeStatus, probeText);
+				const kind = requestBackoff && classified === "rpm" ? "concurrency" : classified;
+				if (!probeIssue && isRequestScopedFailure(kind)) {
+					pool.releaseKey(k, false);
+					const native = path === "/v1/responses";
+					if (kind === "credential_risk") sendTerminalError(res, "credential_risk", native, false);
+					else sendUpstreamError(res, probeStatus, probe.headers ?? {}, probe.body ?? Buffer.alloc(0));
+					return;
+				}
+				const retryAfter = probe.headers?.["retry-after"];
+				if (probeStatus >= 500) markFailure(`HTTP ${probeStatus}`);
+				await pool.noteFailure(k, kind, { body: probeText, retryAfter, upstream });
+				excluded.add(k.name);
+				console.log(`[pool-gate] upstream=${upstream.name} key=${k.name} status=${probeStatus} kind=${kind} action=rotate reason=probe path=${path}`);
+				last = { status: probeStatus, headers: probe.headers ?? {}, body: probe.body ?? Buffer.alloc(0) };
+				continue;
+			}
+		}
+		attempts += 1;
+		noteAttempt(res, attempts);
+		if (requestBackoff || upstream.retry_policy === "same_key" || route.bound || upstream.probe_before_content) pinned = route;
 		// Both releaseKey and noteFailure consume the slot, including on the overflow path.
 		let settled = false;
 		const release = (success: boolean) => {
