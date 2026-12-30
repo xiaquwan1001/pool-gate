@@ -2,6 +2,7 @@
 
 ## Unreleased — 2026-12-30
 
+- 运维结论：pirten 上游明确拒绝 ping/test/回复 ok 等纯测试请求以及纯聊天/无工具调用请求（400 `upstream_error` 或 `本站仅支持带工具调用的编程 Agent 客户端`）；`probe_before_content` 不得用于 pirten。
 - 新增 `upstreams[].probe_before_content`：发送用户内容前先用最小固定 prompt 探测候选 key（不含用户内容与会话头）；探测的 key 级失败只记账并换下一把 key，探测通过后才发送真实内容并固定该 key。新会话首个内容请求因此可以安全换 key，同时不会把同一份用户内容提交到多个账号；探测不计入 `max_attempts`/审计内容计数。
 - 修正新会话分摊比例：未配置 `max_parallel` 的 key 按容量 1 参与「绑定数/并发上限」分摊，避免无上限 key 永远优先。
 
