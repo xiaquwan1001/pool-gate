@@ -2349,7 +2349,7 @@ test("session binding: successful first request binds; later bound failure does 
 	assert.deepEqual(up.chatCalls().slice(1).map((c) => c[1]), [boundKey, boundKey]);
 });
 
-test("session binding: unbound first request hitting daily free quota rotates and binds only the successful key", async (t) => {
+test("session binding: daily free quota fails the first request without binding; next request selects another key", async (t) => {
 	const up = new FakeUpstream();
 	up.mode = "daily_free_quota_once";
 	await up.start();
@@ -2365,15 +2365,21 @@ test("session binding: unbound first request hitting daily free quota rotates an
 		}],
 	}).start();
 	t.after(async () => { await g.stop(); await up.stop(); });
-	const r = await g.request("POST", "/v1/responses", { model: "m-a" }, { "x-session-affinity": "sess-quota" });
-	assert.equal(r.status, 200);
+	// 首个请求内不跨账号重放：返回上游 429，失败 key 标 exhausted，不落盘绑定。
+	const first = await g.request("POST", "/v1/responses", { model: "m-a" }, { "x-session-affinity": "sess-quota" });
+	assert.equal(first.status, 429);
+	assert.equal(up.chatCalls().length, 1);
+	const keysByName = new Map([...g.pool.keys.values()].map((k) => [k.value, k]));
+	const failed = keysByName.get(up.chatCalls()[0][1]);
+	assert.ok(failed.exhaustedUntil > Date.now(), "quota key must be exhausted until reset");
+	assert.equal(failed.lastStatus, "exhausted");
+	assert.equal(g.pool.state.sessionBindings.size, 0);
+	// 下一次请求仍是未绑定会话，按可用 key 重新选路并绑定到实际成功的 key。
+	const second = await g.request("POST", "/v1/responses", { model: "m-a" }, { "x-session-affinity": "sess-quota" });
+	assert.equal(second.status, 200);
 	const calls = up.chatCalls();
 	assert.equal(calls.length, 2);
 	assert.notEqual(calls[0][1], calls[1][1]);
-	const keysByName = new Map([...g.pool.keys.values()].map((k) => [k.value, k]));
-	const failed = keysByName.get(calls[0][1]);
-	assert.ok(failed.exhaustedUntil > Date.now(), "quota key must be exhausted until reset");
-	assert.equal(failed.lastStatus, "exhausted");
 	assert.equal(g.pool.state.sessionBindings.size, 1);
 	const binding = [...g.pool.state.sessionBindings.values()][0];
 	assert.equal(binding.session, "sess-quota");

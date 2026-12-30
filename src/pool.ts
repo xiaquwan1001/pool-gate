@@ -779,8 +779,8 @@ export class Pool {
 			if (!route) return null;
 			if (upstream.key_binding === "session") {
 				const session = sessionIdFor(upstream, opts.headers);
-				// 绑定只在请求成功后提交；首个请求失败仍按排除集轮换 key。
-				return session ? { ...route, pendingSession: session } : route;
+				// 请求内仍固定该 key（不跨账号重放）；绑定只在请求成功后提交，失败不占用绑定。
+				return session ? { ...route, bound: true, pendingSession: session } : route;
 			}
 			if (wasHealthy) this.state.rrCounter++;
 			return route;

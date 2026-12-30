@@ -393,7 +393,6 @@ async function proxy(
 	const limit = Number(cfg.max_attempts);
 	const maxAttempts = Number.isSafeInteger(limit) ? Math.max(1, limit) : 6;
 	let pinned: Route | undefined;
-	let boundPinned = false;
 	let last: { status: number; headers: http.IncomingHttpHeaders; body: Buffer } | null = null;
 	let attempts = 0;
 	let retryAllowed = true;
@@ -478,12 +477,7 @@ async function proxy(
 		noteAttempt(res, attempts);
 		const { key: k, upstream } = route;
 		const requestBackoff = !!upstream.concurrency_only_limit;
-		if (route.bound) {
-			pinned = route;
-			boundPinned = true;
-		} else if (requestBackoff || upstream.retry_policy === "same_key") {
-			pinned = route;
-		}
+		if (requestBackoff || upstream.retry_policy === "same_key" || route.bound) pinned = route;
 		const markFailure = (reason: string) => {
 			if (!requestBackoff) pool.markUpstreamFailure(upstream, reason);
 		};
@@ -499,13 +493,7 @@ async function proxy(
 			settled = true;
 			await pool.noteFailure(k, kind, { body: text, retryAfter, upstream });
 			const log = `[pool-gate] upstream=${upstream.name} key=${k.name} ${detail} kind=${kind}`;
-			// 尚未成功绑定的会话（含首个请求）遇到 key 级拒绝时仍换 key，不重放同一把坏 key。
-			const keyLevel = kind === "budget" || kind === "auth" || kind === "payment";
-			if (!pinned || (route.pendingSession && keyLevel && !boundPinned)) {
-				if (pinned) {
-					pinned = undefined;
-					boundPinned = false;
-				}
+			if (!pinned) {
 				excluded.add(k.name);
 				console.log(`${log} action=rotate path=${path}`);
 				return;
@@ -648,8 +636,7 @@ async function proxy(
 	const payload = pool.computeSignal(undefined, requestModel, req.headers);
 	const unavailableStates = ["quota_cooldown", "rpm_throttled", "upstream_blocked"];
 	const availableKeys = payload?.signal?.rpm?.available_keys;
-	if (last && !pinned && availableKeys === 0 && unavailableStates.includes(payload.state) &&
-		last.status !== 401 && last.status !== 403 && last.status !== 402) {
+	if (last && !pinned && availableKeys === 0 && unavailableStates.includes(payload.state)) {
 		last = null;
 	}
 	if (last) {

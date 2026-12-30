@@ -207,21 +207,24 @@ test("per-key max_parallel queues bound sessions instead of hitting upstream con
 	assert.equal(group().inflight, 0);
 });
 
-test("daily free quota 429 on unbound session rotates to another key and binds only the successful key", async t => {
+test("daily free quota 429 on unbound session does not replay in-request; next request uses another key", async t => {
 	const { call, hits, pool } = await fixture(t, (res, session, index) => {
 		if (index === 1) return json(res, 429, "You have used your daily free quota. It resets at midnight Beijing time.");
 		json(res);
 	}, { limit: 32, keys: 2, attempts: 2 });
-	const r = await call("quota-session");
-	assert.equal(r.status, 200);
+	const first = await call("quota-session");
+	assert.equal(first.status, 429);
+	assert.equal(hits.length, 1);
+	assert.equal(pool.state.sessionBindings.size, 0);
+	const exhausted = [...pool.keys.values()].find(k => k.exhaustedUntil > Date.now());
+	assert.ok(exhausted, "quota-rejected key must be marked exhausted");
+	const second = await call("quota-session");
+	assert.equal(second.status, 200);
 	assert.equal(hits.length, 2);
 	assert.notEqual(hits[0].key, hits[1].key);
 	const binding = [...pool.state.sessionBindings.values()][0];
 	assert.equal(binding.session, "quota-session");
-	const usedKey = binding.key;
-	assert.equal(pool.keys.get(usedKey).value, hits[1].key.replace(/^Bearer\s+/, ""));
-	const exhausted = [...pool.keys.values()].find(k => k.exhaustedUntil > Date.now());
-	assert.ok(exhausted, "quota-rejected key must be marked exhausted");
+	assert.equal(pool.keys.get(binding.key).value, hits[1].key.replace(/^Bearer\s+/, ""));
 });
 
 test("a 503 backs off per request without blocking new sessions; oversized Retry-After is not shortened", async t => {

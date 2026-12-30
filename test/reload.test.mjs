@@ -193,7 +193,7 @@ test("CLI: rejects bad candidates without losing budget, active code or rollback
 	assert.equal(await version(), "green");
 	assert.match(await g.reload(), /unchanged/);
 	assert.equal((await g.post("blocked")).status, 429);
-	// 首次会话请求未绑定前遇到 key 级预算拒绝会换另一把 key；两把都耗尽后不再打上游。
+	// 第一次失败请求不落盘绑定；下一次请求按可用 key 重新选到另一把并同样耗尽。
 	assert.equal(g.hits.length, 2);
 	const entry = g.src("generation.ts");
 	const original = read(entry);
@@ -300,6 +300,7 @@ test("CLI: a settlement during private readiness survives promotion; a config ch
 	}), /code reload/);
 	assert.equal((await g.status()).keys[0].state, "exhausted");
 	assert.equal((await g.post("during-probe")).status, 429);
+	// 首次失败不绑定：后续请求改选另一把 key，共两次上游调用；两把都耗尽后不再打上游。
 	assert.equal(g.hits.length, 2);
 });
 

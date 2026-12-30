@@ -10,7 +10,7 @@
 ## 请求与会话隔离
 
 - 以一次 HTTP 请求为调度单位。按配置的模型名过滤上游；不按客户端、会话 ID、轮次、工具次数或对话内容打分。Chat ↔ Responses 仅转换协议，不追加会话指令。
-- 可选 `upstreams[].key_binding: "session"` 按请求头的 Pi 会话 id（`session_header`，默认 `x-session-affinity`）把同一会话固定到同组的一把 key：会话内跨 HTTP 请求、跨模型（同上游组）都一致；**首个请求成功后才**把分配持久化在 `session-keys.json`，进程重启后同一 session id 仍用原 key；首次请求失败不落盘绑定，未绑定首请求遇到额度/鉴权/付费等 key 级拒绝仍会换 key 并绑定到实际成功的 key。已绑定 key 不可用时直接不可路由（429 或保留原错误），不切换账号重放；缺少或非法会话头时返回 400 `session_header_required`。它只认会话 id，不跨会话继承：`session_handoff` / `subagent` / fork 新会话各自独立绑定；未配置该模式的上游保持逐请求轮换。
+- 可选 `upstreams[].key_binding: "session"` 按请求头的 Pi 会话 id（`session_header`，默认 `x-session-affinity`）把同一会话固定到同组的一把 key：会话内跨 HTTP 请求、跨模型（同上游组）都一致；**首个请求成功后才**把分配持久化在 `session-keys.json`，进程重启后同一 session id 仍用原 key；首次请求失败不落盘绑定，但该次请求内仍固定原 key、不跨账号重放，下一次请求作为未绑定会话重新选 key 并在成功后绑定。已绑定 key 不可用时直接不可路由（429 或保留原错误），不切换账号重放；缺少或非法会话头时返回 400 `session_header_required`。它只认会话 id，不跨会话继承：`session_handoff` / `subagent` / fork 新会话各自独立绑定；未配置该模式的上游保持逐请求轮换。
 - 只从上游错误的 `type/code/reason/message/detail` 字段或纯文本错误判断拒绝；不扫描回显的 `messages/input/metadata`。明确拒绝时不重放；没有明确错误的传输故障按下方矩阵处理，已向客户端发送数据后不重试。
 - `x-pool-error` 描述当前请求，`pool-signal/1` 描述资源池。两者都不是 GPT 会话质量判断，不触发续做或交接。技能、读数和执行插件的分工见 [README](../README.md#与-pi-的职责边界)。
 
@@ -102,7 +102,7 @@ HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选
 | 本地受保护请求预检失败 | `credential_risk` / `unsupported_modality` / 可信计量超限 / 无法检查 | 不占用、不消耗 RPM、不发往上游 | 否 |
 | 上游错误明确命中疑似凭据 | `credential_risk`（requestScoped） | 比通用内容拒绝和自定义分类优先，仅返回固定安全错误，不惩罚池 | 否 |
 | `422` 含预算关键词 | `budget`（budget） | 刷新 key 额度后 `exhaustedUntil = max(..., reset 兜底)` | 是 |
-| `429` + 预算/每日免费额度关键词 | `budget`（budget） | 同上 | 是（未绑定会话；失败的首请求也换 key） |
+| `429` + 预算/每日免费额度关键词 | `budget`（budget） | 同上 | 是（默认 rotate；`same_key`/会话绑定请求不换） |
 | `429` + 其他（RPM） | `rpm`（rate_limit） | `cooldownUntil = now + clamp(Retry-After||2s, 1..60s)`，`failCount++` | 是 |
 | `403` 客户端限制 | `request`（client_not_allowed） | 不冷却或停用 key | 否 |
 | `401/403`（非客户端限制或内容拒绝） | `auth`（auth） | 本进程内 `disabled=true` | 是 |
