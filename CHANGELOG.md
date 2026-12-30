@@ -1,11 +1,9 @@
 # Changelog
 
-## 未发布
+## 0.9.0 — 2026-12-30
 
 - 新增 `pool-gate reload`、`reload --rollback` 和 systemd `ExecReload`。兼容的数据面代码通过私有就绪检查后按 HTTP 请求切换，旧 SSE、排队及重试自然完成，共用并发、额度和会话绑定。旧版首次启用仍需维护重启；SIGHUP 只更新配置。
-
 - 新增按上游组共享的 `concurrency_only_limit`。Pirten 官方端点关闭 `key_info` 时默认 32 并发，满载排队；非预算 429、5xx 和传输故障只在当前请求内退避，不再让其他会话收到本地冷却 429。
-
 - 识别上游会话轮次耗尽的 HTTP 400 和 SSE 错误，返回 `conversation_limit` 并提示新开会话；不重试、不惩罚 key。
 
 ## 0.8.2 — 2026-12-29
