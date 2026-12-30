@@ -121,12 +121,13 @@ pool-gate -h | --help        # 显示帮助
   - `protocol`: `"openai-chat"`（默认，转发 `/v1/chat/completions`）或 `"openai-responses"`（上游只开放 `/v1/responses` 时，网关把 Chat 请求翻译为 Responses 请求，将响应和 SSE 事件翻译回 Chat 格式）。
   - `models`: 该上游支持的模型 id 白名单；请求里的 `model` 只会路由到包含它的上游（缺省/空数组接受任意模型，旧行为）。
   - `key_info`: 默认 `true`；上游没有 `/key/info` 额度接口时设 `false`，跳过额度拉取。
-  - `concurrency_only_limit`: 正整数，整组（所有 key 和模型合计）的在途请求上限。`https://api.pirten.com` 且 `key_info: false` 默认 **32**，可显式改值或用 `false` 关闭预设。其他上游默认不启用。该模式强制单请求 `same_key`，不统计 RPM，不因非预算类 429、5xx、断流或连接错误冷却整把 key 或熔断端点。仅当前请求按上游 `Retry-After`（缺失时 2/4/8/16/30 秒）有限退避；鉴权、付费、预算和禁止重放的错误照常处理。
+  - `concurrency_only_limit`: 正整数，整组（所有 key 和模型合计）的在途请求上限。`https://api.pirten.com` 且 `key_info: false` 默认 **32**，可显式改值或用 `false` 关闭预设。其他上游默认不启用。该模式强制单请求 `same_key`，不统计 RPM，不因非预算类 429、5xx、断流或连接错误冷却整把 key 或熔断端点。仅当前请求按上游 `Retry-After`（缺失时 2/4/8/16/30 秒）有限退避；鉴权、付费、预算和禁止重放的错误照常处理。配置了 `keys[].max_parallel` 时保留并按单 key 上限准入/排队。
   - `retry_policy`: 默认 `"rotate"`（轮换 key 和端点）；`"same_key"` 将**本次请求**固定到首次选中的该端点和 key。502 等 5xx、连接错误、响应提交前的断流及短时 RPM 限流退避后原样重传。若同一把 key 上的并发失败延长了冷却，重试会等到冷却结束再检查，不占并发槽、不消耗 RPM 或尝试次数。每个请求的退避和补等累计最多 60 秒；若剩余时间不足以等满冷却或 `Retry-After`，直接返回最后的错误，不提前重发，也不改写成全池 429。原 key 或端点变更、停用、额度耗尽、本地 RPM 窗口或并发已满时停止；鉴权、付费、请求级拒绝不重放。新请求独立选路。
-  - `key_binding` / `session_header`: 默认 `key_binding: "rotate"`（按剩余额度逐请求选 key）。设为 `"session"` 后，网关按 `session_header`（默认 `x-session-affinity`）里的会话 id **把同一个 Pi 会话固定到一把 key**：同一会话内的后续轮次、工具续答、切换模型（同上游组）都沿用原 key；新会话按当前绑定数分摊到可用 key。首次绑定持久化到 `~/.local/state/pool-signal/session-keys.json`（`POOL_SIGNAL_SESSION_KEYS` 可覆盖），网关重启/热重载后同一 session id 仍用原 key。绑定 key 不可用（额度耗尽、冷却、限流、并发满、停用）时返回 429/原错误，绝不自动切到另一账号；绑定路由的单请求重试也不换号。上游启用此模式时，缺少或非法会话头的请求直接 400 `session_header_required`，不会落到上游。注意：会话 id 必须由客户端发送——Pi 可在 `models.json` 的 provider `compat` 开启 `sendSessionAffinityHeaders: true`（`sessionAffinityFormat: "openai"`）让 Pi 自动带 `x-session-affinity`；`session_handoff` / `subagent` 会开新的 Pi 会话（新 session id），因此按新会话独立绑定，不继承旧会话的 key。
+  - `key_binding` / `session_header`: 默认 `key_binding: "rotate"`（按剩余额度逐请求选 key）。设为 `"session"` 后，网关按 `session_header`（默认 `x-session-affinity`）里的会话 id **把同一个 Pi 会话固定到一把 key**：同一会话内的后续轮次、工具续答、切换模型（同上游组）都沿用原 key；新会话按「已有绑定数 / `max_parallel`」分摊到可用 key（未设上限的 key 按绑定数平摊）。**只有首次请求成功后才落盘绑定**到 `~/.local/state/pool-signal/session-keys.json`（`POOL_SIGNAL_SESSION_KEYS` 可覆盖），网关重启/热重载后同一 session id 仍用原 key；首次请求失败不会占用绑定，额度/鉴权/付费这类 key 级拒绝仍会换 key 重试，成功后再绑定到实际成功的 key。已绑定的 key 不可用（额度耗尽、冷却、限流、并发满、停用）时返回 429/原错误，绝不自动切到另一账号；绑定路由的单请求重试也不换号。上游启用此模式时，缺少或非法会话头的请求直接 400 `session_header_required`，不会落到上游。注意：会话 id 必须由客户端发送——Pi 可在 `models.json` 的 provider `compat` 开启 `sendSessionAffinityHeaders: true`（`sessionAffinityFormat: "openai"`）让 Pi 自动带 `x-session-affinity`；`session_handoff` / `subagent` 会开新的 Pi 会话（新 session id），因此按新会话独立绑定，不继承旧会话的 key。
   - `headers`: 转发到该上游时附加/覆盖的请求头（例如 `X-Project`）；默认透传客户端的 `User-Agent`。
 - 旧 `upstream` 字段继续兼容，等价于单元素 `default` 组；`upstreams` 存在时优先使用后者。
 - key 的 `upstream` 或 `group` 字段指定它归属的端点组（两者等价，`upstream` 优先）；未指定时落到默认上游（名为 `default` 的条目，否则第一个）。
+- key 的 `max_parallel`（正整数，可选）显式限制单把 key 的在途请求数，优先于 `/key/info`，并在仅并发模式保留。达上限的 key 不再接收新会话；`concurrency_only_limit` 组内绑定会话与新会话会排队等待自己的 key/任一可用 key 释放。
 - `value` 支持 `$ENV` / `${ENV}` 引用；配置加载时展开。
 - `keys` 命令修改后向网关 pid 发 `SIGHUP` 热重载；手动编辑文件后发 `kill -HUP $(...)` 即可。热重载是细粒度的：网关对比新旧配置，只重建发生变化的 upstream/key，只刷新受影响 key 的额度，未变更上游的健康状态、探测节流与未变更 key 的冷却/额度/inflight/运行期停用状态全部保留，不重启进程、不打断其他上游的在途请求。未变更上游复用原对象（配置代际身份），旧代上游的在途探测/请求结果不会写入已替换或已移除的新配置。
 - `max_attempts` 默认 6（含首次请求的总尝试次数；`same_key` 即使只有一把 key 也能重试）。
@@ -190,7 +191,7 @@ pool-gate -h | --help        # 显示帮助
 - 选 key：可用 key 中剩余比例最大者；平手看 inflight 最小、最久未用。
 - 以下失败矩阵和断流说明使用默认 `rotate` 策略，`same_key` 的重试范围和例外见上文：
   - **凭证问题**（`credential: true`，冷却/停用 key 并轮换）：
-    - `422` 含预算文本 / `429` 额度文本 → 该 key 标 exhausted 到 reset（无 reset 时按 12h/24h 桶或 CST 次日零点兜底）。
+    - `422` 含预算文本 / `429` 额度文本（含 `daily free quota` 等每日免费额度） → 该 key 标 exhausted 到 reset（无 reset 时按 12h/24h 桶或 CST 次日零点兜底）。
     - `429` RPM 文本 → 按 `Retry-After` 或 2s 短冷却，上限 60s。
     - `401/403` 鉴权失败 → 本进程内停用该 key；明确的客户端限制或内容拒绝除外。
     - `402` → 该 key 冷却 30 分钟（`payment`）。

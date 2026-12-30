@@ -43,8 +43,10 @@ export type HeaderBag = Record<string, string | string[] | undefined>;
 export interface Route {
 	key: KeyState;
 	upstream: UpstreamConfig;
-	/** 该路由由会话级 key 绑定决定，请求内不得轮换账号。 */
+	/** 该路由由已建立的会话级 key 绑定决定，请求内不得轮换账号。 */
 	bound?: boolean;
+	/** 新建会话的待提交绑定：仅在该请求成功后落盘。 */
+	pendingSession?: string;
 }
 
 export type PinnedBlock =
@@ -270,6 +272,15 @@ export class Pool {
 		this.saveSessionBindings();
 	}
 
+	/** 首个请求成功后才提交会话绑定；失败不占用会话绑定。 */
+	commitSessionBinding(route: Route): void {
+		const session = route.pendingSession;
+		if (!session || route.upstream.key_binding !== "session") return;
+		if (!this.isCurrentUpstream(route.upstream)) return;
+		if (this.keys.get(route.key.name) !== route.key) return;
+		this.recordSessionBinding(route.upstream, session, route.key.name);
+	}
+
 	private existingSessionBinding(
 		model: string | undefined,
 		headers?: HeaderBag,
@@ -301,7 +312,22 @@ export class Pool {
 		for (const b of this.state.sessionBindings.values()) {
 			if (b.upstream === upstream.name) load.set(b.key, (load.get(b.key) ?? 0) + 1);
 		}
-		candidates.sort((a, b) => (load.get(a.name) ?? 0) - (load.get(b.name) ?? 0));
+		// 新会话按「已有会话数 / 单 key 并发上限」分摊；无上限的 key 保持按会话数平摊。
+		const ratio = (k: KeyState) => {
+			const cap = k.maxParallel != null && k.maxParallel > 0 ? k.maxParallel : Infinity;
+			if (cap === Infinity) return 0;
+			return (load.get(k.name) ?? 0) / cap;
+		};
+		candidates.sort((a, b) => {
+			const ra = ratio(a);
+			const rb = ratio(b);
+			if (ra !== rb) return ra - rb;
+			const la = load.get(a.name) ?? 0;
+			const lb = load.get(b.name) ?? 0;
+			if (la !== lb) return la - lb;
+			if (a.inflight !== b.inflight) return a.inflight - b.inflight;
+			return a.name.localeCompare(b.name);
+		});
 		return candidates[0];
 	}
 
@@ -396,13 +422,14 @@ export class Pool {
 			const group = groupFor(item);
 			const prev = oldKeys.get(item.name);
 			const prevGroup = oldGroups.get(item.name);
+			const declared = item.max_parallel ?? null;
 			if (!prev) {
-				newKeys.set(item.name, makeKeyState(item.name, item.value, false));
+				newKeys.set(item.name, makeKeyState(item.name, item.value, false, declared));
 				newGroups.set(item.name, group);
 				addedKeys.add(item.name);
 				refreshSet.add(item.name);
 			} else if (prev.value !== item.value || prevGroup !== group) {
-				newKeys.set(item.name, makeKeyState(item.name, item.value, false));
+				newKeys.set(item.name, makeKeyState(item.name, item.value, false, declared));
 				newGroups.set(item.name, group);
 				updatedKeys.add(item.name);
 				refreshSet.add(item.name);
@@ -411,6 +438,11 @@ export class Pool {
 					prev.disabled = false;
 					updatedKeys.add(item.name);
 					refreshSet.add(item.name);
+				}
+				if ((prev.configuredMaxParallel ?? null) !== declared) {
+					prev.configuredMaxParallel = declared;
+					prev.maxParallel = declared;
+					updatedKeys.add(item.name);
 				}
 				newKeys.set(item.name, prev);
 				newGroups.set(item.name, group);
@@ -422,16 +454,21 @@ export class Pool {
 			const group = groupFor(item);
 			const prev = oldKeys.get(item.name);
 			const prevGroup = oldGroups.get(item.name);
+			const declared = item.max_parallel ?? null;
 			if (!prev) {
-				newKeys.set(item.name, makeKeyState(item.name, item.value, true));
+				newKeys.set(item.name, makeKeyState(item.name, item.value, true, declared));
 				newGroups.set(item.name, group);
 				addedKeys.add(item.name);
 			} else if (prev.value !== item.value || prevGroup !== group) {
-				newKeys.set(item.name, makeKeyState(item.name, item.value, true));
+				newKeys.set(item.name, makeKeyState(item.name, item.value, true, declared));
 				newGroups.set(item.name, group);
 				updatedKeys.add(item.name);
 			} else {
 				if (!wasDisabled.has(item.name)) updatedKeys.add(item.name);
+				if ((prev.configuredMaxParallel ?? null) !== declared) {
+					prev.configuredMaxParallel = declared;
+					prev.maxParallel = declared;
+				}
 				prev.disabled = true;
 				newKeys.set(item.name, prev);
 				newGroups.set(item.name, group);
@@ -447,7 +484,8 @@ export class Pool {
 		this.state.keyGroup = newGroups;
 		for (const key of newKeys.values()) {
 			if (!this.upstreamForKey(key).concurrency_only_limit) continue;
-			key.rpmLimit = key.maxParallel = null;
+			key.rpmLimit = null;
+			key.maxParallel = key.configuredMaxParallel ?? null;
 			key.rpmTimes = [];
 			if (key.lastError === "rpm" || key.lastError === "upstream") {
 				key.cooldownUntil = key.failCount = 0;
@@ -585,9 +623,19 @@ export class Pool {
 		});
 	}
 
+	private hasUsableKey(upstream: UpstreamConfig, now: number): boolean {
+		for (const k of this.keys.values()) {
+			if (this.state.keyGroup.get(k.name) !== upstream.name) continue;
+			if (this.policy.blockReason(k, now) === null) return true;
+		}
+		return false;
+	}
+
 	private wakeNext(group: string): void {
 		const queue = this.state.waiters.get(group);
-		if (!queue?.size || this.state.stopped || this.atCapacity(this.upstreamByName(group))) return;
+		const upstream = this.upstreamByName(group);
+		if (!queue?.size || this.state.stopped || this.atCapacity(upstream)) return;
+		if (upstream.concurrency_only_limit && !this.hasUsableKey(upstream, this.now())) return;
 		queue.values().next().value!();
 		// 先让队首同步重选并占槽。若已取消或预检拒绝，空位继续交给下一个。
 		if (queue.size) queueMicrotask(() => this.wakeNext(group));
@@ -662,6 +710,28 @@ export class Pool {
 			}
 			return { key: this.takeKey(key, now, upstream), upstream };
 		};
+		const waitKeyCapacity = (upstream: UpstreamConfig) => {
+			if (!opts.queue) return false;
+			opts.queue.wait(this.waitForSlot(upstream, model, opts.queue.signal));
+			return true;
+		};
+		let capacityUpstream: UpstreamConfig | undefined;
+		const noteKeyFull = (upstream: UpstreamConfig): void => {
+			if (capacityUpstream || !upstream.concurrency_only_limit || !opts.queue) return;
+			if (this.atCapacity(upstream)) {
+				capacityUpstream = upstream;
+				return;
+			}
+			let parallel = false;
+			for (const k of this.keys.values()) {
+				if (this.state.keyGroup.get(k.name) !== upstream.name) continue;
+				if (exclude.has(k.name)) continue;
+				const reason = this.policy.blockReason(k, now);
+				if (reason === null) return;
+				if (reason === "parallel") parallel = true;
+			}
+			if (parallel) capacityUpstream = upstream;
+		};
 		if (opts.pinned) {
 			// 重新占用原 key（含 RPM/并发记账），绝不按同名匹配替换后的凭据或端点。
 			const { key, upstream } = opts.pinned;
@@ -674,16 +744,26 @@ export class Pool {
 				return null;
 			}
 			if (this.policy.pickKey([key], now, exclude) !== key) {
-				opts.onPinnedBlocked?.(this.pinnedBlock(key, now, exclude));
+				const block = this.pinnedBlock(key, now, exclude);
+				if (block.reason === "parallel" && upstream.concurrency_only_limit && waitKeyCapacity(upstream)) return null;
+				opts.onPinnedBlocked?.(block);
 				return null;
 			}
-			return reserve(key, upstream);
+			const route = reserve(key, upstream);
+			if (route && opts.pinned.pendingSession) return { ...route, pendingSession: opts.pinned.pendingSession };
+			return route;
 		}
 		// 已有会话绑定：严格沿用原上游和原 key；不可用就失败，绝不换号重放。
 		const existing = this.existingSessionBinding(model, opts.headers);
 		if (existing) {
-			const key = this.boundSessionKey(existing.upstream, existing.binding.key, now, exclude);
-			if (!key) return null;
+			const key = this.keys.get(existing.binding.key);
+			if (!key || this.state.keyGroup.get(key.name) !== existing.upstream.name) return null;
+			if (exclude.has(key.name)) return null;
+			if (this.policy.blockReason(key, now) !== null) {
+				const block = this.pinnedBlock(key, now, new Set());
+				if (block.reason === "parallel" && existing.upstream.concurrency_only_limit && waitKeyCapacity(existing.upstream)) return null;
+				return null;
+			}
 			const route = reserve(key, existing.upstream);
 			return route ? { ...route, bound: true } : null;
 		}
@@ -699,8 +779,8 @@ export class Pool {
 			if (!route) return null;
 			if (upstream.key_binding === "session") {
 				const session = sessionIdFor(upstream, opts.headers);
-				if (session) this.recordSessionBinding(upstream, session, key.name);
-				return { ...route, bound: true };
+				// 绑定只在请求成功后提交；首个请求失败仍按排除集轮换 key。
+				return session ? { ...route, pendingSession: session } : route;
 			}
 			if (wasHealthy) this.state.rrCounter++;
 			return route;
@@ -722,6 +802,7 @@ export class Pool {
 				seen.add(u.name);
 				const k = pickForUpstream(u);
 				if (k) return finalize(k, u, true);
+				noteKeyFull(u);
 			}
 		}
 		degraded.sort((a, b) => {
@@ -732,7 +813,9 @@ export class Pool {
 		for (const u of degraded) {
 			const k = pickForUpstream(u);
 			if (k) return finalize(k, u, false);
+			noteKeyFull(u);
 		}
+		if (capacityUpstream && waitKeyCapacity(capacityUpstream)) return null;
 		return null;
 	}
 

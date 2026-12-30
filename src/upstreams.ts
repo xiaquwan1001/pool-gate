@@ -64,6 +64,8 @@ export interface KeyEntry {
 	value: string;
 	upstream?: string;
 	group?: string;
+	/** 配置显式声明的单 key 并发上限（正整数）；优先于 /key/info，仅并发模式也保留。 */
+	max_parallel?: number;
 }
 
 export interface UpstreamHealth {

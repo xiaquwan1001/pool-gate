@@ -193,7 +193,8 @@ test("CLI: rejects bad candidates without losing budget, active code or rollback
 	assert.equal(await version(), "green");
 	assert.match(await g.reload(), /unchanged/);
 	assert.equal((await g.post("blocked")).status, 429);
-	assert.equal(g.hits.length, 1);
+	// 首次会话请求未绑定前遇到 key 级预算拒绝会换另一把 key；两把都耗尽后不再打上游。
+	assert.equal(g.hits.length, 2);
 	const entry = g.src("generation.ts");
 	const original = read(entry);
 	writeFileSync(entry, original.replace("GENERATION_ABI = 1", "GENERATION_ABI = 2"));
@@ -218,7 +219,7 @@ test("CLI: rejects bad candidates without losing budget, active code or rollback
 	assert.equal(await version(), null);
 	assert.equal((await g.status()).keys[0].exhausted_until, budget);
 	assert.equal((await g.post("blocked")).status, 429);
-	assert.equal(g.hits.length, 1);
+	assert.equal(g.hits.length, 2);
 	writeFileSync(g.server, g.green);
 	appendFileSync(g.src("cli.ts"), "\n// changed fixed shell\n");
 	assert.match(await g.reload([], 1), /shell_restart_required/);
@@ -299,7 +300,7 @@ test("CLI: a settlement during private readiness survives promotion; a config ch
 	}), /code reload/);
 	assert.equal((await g.status()).keys[0].state, "exhausted");
 	assert.equal((await g.post("during-probe")).status, 429);
-	assert.equal(g.hits.length, 1);
+	assert.equal(g.hits.length, 2);
 });
 
 test("CLI: unsafe control directory disables code reload without stopping the gateway or signalling its PID", options, async t => {

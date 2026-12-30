@@ -38,7 +38,7 @@ test("Pirten preset is origin-specific, overridable and stable across config nor
 });
 
 /** Use only loopback, fake credentials, and a private signal/session directory. */
-async function fixture(t, serve, { limit = 1, keys = 1, attempts = 1 } = {}) {
+async function fixture(t, serve, { limit = 1, keys = 1, attempts = 1, keyConfig = [] } = {}) {
 	const dir = mkdtempSync(join(tmpdir(), "pool-concurrency-"));
 	const paths = { POOL_SIGNAL_STATE_DIR: dir, POOL_SIGNAL_CONFIG: join(dir, "cfg.json"),
 		POOL_SIGNAL_SESSION_KEYS: join(dir, "bindings.json"), POOL_SIGNAL_CACHE: join(dir, "cache.json") };
@@ -58,7 +58,7 @@ async function fixture(t, serve, { limit = 1, keys = 1, attempts = 1 } = {}) {
 	const config = {
 		upstreams: [{ name: "p", url: `http://127.0.0.1:${mock.address().port}`, key_info: false,
 			key_binding: "session", concurrency_only_limit: limit, models: ["test"] }],
-		keys: Array.from({ length: keys }, (_, i) => ({ name: `k${i}`, value: `fake${i}` })),
+		keys: Array.from({ length: keys }, (_, i) => ({ name: `k${i}`, value: `fake${i}`, ...(keyConfig[i] || {}) })),
 		max_attempts: attempts, timeout_s: 5,
 	};
 	const save = () => writeFileSync(paths.POOL_SIGNAL_CONFIG, JSON.stringify(config));
@@ -178,6 +178,50 @@ test("a 429 waits only for this request's Retry-After, then rejoins the queue wi
 	assert.equal(hits[0].key, hits[2].key);
 	assert.ok(hits[2].time - hits[0].time >= 990);
 	assert.equal(group().inflight, 0);
+});
+
+test("per-key max_parallel queues bound sessions instead of hitting upstream concurrency", async t => {
+	const held = [];
+	let firstHeld = false;
+	const { call, hits, group, pool } = await fixture(t, (res, id) => {
+		if (id === "bound" && !firstHeld) {
+			firstHeld = true;
+			held.push(res);
+			return;
+		}
+		json(res);
+	}, { limit: 32, keys: 2, keyConfig: [{ max_parallel: 1 }, { max_parallel: 32 }] });
+	assert.equal(pool.keys.get("k0").maxParallel, 1);
+	pool.state.sessionBindings.set("p\0bound", { upstream: "p", session: "bound", key: "k0", at: Date.now() });
+	const first = call("bound");
+	await t.waitFor(() => assert.equal(held.length, 1));
+	const second = call("bound"); // 同一绑定会话，k0 已达并发上限 1
+	await t.waitFor(() => assert.equal(group().queued, 1));
+	assert.equal(hits.length, 1);
+	json(held.shift());
+	assert.equal((await first).status, 200);
+	assert.equal((await second).status, 200);
+	assert.equal(hits.length, 2);
+	assert.equal(hits[0].key, hits[1].key);
+	assert.equal(group().queued, 0);
+	assert.equal(group().inflight, 0);
+});
+
+test("daily free quota 429 on unbound session rotates to another key and binds only the successful key", async t => {
+	const { call, hits, pool } = await fixture(t, (res, session, index) => {
+		if (index === 1) return json(res, 429, "You have used your daily free quota. It resets at midnight Beijing time.");
+		json(res);
+	}, { limit: 32, keys: 2, attempts: 2 });
+	const r = await call("quota-session");
+	assert.equal(r.status, 200);
+	assert.equal(hits.length, 2);
+	assert.notEqual(hits[0].key, hits[1].key);
+	const binding = [...pool.state.sessionBindings.values()][0];
+	assert.equal(binding.session, "quota-session");
+	const usedKey = binding.key;
+	assert.equal(pool.keys.get(usedKey).value, hits[1].key.replace(/^Bearer\s+/, ""));
+	const exhausted = [...pool.keys.values()].find(k => k.exhaustedUntil > Date.now());
+	assert.ok(exhausted, "quota-rejected key must be marked exhausted");
 });
 
 test("a 503 backs off per request without blocking new sessions; oversized Retry-After is not shortened", async t => {

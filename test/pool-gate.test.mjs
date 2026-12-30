@@ -46,6 +46,18 @@ import {
 // 纯函数用例
 // ---------------------------------------------------------------------------
 
+test("daily free quota 429 is budget: matches BUDGET_RE and resolves to CST midnight", () => {
+	const body = JSON.stringify({
+		code: "rate_limit_error",
+		message: "You have used your daily free quota. It resets at midnight Beijing time.",
+		type: "rate_limit_error",
+	});
+	assert.equal(classifyResponse(429, body), "budget");
+	const now = Date.parse("2026-12-30T10:00:00Z");
+	const k = makeKeyState("k", "v");
+	assert.equal(resolveBudgetUntil(k, now, body), cstNextMidnightMs(now));
+});
+
 test("classifyFailure/classifyResponse cover the error matrix", () => {
 	// 凭证问题：冷却/停用 key 并轮换
 	assert.equal(classifyResponse(401, ""), "auth");
@@ -502,6 +514,13 @@ class FakeUpstream {
 			if (mode === "rpm_once" && idx === 1) {
 				res.setHeader("Retry-After", "1");
 				return this.json(res, 429, { error: { message: "rate limit exceeded" } });
+			}
+			if (mode === "daily_free_quota_once" && idx === 1) {
+				return this.json(res, 429, {
+					code: "rate_limit_error",
+					message: "You have used your daily free quota. It resets at midnight Beijing time.",
+					type: "rate_limit_error",
+				});
 			}
 			if (mode === "concurrent_503" && idx <= 2) {
 				// Both requests must hold a slot before either failure cools the key.
@@ -2271,7 +2290,7 @@ test("session binding: same Pi session sticks to one key across turns and models
 	assert.equal(up.chatCalls().length, before);
 });
 
-test("session binding: missing header fails closed; bound key 5xx does not rotate account", async (t) => {
+test("session binding: missing header fails closed; failed first request does not bind a key", async (t) => {
 	const up = new FakeUpstream();
 	up.mode = "status_502";
 	await up.start();
@@ -2292,14 +2311,118 @@ test("session binding: missing header fails closed; bound key 5xx does not rotat
 	assert.equal(missing.status, 400);
 	assert.equal(JSON.parse(missing.body.toString()).error.code, "session_header_required");
 	assert.equal(up.chatCalls().length, 0);
-	// 第一次带会话头：使用分配给该会话的 key，502 不轮换到另一把。
+	// 第一次带会话头：使用分配给该会话的 key，502 失败不落盘绑定。
 	const first = await g.request("POST", "/v1/responses", { model: "m-a" }, { "x-session-affinity": "sess-502" });
 	assert.equal(first.status, 502);
-	const firstCalls = up.chatCalls().map((c) => c[1]);
-	assert.equal(firstCalls.length, 1);
-	// 同一会话保持同一把 key（即使它是 502 状态）。
+	const firstKey = up.chatCalls()[0][1];
+	assert.equal(g.pool.state.sessionBindings.size, 0);
+	// 同一会话的下一次请求仍可轮换到另一把可用 key，而不是被失败的首次绑定锁死。
 	await g.request("POST", "/v1/responses", { model: "m-a" }, { "x-session-affinity": "sess-502" });
-	assert.equal(new Set(up.chatCalls().map((c) => c[1])).size, 1);
+	assert.equal(up.chatCalls().length, 2);
+	assert.notEqual(up.chatCalls()[1][1], firstKey);
+});
+
+test("session binding: successful first request binds; later bound failure does not rotate account", async (t) => {
+	const up = new FakeUpstream();
+	up.mode = "ok";
+	await up.start();
+	const g = await new GatewayHarness(up.port, [
+		{ name: "k1", value: "k1value" },
+		{ name: "k2", value: "k2value" },
+	], null, {
+		models: ["m-a"],
+		max_attempts: 2,
+		upstreams: [{
+			name: "p", url: "http://127.0.0.1:" + up.port, key_info: false,
+			models: ["m-a"], key_binding: "session",
+		}],
+	}).start();
+	t.after(async () => { await g.stop(); await up.stop(); });
+	const first = await g.request("POST", "/v1/responses", { model: "m-a" }, { "x-session-affinity": "sess-bound" });
+	assert.equal(first.status, 200);
+	const boundKey = up.chatCalls()[0][1];
+	assert.equal(g.pool.state.sessionBindings.size, 1);
+	up.mode = "status_502";
+	const failed = await g.request("POST", "/v1/responses", { model: "m-a" }, { "x-session-affinity": "sess-bound" });
+	assert.equal(failed.status, 502);
+	assert.equal(up.chatCalls().length, 3);
+	assert.deepEqual(up.chatCalls().slice(1).map((c) => c[1]), [boundKey, boundKey]);
+});
+
+test("session binding: unbound first request hitting daily free quota rotates and binds only the successful key", async (t) => {
+	const up = new FakeUpstream();
+	up.mode = "daily_free_quota_once";
+	await up.start();
+	const g = await new GatewayHarness(up.port, [
+		{ name: "k1", value: "k1value", max_parallel: 1 },
+		{ name: "k2", value: "k2value", max_parallel: 32 },
+	], null, {
+		models: ["m-a"],
+		max_attempts: 2,
+		upstreams: [{
+			name: "p", url: "http://127.0.0.1:" + up.port, key_info: false,
+			models: ["m-a"], key_binding: "session", concurrency_only_limit: 32,
+		}],
+	}).start();
+	t.after(async () => { await g.stop(); await up.stop(); });
+	const r = await g.request("POST", "/v1/responses", { model: "m-a" }, { "x-session-affinity": "sess-quota" });
+	assert.equal(r.status, 200);
+	const calls = up.chatCalls();
+	assert.equal(calls.length, 2);
+	assert.notEqual(calls[0][1], calls[1][1]);
+	const keysByName = new Map([...g.pool.keys.values()].map((k) => [k.value, k]));
+	const failed = keysByName.get(calls[0][1]);
+	assert.ok(failed.exhaustedUntil > Date.now(), "quota key must be exhausted until reset");
+	assert.equal(failed.lastStatus, "exhausted");
+	assert.equal(g.pool.state.sessionBindings.size, 1);
+	const binding = [...g.pool.state.sessionBindings.values()][0];
+	assert.equal(binding.session, "sess-quota");
+	assert.equal(binding.key, keysByName.get(calls[1][1]).name);
+});
+
+test("per-key max_parallel config survives concurrency-only mode and guides new session placement", async (t) => {
+	const up = new FakeUpstream();
+	up.mode = "ok";
+	await up.start();
+	const g = await new GatewayHarness(up.port, [
+		{ name: "small", value: "small-value", max_parallel: 1 },
+		{ name: "big", value: "big-value", max_parallel: 32 },
+	], null, {
+		models: ["m-a"],
+		upstreams: [{
+			name: "p", url: "http://127.0.0.1:" + up.port, key_info: false,
+			models: ["m-a"], key_binding: "session", concurrency_only_limit: 32,
+		}],
+	}).start();
+	t.after(async () => { await g.stop(); await up.stop(); });
+	assert.equal(g.pool.keys.get("small").maxParallel, 1);
+	assert.equal(g.pool.keys.get("big").maxParallel, 32);
+	// 已有 5 个小 key 绑定 vs 20 个大 key 绑定：按 绑定数/并发上限，新会话仍应落到大 key。
+	for (let i = 0; i < 5; i++) g.pool.state.sessionBindings.set(`p\0old-small-${i}`, {
+		upstream: "p", session: `old-small-${i}`, key: "small", at: Date.now(),
+	});
+	for (let i = 0; i < 20; i++) g.pool.state.sessionBindings.set(`p\0old-big-${i}`, {
+		upstream: "p", session: `old-big-${i}`, key: "big", at: Date.now(),
+	});
+	assert.equal((await g.request("POST", "/v1/responses", { model: "m-a" }, { "x-session-affinity": "fresh" })).status, 200);
+	assert.equal(up.chatCalls().at(-1)[1], "big-value");
+	// 小 key 在并发上限（1）时，新会话不会选中它。
+	g.pool.keys.get("small").inflight = 1;
+	assert.equal((await g.request("POST", "/v1/responses", { model: "m-a" }, { "x-session-affinity": "fresh-2" })).status, 200);
+	assert.equal(up.chatCalls().at(-1)[1], "big-value");
+});
+
+test("max_parallel config validation accepts positive integers and rejects invalid values", () => {
+	const base = () => ({
+		upstreams: [{ name: "p", url: "http://p.test", models: ["m1"], key_info: false }],
+		keys: [{ name: "k1", value: "v1", upstream: "p", max_parallel: 2 }],
+	});
+	assert.doesNotThrow(() => validateConfigObject(base()));
+	for (const bad of [0, -1, 1.5, "2", true]) {
+		const cfg = base();
+		cfg.keys[0].max_parallel = bad;
+		assert.throws(() => validateConfigObject(cfg), /max_parallel/);
+	}
 });
 
 test("session binding persists across gateway restart for the same Pi session", async (t) => {

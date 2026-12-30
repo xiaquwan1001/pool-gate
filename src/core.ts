@@ -77,6 +77,8 @@ export interface KeyState {
 	h24: Bucket;
 	rpmLimit: number | null;
 	maxParallel: number | null;
+	/** 配置显式声明的单 key 并发上限；存在时覆盖 /key/info，并在仅并发模式保留。 */
+	configuredMaxParallel?: number | null;
 	cooldownUntil: number;
 	exhaustedUntil: number;
 	failCount: number;
@@ -112,7 +114,7 @@ export interface PoolConfig {
 }
 
 export const BUDGET_RE =
-	/budget_exceeded|ExceededBudget|Budget has been exceeded|over budget|pool out of budget|Spend=.*Limit|Current cost.*Max budget|超过预算|额度/i;
+	/budget_exceeded|ExceededBudget|Budget has been exceeded|over budget|pool out of budget|Spend=.*Limit|Current cost.*Max budget|daily (?:free )?quota|used (?:your )?(?:daily|free|monthly)[^.]{0,24}quota|free quota (?:exhausted|exceeded|limit|used)|quota (?:exceeded|exhausted|limit reached)|insufficient[_ ]quota|超过预算|额度/i;
 export const RPM_RE = /per-key rate limit|rate limit exceeded|too many requests|\brpm\b/i;
 export const CONTEXT_TOO_LARGE_RE =
 	/context[ _-]?(?:window|length|too large|limit exceeded)|context_length_exceeded|maximum context|prompt is too long|input token count.*exceed|reduce the length of the messages|上下文.*(?:过长|超限)|超过.*上下文/i;
@@ -852,7 +854,12 @@ export function computeSignal(
 // Key 状态构造与转移（纯操作：给定对象直接更新，测试可克隆后验证）
 // ---------------------------------------------------------------------------
 
-export function makeKeyState(name: string, value: string, disabled = false): KeyState {
+export function makeKeyState(
+	name: string,
+	value: string,
+	disabled = false,
+	configuredMaxParallel: number | null = null,
+): KeyState {
 	return {
 		name,
 		value,
@@ -860,7 +867,8 @@ export function makeKeyState(name: string, value: string, disabled = false): Key
 		buckets: {},
 		h24: { limit: null, spend: null, reset: null, stale: false },
 		rpmLimit: null,
-		maxParallel: null,
+		maxParallel: configuredMaxParallel,
+		configuredMaxParallel,
 		cooldownUntil: 0,
 		exhaustedUntil: 0,
 		failCount: 0,
@@ -879,7 +887,7 @@ export function applyInfo(k: KeyState, norm: KeyInfo, nowMs: number): void {
 	// /key/info 只含分时桶时，不能覆盖同一天已确认的用户级拒绝。
 	if (!k.h24.userReported || (k.h24.reset ?? 0) <= nowMs || !norm.h24.derived) k.h24 = norm.h24;
 	k.rpmLimit = norm.rpm;
-	k.maxParallel = norm.parallel;
+	k.maxParallel = k.configuredMaxParallel != null ? k.configuredMaxParallel : norm.parallel;
 	k.infoError = "";
 	k.infoUpdated = nowMs;
 	if (k.lastStatus === "" || k.lastStatus === "unknown" || k.lastStatus === "error") {

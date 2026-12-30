@@ -50,7 +50,7 @@ const TOP_LEVEL_FIELDS = new Set([
 	"credentialGuard",
 	"audit",
 ]);
-const KEY_FIELDS = new Set(["name", "value", "upstream", "group"]);
+const KEY_FIELDS = new Set(["name", "value", "upstream", "group", "max_parallel"]);
 const UPSTREAM_FIELDS = new Set([
 	"name",
 	"url",
@@ -100,6 +100,10 @@ function validateKeyList(raw: unknown, field: string, source: string): void {
 	raw.forEach((item, idx) => {
 		if (!isPlainObject(item)) return;
 		rejectUnknownFields(item, KEY_FIELDS, `${field}[${idx}]`, source);
+		if (item.max_parallel !== undefined &&
+			(!Number.isSafeInteger(item.max_parallel) || item.max_parallel <= 0)) {
+			throw new Error(`config ${source}: ${field}[${idx}].max_parallel 必须是正整数`);
+		}
 	});
 }
 
@@ -221,6 +225,9 @@ function normalizeEntries(group: unknown): KeyEntry[] {
 		};
 		const upstream = (item as any).upstream ?? (item as any).group;
 		if (typeof upstream === "string" && upstream.trim()) entry.upstream = upstream.trim();
+		if (Number.isSafeInteger((item as any).max_parallel) && (item as any).max_parallel > 0) {
+			entry.max_parallel = (item as any).max_parallel;
+		}
 		out.push(entry);
 	}
 	return out;

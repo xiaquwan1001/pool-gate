@@ -45,6 +45,7 @@ export interface GatewayPool {
 	acquireKey(exclude?: Set<string>): KeyState | null;
 	acquireRoute(exclude?: Set<string>, opts?: RouteOptions): Route | null;
 	routeError?(model?: string, headers?: HeaderBag): { status: number; code: string; message: string } | null;
+	commitSessionBinding?(route: Route): void;
 	releaseKey(k: KeyState, success?: boolean): void;
 	noteFailure(
 		k: KeyState,
@@ -392,6 +393,7 @@ async function proxy(
 	const limit = Number(cfg.max_attempts);
 	const maxAttempts = Number.isSafeInteger(limit) ? Math.max(1, limit) : 6;
 	let pinned: Route | undefined;
+	let boundPinned = false;
 	let last: { status: number; headers: http.IncomingHttpHeaders; body: Buffer } | null = null;
 	let attempts = 0;
 	let retryAllowed = true;
@@ -476,7 +478,12 @@ async function proxy(
 		noteAttempt(res, attempts);
 		const { key: k, upstream } = route;
 		const requestBackoff = !!upstream.concurrency_only_limit;
-		if (requestBackoff || upstream.retry_policy === "same_key" || route.bound) pinned = route;
+		if (route.bound) {
+			pinned = route;
+			boundPinned = true;
+		} else if (requestBackoff || upstream.retry_policy === "same_key") {
+			pinned = route;
+		}
 		const markFailure = (reason: string) => {
 			if (!requestBackoff) pool.markUpstreamFailure(upstream, reason);
 		};
@@ -492,7 +499,13 @@ async function proxy(
 			settled = true;
 			await pool.noteFailure(k, kind, { body: text, retryAfter, upstream });
 			const log = `[pool-gate] upstream=${upstream.name} key=${k.name} ${detail} kind=${kind}`;
-			if (!pinned) {
+			// 尚未成功绑定的会话（含首个请求）遇到 key 级拒绝时仍换 key，不重放同一把坏 key。
+			const keyLevel = kind === "budget" || kind === "auth" || kind === "payment";
+			if (!pinned || (route.pendingSession && keyLevel && !boundPinned)) {
+				if (pinned) {
+					pinned = undefined;
+					boundPinned = false;
+				}
 				excluded.add(k.name);
 				console.log(`${log} action=rotate path=${path}`);
 				return;
@@ -552,7 +565,7 @@ async function proxy(
 			}
 			const result = await consumeResponse(upRes, {
 				...ctx, key: k, upstream, status, upstreamHeaders: upRes.headers, body,
-			}, cfg, sse, convertResponses, requestJson, options.transformResponse);
+			}, cfg, sse, convertResponses, requestJson, options.transformResponse, () => pool.commitSessionBinding?.(route));
 			if (clientGone || res.destroyed) {
 				release(false);
 				return;
@@ -598,6 +611,7 @@ async function proxy(
 			}
 			if (status < 500) pool.markUpstreamSuccess(upstream);
 			if (!httpError) {
+				pool.commitSessionBinding?.(route);
 				release(true);
 				if (sse) res.end();
 				else writeBufferedResponse(res, upRes, result.body!, convertResponses);
@@ -634,7 +648,8 @@ async function proxy(
 	const payload = pool.computeSignal(undefined, requestModel, req.headers);
 	const unavailableStates = ["quota_cooldown", "rpm_throttled", "upstream_blocked"];
 	const availableKeys = payload?.signal?.rpm?.available_keys;
-	if (last && !pinned && availableKeys === 0 && unavailableStates.includes(payload.state)) {
+	if (last && !pinned && availableKeys === 0 && unavailableStates.includes(payload.state) &&
+		last.status !== 401 && last.status !== 403 && last.status !== 402) {
 		last = null;
 	}
 	if (last) {
@@ -697,6 +712,7 @@ async function consumeResponse(
 	convert: boolean,
 	request: Record<string, any> | undefined,
 	hook?: TransformResponse,
+	commitSession?: () => void,
 ): Promise<ResponseResult> {
 	const { res } = ctx;
 	const httpError = upRes.status < 200 || upRes.status >= 300;
@@ -780,7 +796,10 @@ async function consumeResponse(
 				continue;
 			}
 			if (inspect.issue || inspect.interrupted) break;
-			if (!res.headersSent) res.writeHead(upRes.status, copyHeaders(upRes.headers, true));
+			if (!res.headersSent) {
+				commitSession?.();
+				res.writeHead(upRes.status, copyHeaders(upRes.headers, true));
+			}
 			if (!res.write(chunk)) {
 				clearTimeout(timer);
 				await waitForDrain(res);

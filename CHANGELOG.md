@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.1 — 2026-12-30
+
+- 会话 key 绑定改为**首次请求成功后**才落盘：失败的首次请求不再永久占用 key 绑定；未绑定会话首个请求遇到 `budget` / `auth` / `payment` 等 key 级拒绝时清除 `same_key` 固定并换 key 重试，成功后再绑定到实际成功的 key。已绑定的会话仍严格沿用原 key，不换号重放。
+- 失败分类把 `daily free quota` 等每日免费额度文案识别为 `budget`，将对应 key 标为 exhausted 到 CST 次日零点，不再误判为并发/RPM 瞬时限流而反复重试同一把失效 key。
+- 新增 `keys[].max_parallel` 单 key 并发上限（正整数，优先于 `/key/info`，仅在 `concurrency_only_limit` 模式保留）：达上限的 key 跳过新会话分配，绑定会话与组内请求通过队列等待槽位而不是打到上游吃 429；新会话按「已有绑定数 / `max_parallel`」分摊。
+
 ## 0.9.0 — 2026-12-30
 
 - 新增 `pool-gate reload`、`reload --rollback` 和 systemd `ExecReload`。兼容的数据面代码通过私有就绪检查后按 HTTP 请求切换，旧 SSE、排队及重试自然完成，共用并发、额度和会话绑定。旧版首次启用仍需维护重启；SIGHUP 只更新配置。
