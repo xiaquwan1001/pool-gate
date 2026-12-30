@@ -1,6 +1,6 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
+import { configPath } from "./paths.ts";
 
 import type { PoolConfig } from "./core.ts";
 import { KEYRING_PREFIX, keyringLookup, parseKeyringRef } from "./keyring.ts";
@@ -11,6 +11,7 @@ import {
 	type KeyEntry,
 } from "./upstreams.ts";
 
+export * from "./paths.ts";
 export { DEFAULT_UPSTREAM };
 export const CONFIG_VERSION = 1;
 export const DEFAULT_LISTEN = "127.0.0.1:4000";
@@ -20,34 +21,6 @@ export const DEFAULT_MODELS = [
 	"glm-5.3-flash",
 	"qwen3.8-flash-next",
 ];
-
-export function homeDir(): string {
-	return process.env.HOME || os.homedir();
-}
-
-export function configPath(env: NodeJS.ProcessEnv = process.env): string {
-	return env.POOL_SIGNAL_CONFIG || path.join(homeDir(), ".config", "pool-signal", "keys.json");
-}
-
-export function stateDir(env: NodeJS.ProcessEnv = process.env): string {
-	return env.POOL_SIGNAL_STATE_DIR || path.join(homeDir(), ".local", "state", "pool-signal");
-}
-
-export function signalPath(env: NodeJS.ProcessEnv = process.env): string {
-	return path.join(stateDir(env), "signal.json");
-}
-
-export function cachePath(env: NodeJS.ProcessEnv = process.env): string {
-	return env.POOL_SIGNAL_CACHE || path.join(homeDir(), ".cache", "pool-signal", "buckets.json");
-}
-
-export function sessionKeysPath(env: NodeJS.ProcessEnv = process.env): string {
-	return env.POOL_SIGNAL_SESSION_KEYS || path.join(stateDir(env), "session-keys.json");
-}
-
-export function pidPath(env: NodeJS.ProcessEnv = process.env): string {
-	return path.join(stateDir(env), "gateway.pid");
-}
 
 export function expandSecret(val: unknown): string {
 	if (typeof val === "string" && val.startsWith(KEYRING_PREFIX)) {

@@ -4,7 +4,7 @@
 
 1. **运行时尽可能小**：零运行时依赖、无构建步骤，源码就是 `.ts`，Node 内置擦类型直接跑；npm 包只含 `bin/`、`src/`、模板和文档。
 2. **调度逻辑可测可换**：所有决策（解析、选 key、失败分类、冷却/截止时间、信号聚合）都是纯函数，时间由 `nowMs` 注入，不读文件/网络/时钟。
-3. **IO 薄外壳**：只有 `pool.ts`（状态与刷新）、`server.ts`（HTTP 反代）、`config.ts`（配置与路径）、`upstream.ts`（上游请求）碰 IO。
+3. **IO 薄外壳**：状态与刷新、HTTP 反代、配置、上游请求和本机控制面与纯函数内核分离。
 4. **契约稳定**：`pool-signal/1` 是 pi 扩展等消费者的只读契约；命名与路径保持 `pool-signal` 兼容。
 
 ## 请求与会话隔离
@@ -27,11 +27,22 @@
 | `src/request-guard.ts` | 内置反代在占用前检查原始、转换后和出站请求；启用方式及可信计量见 [请求保护](../README.md#请求保护显式启用) |
 | `src/upstream-error.ts` / `src/response-stream.ts` | 提取上游协议错误，逐帧检查后再转换、缓冲或透传；已提交或出现工具输出后不再重放 |
 | `src/audit.ts` | 可选有界内存审计；finish/close 只结算一次，不持有正文 |
-| `src/cli.ts` | `serve` / `budget` / `keys` / `signal`、SIGHUP 热重载 |
-| `src/config.ts` | 路径（环境变量覆盖）、原子 JSON 写、`$ENV` 展开、严格配置 schema 校验（`version`/未知字段报错，旧 `keys.json` 无 version 自动兼容）、配置归一化（兼容旧 `upstream` 与 `upstreams[]`） |
+| `src/cli.ts` / `src/main.ts` | `serve` / `budget` / `keys` / `signal` / `reload`、SIGHUP 配置热重载 |
+| `src/listener.ts` / `src/control.ts` / `src/reload.ts` | 固定 HTTP 监听器、独立 Unix 控制客户端、候选加载与按请求切换 |
+| `src/generation.ts` | 可替换的数据面入口、共享状态 ABI 和运行配置兼容性检查 |
+| `src/config.ts` / `src/paths.ts` | 路径（环境变量覆盖）、原子 JSON 写、`$ENV` 展开、严格配置 schema 校验（`version`/未知字段报错，旧 `keys.json` 无 version 自动兼容）、配置归一化（兼容旧 `upstream` 与 `upstreams[]`） |
 | `src/upstream.ts` | 目标上游 URL/路径前缀解析与直连 `/key/info` 拉取（不走系统代理） |
 | `src/upstreams.ts` | 多上游配置归一化、`weight` 加权槽位、被动健康退避纯函数（状态容器在 `Pool`） |
 | `bin/` | npm bin 包装器 + TS 擦类型 loader（解决 node_modules 下 `.ts` 被 Node 拒绝的问题） |
+
+## 请求级蓝绿切换
+
+`serve` 在每次 HTTP request 事件读取一次活动处理器，不把代码代绑定到 TCP 连接。`createGatewayServer(pool, options)` 的编程接口仍使用固定处理器，不会自动开启控制套接字。
+
+1. 固定外壳按文件名与内容分别标识外壳和数据面。仅从启动时的安装根目录取快照，不接收调用者指定的路径。为每个新版本在私有临时目录导入整张静态模块图，避免只更新入口而命中旧子依赖缓存。导入后删除目录，所以数据面仅使用 `src/` 平铺的静态相对导入和 Node 内置模块，不能依赖延迟读源码、模块顶层副作用或动态导入。
+2. 候选在运行状态的独立副本上验证 ABI、已展开配置与归一化路由，私有探针只请求 `GET /healthz` 和 `GET /pool/status`。不发模型请求，不重新查 keyring 或取额度。提交前复查源快照和配置对象身份；检查期间配置发生切换或服务正在关闭时放弃候选。
+3. 在同一事件循环回合，用新代接手后台定时器，接入实时 `PoolState` 并替换处理器引用。**不把探针副本写回**，检查期间完成的释放、绑定和额度结算不会丢失。旧代不再启动周期任务，不调用会终止排队的 `stop()`。旧请求仍用自身代码和原始 key / upstream 对象结算，所有代共享同一组队列、槽位、会话索引、刷新与探测状态。配置 SIGHUP 独立生效，仍按配置对象身份隔离旧写入。
+4. 回滚只保留上一份已通过检查的模块，在当前状态上重新检查、切换，不恢复池快照。修改共享状态布局、队列/结算语义或跨代方法契约而不能双向兼容时，必须提升 `GENERATION_ABI` 并安排维护重启。部署与边界见[升级说明](systemd.md#代码升级与回滚)。
 
 ## 数据流
 

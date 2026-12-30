@@ -14,6 +14,7 @@ import type { UpstreamConfig } from "./upstreams.ts";
 import type { PoolConfig } from "./core.ts";
 import { guardRequest, inspectRequestPayload, isProtectedUpstream, safeGuardError, type GuardErrorCode, type RequestGuardOptions } from "./request-guard.ts";
 import { createAudit, noteAttempt, noteInput, noteTerminal, type AuditRecord } from "./audit.ts";
+import { createListener } from "./listener.ts";
 
 export interface GatewayServer {
 	server: http.Server;
@@ -146,8 +147,14 @@ export function createGatewayServer(
 	pool: GatewayPool,
 	options: GatewayServerOptions = {},
 ): GatewayServer {
+	const { handle, auditSnapshot } = createGatewayHandler(pool, options);
+	return createListener(handle, auditSnapshot);
+}
+
+/** CLI 可以按 HTTP 请求切换处理器，而不是按 TCP 连接或监听端口切换。 */
+export function createGatewayHandler(pool: GatewayPool, options: GatewayServerOptions = {}) {
 	const audit = createAudit(() => pool.cfg.audit);
-	const server = http.createServer((req, res) => {
+	const handle: http.RequestListener = (req, res) => {
 		handleRequest(pool, options, req, res, audit).catch(() => {
 			console.error("[pool-gate] request error");
 			if (!res.headersSent) {
@@ -156,41 +163,8 @@ export function createGatewayServer(
 				res.destroy();
 			}
 		});
-	});
-	server.keepAliveTimeout = 65_000;
-	return {
-		server,
-		auditSnapshot: audit.snapshot,
-		host: "",
-		port: 0,
-		close(graceMs = 1000) {
-			return new Promise<void>((resolve) => {
-				let settled = false;
-				let timer: NodeJS.Timeout | null = null;
-				const done = () => {
-					if (settled) return;
-					settled = true;
-					if (timer) clearTimeout(timer);
-					resolve();
-				};
-				try {
-					server.close(done);
-				} catch {
-					done();
-					return;
-				}
-				// 立即断开空闲 keep-alive 连接；仅给在途请求很短的收尾窗口，
-				// 超时后强制关闭剩余连接，避免重启时端口被旧进程长期占用（此前会挂 ~90s）。
-				server.closeIdleConnections?.();
-				const waitMs = Number.isFinite(graceMs) && graceMs >= 0 ? graceMs : 1000;
-				timer = setTimeout(() => {
-					server.closeAllConnections?.();
-					done();
-				}, waitMs);
-				timer.unref?.();
-			});
-		},
 	};
+	return { handle, auditSnapshot: audit.snapshot };
 }
 
 function makeContext(

@@ -3,7 +3,8 @@ import http from "node:http";
 import readline from "node:readline";
 
 import { DEFAULT_UPSTREAM, loadConfig, saveConfig, listenerAddr, configPath, pidPath, readJson, signalPath, stateDir } from "./config.ts";
-import { createGatewayServer } from "./server.ts";
+import { cmdReload } from "./control.ts";
+import { createLiveGateway } from "./reload.ts";
 import { Pool } from "./pool.ts";
 import type { UpstreamConfig } from "./upstreams.ts";
 import { SCHEMA, isoFromMs, parseIsoMs, budgetExhaustedUntil, type Bucket, type KeyState } from "./core.ts";
@@ -19,7 +20,7 @@ function parseArgs(argv: string[]): { cmd: string; rest: string[] } {
 	if (!argv.length) return { cmd: "budget", rest: [] };
 	const [head, ...rest] = argv;
 	if (head.startsWith("-")) return { cmd: "budget", rest: argv };
-	if (["serve", "budget", "keys", "signal"].includes(head)) return { cmd: head, rest };
+	if (["serve", "reload", "budget", "keys", "signal"].includes(head)) return { cmd: head, rest };
 	return { cmd: "budget", rest: argv };
 }
 
@@ -41,6 +42,7 @@ const USAGE = `用法：pool-gate [命令] [选项]
   budget [--json]              打表看每把 key 额度（默认命令，--json 输出结构化数据）
   serve [--host H] [--port P]
                                启动网关（默认 127.0.0.1:4000）
+  reload [--rollback]          检查并切换已安装的数据面代码，或切回上一代；不重读配置
   keys list | add <name> [--upstream <组名>] [--plaintext] | enable <name> | disable <name> | rm <name>
                                管理 key；add 交互/stdin 读入 key，优先存 keyring（config 只写引用）
   signal [--json]              输出 pool-signal/1 契约信号
@@ -94,8 +96,8 @@ async function cmdServe(args: string[]): Promise<number> {
 	const p = flagValue(args, "--port");
 	if (p != null) port = Number(p);
 
-	const pool = new Pool(cfg);
-	const gateway = createGatewayServer(pool);
+	const live = createLiveGateway(new Pool(cfg));
+	const { gateway } = live;
 	const listenError = await new Promise<NodeJS.ErrnoException | null>((resolve) => {
 		gateway.server.once("error", (e) => resolve(e as NodeJS.ErrnoException));
 		gateway.server.listen(port, host, () => {
@@ -115,6 +117,13 @@ async function cmdServe(args: string[]): Promise<number> {
 	const addr = gateway.server.address();
 	const boundPort = typeof addr === "object" && addr ? addr.port : port;
 	const boundHost = typeof addr === "object" && addr ? addr.address : host;
+	restoreRecentSignal(live.pool);
+	live.pool.startBackground();
+	try {
+		await live.listenControl();
+	} catch {
+		console.error("[pool-gate] code reload unavailable; check installation and private control directory");
+	}
 	try {
 		fs.mkdirSync(stateDir(), { recursive: true });
 		fs.writeFileSync(pidPath(), `${JSON.stringify({ pid: process.pid, listen: `${boundHost}:${boundPort}` }, null, 2)}\n`, {
@@ -123,12 +132,10 @@ async function cmdServe(args: string[]): Promise<number> {
 	} catch {
 		/* pid 文件失败不影响服务 */
 	}
-	restoreRecentSignal(pool);
-	pool.startBackground();
 
 	const shutdown = (sig: string) => {
 		console.log(`[pool-gate] signal ${sig}, shutting down`);
-		pool.stop();
+		live.stop();
 		const rawGrace = Number(process.env.POOL_SIGNAL_SHUTDOWN_GRACE_MS ?? 300);
 		const graceMs = Number.isFinite(rawGrace) && rawGrace >= 0 ? rawGrace : 300;
 		let exited = false;
@@ -153,6 +160,7 @@ async function cmdServe(args: string[]): Promise<number> {
 	process.on("SIGHUP", () => {
 		console.log("[pool-gate] SIGHUP reload config (granular)");
 		try {
+			const pool = live.pool;
 			const diff = pool.reload();
 			const touched = [
 				...diff.addedUpstreams.map((n) => `+up:${n}`),
@@ -176,11 +184,11 @@ async function cmdServe(args: string[]): Promise<number> {
 	});
 
 	const upstreamDesc =
-		pool.upstreams.length <= 1
-			? pool.upstreams[0]?.url || cfg.upstream
-			: pool.upstreams.map((u) => `${u.name}(${u.weight ?? 1})`).join(",");
+		live.pool.upstreams.length <= 1
+			? live.pool.upstreams[0]?.url || cfg.upstream
+			: live.pool.upstreams.map((u) => `${u.name}(${u.weight ?? 1})`).join(",");
 	console.log(
-		`[pool-gate] listening on ${boundHost}:${boundPort} upstreams=${upstreamDesc} keys=${pool.enabledCount()}`,
+		`[pool-gate] listening on ${boundHost}:${boundPort} upstreams=${upstreamDesc} keys=${live.pool.enabledCount()}`,
 	);
 	// 保持进程存活直到收到信号
 	await new Promise<void>(() => {});
@@ -618,6 +626,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
 	if (argv.includes("-h") || argv.includes("--help")) return printHelp();
 	const { cmd, rest } = parseArgs(argv);
 	if (cmd === "serve") return cmdServe(rest);
+	if (cmd === "reload") return cmdReload(rest);
 	if (cmd === "budget") return cmdBudget(rest);
 	if (cmd === "keys") return cmdKeys(rest);
 	if (cmd === "signal") return cmdSignal(rest);

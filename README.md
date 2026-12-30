@@ -48,6 +48,8 @@ curl http://127.0.0.1:4000/v1/chat/completions \
 ```bash
 pool-gate                    # 默认同 budget（看额度表）
 pool-gate serve [--host H] [--port P]
+pool-gate reload             # 检查已安装的数据面代码，成功后只切换新请求
+pool-gate reload --rollback  # 切回本进程上一次成功切换前的代码，不改配置和磁盘文件
 pool-gate budget [--json]    # 打表看每把 key 额度（--json 输出结构化数据）
 pool-gate keys list|add <name> [--upstream <组名>] [--plaintext]|enable <name>|disable <name>|rm <name>
 pool-gate signal [--json]    # 输出 pool-signal/1 契约信号
@@ -57,6 +59,16 @@ pool-gate -h | --help        # 显示帮助
 兼容别名：npm 同时安装 `pool-signal` bin（pi-pool-signal 扩展仍调用它）；配置/状态路径与契约 schema 保持 `pool-signal` 旧名。
 
 `pool-gate keys add <name>` 不再从命令行接收 key 值（避免进 shell 历史）：TTY 下无回显提示输入，或用 stdin 管道传入（`printf '%s' "$KEY" | pool-gate keys add k1`）。默认先把 key 写入系统 keyring（`secret-tool` / libsecret，service 可用 `POOL_GATE_KEYRING_SERVICE` 覆盖），配置文件只保存引用 `"value": "keyring:pool-gate/<name>"`；keyring 不可用时才回退明文写入 0600 配置文件并提示。加 `--plaintext` 可强制明文；`keys rm` 会同时清除 keyring 条目。旧配置里明文 key 和 `$ENV` 引用继续兼容，重新 `keys add <name>` 即可迁移到 keyring。
+
+## 代码热重载（请求级蓝绿）
+
+**首次从旧版升级需要一次维护重启。** 旧进程的 SIGHUP 只读配置，无法把新代码装进内存。先暂停新请求、等旧流和重试完成，再启动带此功能的版本；不要用重启代替日常热切换。
+
+之后，在服务使用的**同一安装目录**完成可信更新，再运行 `pool-gate reload`（或使用[新版 systemd 模板](docs/systemd.md#代码升级与回滚)的 `systemctl --user reload`）。不会监听文件改动。候选通过兼容性、`/healthz` 和 `/pool/status` 检查才接新请求。PID、端口和 keep-alive 连接不变；已进入的 SSE、排队和重试沿用原代码，不因切换重放。新旧代共用额度、会话绑定和并发槽位，Pirten 合计仍是 32，不是每代 32。
+
+- `unchanged` 表示代码相同；`rejected` 表示拒绝切换，旧代继续服务。只支持兼容的数据面更新，CLI、监听器、加载器或共享状态契约变化需要维护重启。
+- `pool-gate reload --rollback` 只回退上一代代码一次。配置、额度和会话状态不倒退；磁盘上的包仍需另行修正，否则下次启动会读到它。`SIGHUP` 仍只重读配置。
+- 控制入口是同用户私有 Unix 套接字，不在代理端口提供管理接口。这是进程内切换，不隔离恶意代码、同步阻塞或进程崩溃。操作限制见[部署说明](docs/systemd.md#代码升级与回滚)。
 
 ## 配置
 
@@ -134,6 +146,7 @@ pool-gate -h | --help        # 显示帮助
 | 12h 桶缓存 | `~/.cache/pool-signal/buckets.json` | `POOL_SIGNAL_CACHE` |
 | 会话→key 绑定 | `~/.local/state/pool-signal/session-keys.json` | `POOL_SIGNAL_SESSION_KEYS` |
 | pid | `~/.local/state/pool-signal/gateway.pid` | `POOL_SIGNAL_STATE_DIR` |
+| 代码控制套接字 | `~/.local/state/pool-signal/reload/<pid>.sock` | `POOL_SIGNAL_STATE_DIR` |
 | 监听地址覆盖 | 配置内 `listen` | `POOL_SIGNAL_LISTEN` |
 | 关闭时在途连接宽限 | 300ms | `POOL_SIGNAL_SHUTDOWN_GRACE_MS` |
 

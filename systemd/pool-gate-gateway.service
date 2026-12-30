@@ -3,7 +3,7 @@
 #   @NODE@  `command -v node` 的绝对路径（官方 Node >= 22.19，内置 TypeScript 擦类型支持）
 #   @BIN@   `command -v pool-gate` 的绝对路径（npm 全局 bin 包装器）
 #
-# 旧部署若沿用 pool-signal-gateway.service 这个 unit 名，保持原名即可，只替换 ExecStart。
+# 旧部署若沿用 pool-signal-gateway.service 这个 unit 名，保持原名即可，替换 ExecStart 并添加 ExecReload。
 [Unit]
 Description=Local model pool gateway (pool-gate)
 After=network-online.target
@@ -12,6 +12,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=@NODE@ @BIN@ serve
+ExecReload=@NODE@ @BIN@ reload
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=5

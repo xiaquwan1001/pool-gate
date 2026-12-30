@@ -149,42 +149,85 @@ function supportsModel(u: UpstreamConfig, model?: string): boolean {
 	return !model || !u.models?.length || u.models.includes(model);
 }
 
-export class Pool {
+// 代码热切换的共享状态。改变布局或结算规则不再兼容时必须提升 generation.ts 的 ABI。
+// 这里只放数据；策略、请求处理器和后台定时器属于各自代码代。
+class PoolState {
 	cfg: PoolConfig;
 	upstreams: UpstreamConfig[] = [];
 	upstreamHealth = new Map<string, UpstreamHealth>();
 	keys = new Map<string, KeyState>();
 	lastRefresh = 0;
+	keyGroup = new Map<string, string>();
+	// 替换或移除 key 后，旧请求仍占用该组容量直到结算。
+	activeKeys = new Map<KeyState, string>();
+	waiters = new Map<string, Set<() => void>>();
+	sessionBindings = new Map<string, SessionBinding>();
+	rrCounter = 0;
+	cache: Record<string, Record<string, number>>;
+	lastProbe = new Map<string, number>();
+	probing = new WeakSet<UpstreamConfig>();
+	refreshPromise: Promise<void> | null = null;
+	stopped = false;
+
+	constructor(cfg: PoolConfig) {
+		this.cfg = cfg;
+		this.cache = readJson(cachePath(), {});
+	}
+}
+
+export class Pool {
+	private state: PoolState;
 	readonly policy: SchedulerPolicy;
-	private keyGroup = new Map<string, string>();
-	// 保留占槽时的组名：即使热重载替换或移除 key，旧请求仍占用该组容量直到结算。
-	private activeKeys = new Map<KeyState, string>();
-	private waiters = new Map<string, Set<() => void>>();
-	private sessionBindings = new Map<string, SessionBinding>();
-	private rrCounter = 0;
-	private cache: Record<string, Record<string, number>>;
 	private fetchImpl: FetchKeyInfo;
 	private probeImpl: ProbeUpstream;
-	private lastProbe = new Map<string, number>();
-	/** 按上游对象身份记账：热重载换掉的旧对象不会清掉新上游的在途探测标记。 */
-	private probing = new WeakSet<UpstreamConfig>();
 	private now: () => number;
-	private refreshPromise: Promise<void> | null = null;
 	private timer: NodeJS.Timeout | null = null;
 	private healthTimer: NodeJS.Timeout | null = null;
-	private stopped = false;
 
-	constructor(cfg: PoolConfig, opts: PoolOptions = {}) {
-		this.cfg = cfg;
+	get cfg() { return this.state.cfg; }
+	set cfg(value: PoolConfig) { this.state.cfg = value; }
+	get upstreams() { return this.state.upstreams; }
+	set upstreams(value: UpstreamConfig[]) { this.state.upstreams = value; }
+	get upstreamHealth() { return this.state.upstreamHealth; }
+	set upstreamHealth(value: Map<string, UpstreamHealth>) { this.state.upstreamHealth = value; }
+	get keys() { return this.state.keys; }
+	set keys(value: Map<string, KeyState>) { this.state.keys = value; }
+	get lastRefresh() { return this.state.lastRefresh; }
+	set lastRefresh(value: number) { this.state.lastRefresh = value; }
+	private get lastProbe() { return this.state.lastProbe; }
+
+	constructor(cfg: PoolConfig, opts: PoolOptions = {}, previous?: Pool) {
+		this.state = previous?.state ?? new PoolState(cfg);
 		this.policy = resolvePolicy(opts.policy);
 		this.fetchImpl = opts.fetchKeyInfo ?? fetchKeyInfo;
 		this.probeImpl =
 			opts.probeUpstream ??
 			((u, timeoutMs) => probeUpstreamHealth(u.url, timeoutMs / 1000));
 		this.now = opts.now ?? (() => Date.now());
-		this.cache = readJson(cachePath(), {});
-		this.sessionBindings = this.loadSessionBindings();
-		this.applyConfig(cfg);
+		if (!previous) {
+			this.state.sessionBindings = this.loadSessionBindings();
+			this.applyConfig(cfg);
+		}
+	}
+
+	/** 候选初始化和只读探针不接触实时对象。提交时换引用，绝不把过时的副本写回。 */
+	stageGeneration<T extends { pool: Pool }>(factory: (preview: Pool) => T) {
+		const preview = new Pool(this.cfg, {}, this);
+		// 探针不需要唤醒回调、后台任务、会话索引或历史缓存。
+		preview.state = {
+			...structuredClone({
+				...this.state,
+				waiters: new Map(),
+				probing: undefined,
+				refreshPromise: null,
+				sessionBindings: new Map(),
+				cache: {},
+			}),
+			probing: new WeakSet(),
+		};
+		const next = factory(preview);
+		if (next.pool === preview || next.pool.state !== preview.state) throw new Error("incompatible_pool");
+		return { next, attach: () => { next.pool.state = this.state; } };
 	}
 
 	private sessionKey(upstream: string, session: string): string {
@@ -210,7 +253,7 @@ export class Pool {
 	}
 
 	private saveSessionBindings(): void {
-		const bindings = [...this.sessionBindings.values()]
+		const bindings = [...this.state.sessionBindings.values()]
 			.sort((a, b) => a.at - b.at)
 			.slice(-5000);
 		try {
@@ -222,8 +265,8 @@ export class Pool {
 
 	private recordSessionBinding(upstream: UpstreamConfig, session: string, keyName: string): void {
 		const key = this.sessionKey(upstream.name, session);
-		if (this.sessionBindings.has(key)) return;
-		this.sessionBindings.set(key, { upstream: upstream.name, session, key: keyName, at: this.now() });
+		if (this.state.sessionBindings.has(key)) return;
+		this.state.sessionBindings.set(key, { upstream: upstream.name, session, key: keyName, at: this.now() });
 		this.saveSessionBindings();
 	}
 
@@ -235,7 +278,7 @@ export class Pool {
 			if (upstream.key_binding !== "session" || !supportsModel(upstream, model)) continue;
 			const session = sessionIdFor(upstream, headers);
 			if (!session) continue;
-			const binding = this.sessionBindings.get(this.sessionKey(upstream.name, session));
+			const binding = this.state.sessionBindings.get(this.sessionKey(upstream.name, session));
 			if (binding) return { upstream, binding };
 		}
 		return undefined;
@@ -248,14 +291,14 @@ export class Pool {
 	): KeyState | null {
 		const candidates: KeyState[] = [];
 		for (const k of this.keys.values()) {
-			if (this.keyGroup.get(k.name) !== upstream.name) continue;
+			if (this.state.keyGroup.get(k.name) !== upstream.name) continue;
 			if (exclude.has(k.name)) continue;
 			if (this.policy.blockReason(k, nowMs) !== null) continue;
 			candidates.push(k);
 		}
 		if (!candidates.length) return null;
 		const load = new Map<string, number>();
-		for (const b of this.sessionBindings.values()) {
+		for (const b of this.state.sessionBindings.values()) {
 			if (b.upstream === upstream.name) load.set(b.key, (load.get(b.key) ?? 0) + 1);
 		}
 		candidates.sort((a, b) => (load.get(a.name) ?? 0) - (load.get(b.name) ?? 0));
@@ -269,7 +312,7 @@ export class Pool {
 		exclude: Set<string>,
 	): KeyState | null {
 		const key = this.keys.get(keyName);
-		if (!key || this.keyGroup.get(key.name) !== upstream.name) return null;
+		if (!key || this.state.keyGroup.get(key.name) !== upstream.name) return null;
 		if (exclude.has(key.name) || this.policy.blockReason(key, nowMs) !== null) return null;
 		return key;
 	}
@@ -335,10 +378,10 @@ export class Pool {
 		this.cfg = nextCfg;
 		this.upstreams = nextUpstreams;
 		this.upstreamHealth = nextHealth;
-		if (topologyChanged) this.rrCounter = 0;
+		if (topologyChanged) this.state.rrCounter = 0;
 
 		const oldKeys = this.keys;
-		const oldGroups = this.keyGroup;
+		const oldGroups = this.state.keyGroup;
 		const newKeys = new Map<string, KeyState>();
 		const newGroups = new Map<string, string>();
 		const addedKeys = new Set<string>();
@@ -401,7 +444,7 @@ export class Pool {
 			if (!newKeys.has(name)) removedKeys.push(name);
 		}
 		this.keys = newKeys;
-		this.keyGroup = newGroups;
+		this.state.keyGroup = newGroups;
 		for (const key of newKeys.values()) {
 			if (!this.upstreamForKey(key).concurrency_only_limit) continue;
 			key.rpmLimit = key.maxParallel = null;
@@ -413,7 +456,7 @@ export class Pool {
 			}
 		}
 		// 限额、模型、绑定和凭据可能已变化。重新选路时会复查原路由代际。
-		for (const queue of this.waiters.values()) for (const wake of queue) wake();
+		for (const queue of this.state.waiters.values()) for (const wake of queue) wake();
 		return {
 			addedUpstreams,
 			changedUpstreams,
@@ -458,7 +501,7 @@ export class Pool {
 
 	upstreamForKey(k: KeyState | string): UpstreamConfig {
 		const name = typeof k === "string" ? k : k.name;
-		return this.upstreamByName(this.keyGroup.get(name));
+		return this.upstreamByName(this.state.keyGroup.get(name));
 	}
 
 	async refreshKey(k: KeyState, timeout = 8): Promise<KeyInfoResult> {
@@ -472,8 +515,8 @@ export class Pool {
 		const now = this.now();
 		if (res.ok && res.info) {
 			try {
-				const norm = normalizeInfo(res.info, k.name, this.cache, now);
-				this.cache = norm.cacheEntry;
+				const norm = normalizeInfo(res.info, k.name, this.state.cache, now);
+				this.state.cache = norm.cacheEntry;
 				if (this.upstreamForKey(k).concurrency_only_limit) norm.rpm = norm.parallel = null;
 				applyInfo(k, norm, now);
 				this.saveCache();
@@ -489,28 +532,28 @@ export class Pool {
 
 	private saveCache(): void {
 		try {
-			writeJsonAtomic(cachePath(), this.cache, 0o644);
+			writeJsonAtomic(cachePath(), this.state.cache, 0o644);
 		} catch {
 			/* 缓存写失败不影响调度 */
 		}
 	}
 
 	async refreshAll(timeout = 8): Promise<void> {
-		if (this.refreshPromise) return this.refreshPromise;
+		if (this.state.refreshPromise) return this.state.refreshPromise;
 		const states = [...this.keys.values()];
 		if (!states.length) return;
-		this.refreshPromise = (async () => {
+		this.state.refreshPromise = (async () => {
 			await Promise.all(states.map((k) => this.refreshKey(k, timeout)));
 			this.lastRefresh = this.now();
 		})().finally(() => {
-			this.refreshPromise = null;
+			this.state.refreshPromise = null;
 		});
-		return this.refreshPromise;
+		return this.state.refreshPromise;
 	}
 
 	private groupInflight(name: string): number {
 		let active = 0;
-		for (const [key, group] of this.activeKeys) {
+		for (const [key, group] of this.state.activeKeys) {
 			if (group === name) active += key.inflight;
 		}
 		return active;
@@ -522,18 +565,18 @@ export class Pool {
 
 	private waitForSlot(upstream: UpstreamConfig, model: string | undefined, signal: AbortSignal): Promise<boolean> {
 		const group = upstream.name;
-		const queue = this.waiters.get(group) ?? new Set<() => void>();
+		const queue = this.state.waiters.get(group) ?? new Set<() => void>();
 		// 每个等待者持有请求体，不能无限累积。
-		if (this.stopped || signal.aborted || queue.size >= MAX_QUEUED_PER_GROUP) return Promise.resolve(false);
-		this.waiters.set(group, queue);
+		if (this.state.stopped || signal.aborted || queue.size >= MAX_QUEUED_PER_GROUP) return Promise.resolve(false);
+		this.state.waiters.set(group, queue);
 		return new Promise(resolve => {
 			const wake = () => {
 				queue.delete(wake);
-				if (!queue.size) this.waiters.delete(group);
+				if (!queue.size) this.state.waiters.delete(group);
 				signal.removeEventListener("abort", wake);
 				// 排队期间可以调并发数，但不能因端点或会话路由被移除而转发到其他组。
 				const current = this.upstreams.find(u => u.name === group);
-				resolve(!this.stopped && !signal.aborted && current?.url === upstream.url &&
+				resolve(!this.state.stopped && !signal.aborted && current?.url === upstream.url &&
 					current.key_binding === upstream.key_binding && current.session_header === upstream.session_header &&
 					supportsModel(current, model));
 			};
@@ -543,15 +586,15 @@ export class Pool {
 	}
 
 	private wakeNext(group: string): void {
-		const queue = this.waiters.get(group);
-		if (!queue?.size || this.stopped || this.atCapacity(this.upstreamByName(group))) return;
+		const queue = this.state.waiters.get(group);
+		if (!queue?.size || this.state.stopped || this.atCapacity(this.upstreamByName(group))) return;
 		queue.values().next().value!();
 		// 先让队首同步重选并占槽。若已取消或预检拒绝，空位继续交给下一个。
 		if (queue.size) queueMicrotask(() => this.wakeNext(group));
 	}
 
 	private takeKey(k: KeyState, now: number, upstream: UpstreamConfig): KeyState {
-		this.activeKeys.set(k, upstream.name);
+		this.state.activeKeys.set(k, upstream.name);
 		k.inflight += 1;
 		if (!upstream.concurrency_only_limit) k.rpmTimes = trimRpmTimes([...k.rpmTimes, now], now);
 		k.lastUsed = now;
@@ -573,7 +616,7 @@ export class Pool {
 	): KeyState | null {
 		const candidates: KeyState[] = [];
 		for (const k of this.keys.values()) {
-			if (this.keyGroup.get(k.name) === upstream.name) candidates.push(k);
+			if (this.state.keyGroup.get(k.name) === upstream.name) candidates.push(k);
 		}
 		return this.policy.pickKey(candidates, nowMs, exclude);
 	}
@@ -626,7 +669,7 @@ export class Pool {
 				opts.onPinnedBlocked?.({ reason: "upstream_changed" });
 				return null;
 			}
-			if (this.keys.get(key.name) !== key || this.keyGroup.get(key.name) !== upstream.name) {
+			if (this.keys.get(key.name) !== key || this.state.keyGroup.get(key.name) !== upstream.name) {
 				opts.onPinnedBlocked?.({ reason: "key_changed" });
 				return null;
 			}
@@ -659,7 +702,7 @@ export class Pool {
 				if (session) this.recordSessionBinding(upstream, session, key.name);
 				return { ...route, bound: true };
 			}
-			if (wasHealthy) this.rrCounter++;
+			if (wasHealthy) this.state.rrCounter++;
 			return route;
 		};
 		const healthy: UpstreamConfig[] = [];
@@ -671,7 +714,7 @@ export class Pool {
 		}
 		if (healthy.length) {
 			const slots = weightedSlots(healthy);
-			const start = this.rrCounter % slots.length;
+			const start = this.state.rrCounter % slots.length;
 			const seen = new Set<string>();
 			for (let i = 0; i < slots.length; i++) {
 				const u = slots[(start + i) % slots.length];
@@ -745,9 +788,9 @@ export class Pool {
 	}
 
 	private finishAttempt(k: KeyState): void {
-		const group = this.activeKeys.get(k);
+		const group = this.state.activeKeys.get(k);
 		k.inflight = Math.max(0, k.inflight - 1);
-		if (!k.inflight) this.activeKeys.delete(k);
+		if (!k.inflight) this.state.activeKeys.delete(k);
 		if (group) this.wakeNext(group);
 		this.writeSignal();
 	}
@@ -811,7 +854,7 @@ export class Pool {
 		const existing = this.existingSessionBinding(model, headers);
 		if (existing) {
 			const key = this.keys.get(existing.binding.key);
-			return key && this.keyGroup.get(key.name) === existing.upstream.name ? [key] : [];
+			return key && this.state.keyGroup.get(key.name) === existing.upstream.name ? [key] : [];
 		}
 		const out: KeyState[] = [];
 		const seen = new Set<string>();
@@ -819,7 +862,7 @@ export class Pool {
 			if (!supportsModel(u, model)) continue;
 			if (u.key_binding === "session" && !sessionIdFor(u, headers)) continue;
 			for (const k of this.keys.values()) {
-				if (this.keyGroup.get(k.name) === u.name && !seen.has(k.name)) {
+				if (this.state.keyGroup.get(k.name) === u.name && !seen.has(k.name)) {
 					seen.add(k.name);
 					out.push(k);
 				}
@@ -839,9 +882,9 @@ export class Pool {
 			upstreams: this.upstreams.filter((u) => supportsModel(u, model) &&
 				(!existing || u.name === existing.upstream.name)),
 			upstreamHealth: this.upstreamHealth,
-			keyGroups: this.keyGroup,
+			keyGroups: this.state.keyGroup,
 			concurrency: new Map(this.upstreams.filter(u => u.concurrency_only_limit).map(u => [u.name, {
-				inflight: this.groupInflight(u.name), queued: this.waiters.get(u.name)?.size ?? 0,
+				inflight: this.groupInflight(u.name), queued: this.state.waiters.get(u.name)?.size ?? 0,
 			}])),
 		});
 	}
@@ -863,11 +906,11 @@ export class Pool {
 		for (const u of this.upstreams) {
 			const hc = u.health_check;
 			if (!hc) continue;
-			if (this.probing.has(u)) continue;
+			if (this.state.probing.has(u)) continue;
 			const last = this.lastProbe.get(u.name);
 			if (last !== undefined && now - last < hc.interval_s * 1000) continue;
 			this.lastProbe.set(u.name, now);
-			this.probing.add(u);
+			this.state.probing.add(u);
 			jobs.push(
 				Promise.resolve()
 					.then(() => this.probeImpl(u, hc.timeout_s * 1000))
@@ -878,16 +921,16 @@ export class Pool {
 						},
 						(e) => this.markUpstreamFailure(u, String(e?.message || e)),
 					)
-					.finally(() => this.probing.delete(u)),
+					.finally(() => this.state.probing.delete(u)),
 			);
 		}
 		if (jobs.length) await Promise.all(jobs);
 	}
 
-	startBackground(): NodeJS.Timeout {
-		void this.refreshAll().then(() => this.writeSignal());
+	startBackground(refresh = true): NodeJS.Timeout {
+		if (refresh) void this.refreshAll().then(() => this.writeSignal());
 		this.timer = setInterval(() => {
-			if (this.stopped) return;
+			if (this.state.stopped) return;
 			const now = this.now();
 			if (now - this.lastRefresh >= 60_000) {
 				void this.refreshAll()
@@ -899,7 +942,7 @@ export class Pool {
 		}, 5000);
 		this.timer.unref?.();
 		this.healthTimer = setInterval(() => {
-			if (this.stopped) return;
+			if (this.state.stopped) return;
 			void this.probeUpstreamsOnce().catch((e) =>
 				console.error(`[pool-gate] health_check error: ${e?.message || e}`),
 			);
@@ -909,8 +952,13 @@ export class Pool {
 	}
 
 	stop(): void {
-		this.stopped = true;
-		for (const queue of this.waiters.values()) for (const wake of queue) wake();
+		this.state.stopped = true;
+		for (const queue of this.state.waiters.values()) for (const wake of queue) wake();
+		this.pauseBackground();
+	}
+
+	/** 交出后台任务所有权，不取消旧代请求、候选队列或在途刷新。 */
+	pauseBackground(): void {
 		if (this.timer) clearInterval(this.timer);
 		this.timer = null;
 		if (this.healthTimer) clearInterval(this.healthTimer);
