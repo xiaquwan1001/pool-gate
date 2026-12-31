@@ -17,6 +17,7 @@ import {
 	signalPath,
 	writeJsonAtomic,
 } from "./config.ts";
+import { workspaceAllowed, WORKSPACE_ERROR } from "./workspace.ts";
 import { resolvePolicy, type SchedulerPolicy } from "./policy.ts";
 import {
 	fetchKeyInfo,
@@ -56,6 +57,7 @@ export type PinnedBlock =
 export interface RouteOptions {
 	model?: string;
 	headers?: HeaderBag;
+	workspace?: string | null;
 	preflight?: (target: UpstreamConfig) => boolean;
 	pinned?: Route;
 	/** 同步报告原路由不可用的原因；仅临时冷却可以补等。 */
@@ -134,6 +136,7 @@ function upstreamFingerprint(u: UpstreamConfig): string {
 		health_check: u.health_check ?? null,
 		protocol: u.protocol ?? "openai-chat",
 		models: u.models ?? [],
+		workspace_policy: u.workspace_policy ?? null,
 		key_info: u.key_info !== false,
 		concurrency_only_limit: u.concurrency_only_limit || null,
 		retry_policy: u.retry_policy ?? "rotate",
@@ -346,12 +349,18 @@ export class Pool {
 	routeError(
 		model?: string,
 		headers: HeaderBag = {},
+		workspace?: string | null,
 	): { status: number; code: string; message: string } | null {
 		const supporting = this.upstreams.filter((u) => supportsModel(u, model));
 		if (!supporting.length) return null;
-		const routable = supporting.some((u) => u.key_binding !== "session" || !!sessionIdFor(u, headers));
+		const eligible = supporting.filter(u => workspaceAllowed(u.workspace_policy, workspace));
+		if (eligible.length < supporting.length) {
+			const bound = this.existingSessionBinding(model, headers);
+			if (!eligible.length || (bound && !eligible.includes(bound.upstream))) return WORKSPACE_ERROR;
+		}
+		const routable = eligible.some((u) => u.key_binding !== "session" || !!sessionIdFor(u, headers));
 		if (routable) return null;
-		const header = supporting.find((u) => u.key_binding === "session")?.session_header ?? DEFAULT_SESSION_HEADER;
+		const header = eligible.find((u) => u.key_binding === "session")?.session_header ?? DEFAULT_SESSION_HEADER;
 		return {
 			status: 400,
 			code: "session_header_required",
@@ -651,7 +660,11 @@ export class Pool {
 
 	acquireKey(exclude: Set<string> = new Set()): KeyState | null {
 		const now = this.now();
-		const candidates = [...this.keys.values()].filter(k => !this.atCapacity(this.upstreamForKey(k)));
+		// This legacy entry point has no workspace context.
+		const candidates = [...this.keys.values()].filter(k => {
+			const upstream = this.upstreamForKey(k);
+			return !upstream.workspace_policy && !this.atCapacity(upstream);
+		});
 		const k = this.policy.pickKey(candidates, now, exclude);
 		if (!k) return null;
 		return this.takeKey(k, now, this.upstreamForKey(k));
@@ -735,7 +748,7 @@ export class Pool {
 		if (opts.pinned) {
 			// 重新占用原 key（含 RPM/并发记账），绝不按同名匹配替换后的凭据或端点。
 			const { key, upstream } = opts.pinned;
-			if (!this.isCurrentUpstream(upstream) || !supportsModel(upstream, model)) {
+			if (!this.isCurrentUpstream(upstream) || !supportsModel(upstream, model) || !workspaceAllowed(upstream.workspace_policy, opts.workspace)) {
 				opts.onPinnedBlocked?.({ reason: "upstream_changed" });
 				return null;
 			}
@@ -756,6 +769,7 @@ export class Pool {
 		// 已有会话绑定：严格沿用原上游和原 key；不可用就失败，绝不换号重放。
 		const existing = this.existingSessionBinding(model, opts.headers);
 		if (existing) {
+			if (!workspaceAllowed(existing.upstream.workspace_policy, opts.workspace)) return null;
 			const key = this.keys.get(existing.binding.key);
 			if (!key || this.state.keyGroup.get(key.name) !== existing.upstream.name) return null;
 			if (exclude.has(key.name)) return null;
@@ -788,7 +802,7 @@ export class Pool {
 		const healthy: UpstreamConfig[] = [];
 		const degraded: UpstreamConfig[] = [];
 		for (const u of this.upstreams) {
-			if (!supportsModel(u, model)) continue;
+			if (!supportsModel(u, model) || !workspaceAllowed(u.workspace_policy, opts.workspace)) continue;
 			if (isUpstreamAvailable(this.upstreamHealth.get(u.name), now)) healthy.push(u);
 			else degraded.push(u);
 		}
@@ -932,17 +946,18 @@ export class Pool {
 		return n;
 	}
 
-	private keysForRequest(model?: string, headers: HeaderBag = {}): KeyState[] {
-		if (!model) return [...this.keys.values()];
+	private keysForRequest(model?: string, headers: HeaderBag = {}, workspace?: string | null): KeyState[] {
+		if (!model && workspace === undefined) return [...this.keys.values()];
 		const existing = this.existingSessionBinding(model, headers);
 		if (existing) {
+			if (!workspaceAllowed(existing.upstream.workspace_policy, workspace)) return [];
 			const key = this.keys.get(existing.binding.key);
 			return key && this.state.keyGroup.get(key.name) === existing.upstream.name ? [key] : [];
 		}
 		const out: KeyState[] = [];
 		const seen = new Set<string>();
 		for (const u of this.upstreams) {
-			if (!supportsModel(u, model)) continue;
+			if (!supportsModel(u, model) || !workspaceAllowed(u.workspace_policy, workspace)) continue;
 			if (u.key_binding === "session" && !sessionIdFor(u, headers)) continue;
 			for (const k of this.keys.values()) {
 				if (this.state.keyGroup.get(k.name) === u.name && !seen.has(k.name)) {
@@ -954,15 +969,17 @@ export class Pool {
 		return out;
 	}
 
-	nextRetryAfter(nowMs?: number, includeQuota = true, model?: string, headers: HeaderBag = {}): number {
-		return this.policy.nextRetryAfter(this.keysForRequest(model, headers), nowMs ?? this.now(), includeQuota);
+	nextRetryAfter(nowMs?: number, includeQuota = true, model?: string, headers: HeaderBag = {}, workspace?: string | null): number {
+		return this.policy.nextRetryAfter(this.keysForRequest(model, headers, workspace), nowMs ?? this.now(), includeQuota);
 	}
 
-	computeSignal(nowMs?: number, model?: string, headers: HeaderBag = {}): Record<string, any> {
+	computeSignal(nowMs?: number, model?: string, headers: HeaderBag = {}, workspace?: string | null): Record<string, any> {
 		const now = nowMs ?? this.now();
-		const existing = model ? this.existingSessionBinding(model, headers) : undefined;
-		return this.policy.computeSignal(this.keysForRequest(model, headers), this.lastRefresh, now, {
+		const scoped = !!model || workspace !== undefined;
+		const existing = scoped ? this.existingSessionBinding(model, headers) : undefined;
+		return this.policy.computeSignal(this.keysForRequest(model, headers, workspace), this.lastRefresh, now, {
 			upstreams: this.upstreams.filter((u) => supportsModel(u, model) &&
+				(!scoped || workspaceAllowed(u.workspace_policy, workspace)) &&
 				(!existing || u.name === existing.upstream.name)),
 			upstreamHealth: this.upstreamHealth,
 			keyGroups: this.state.keyGroup,

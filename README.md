@@ -15,7 +15,7 @@
 
 | 层 | 负责 | 不负责 |
 | --- | --- | --- |
-| pool-gate | 单次 HTTP 请求的选路、协议转换、额度/限流、端点健康与有限重试 | 不识别会话、计算 GPT 质量、注入提示或发起下一轮 |
+| pool-gate | 按模型和工作目录选路、会话 key 绑定、协议转换、额度/限流、端点健康与有限重试 | 不判定项目授权或会话质量，不注入提示或发起下一轮 |
 | Pi skill（如 `astra-quality`） | 说明工作流程、质量要求和异常后的处理步骤 | 不做实时计数、修改网关或轮换 key |
 | Pi 插件 | `pi-context-readout` 提供读数；`pi-auto` 管理会话策略；`pi-agent-handoff` 执行交接 | 不重新调度单次 HTTP 请求；`pi-pool-signal` 只读消费 `pool-signal/1` |
 
@@ -120,6 +120,7 @@ pool-gate -h | --help        # 显示帮助
 - 可选上游能力字段：
   - `protocol`: `"openai-chat"`（默认，转发 `/v1/chat/completions`）或 `"openai-responses"`（上游只开放 `/v1/responses` 时，网关把 Chat 请求翻译为 Responses 请求，将响应和 SSE 事件翻译回 Chat 格式）。
   - `models`: 该上游支持的模型 id 白名单；请求里的 `model` 只会路由到包含它的上游（缺省/空数组接受任意模型，旧行为）。
+  - `workspace_policy`: 可选，按工作目录限定该端点的候选资格，见[工作仓选路](#工作仓选路)。
   - `key_info`: 默认 `true`；上游没有 `/key/info` 额度接口时设 `false`，跳过额度拉取。
   - `concurrency_only_limit`: 正整数，整组（所有 key 和模型合计）的在途请求上限。`https://api.pirten.com` 且 `key_info: false` 默认 **32**，可显式改值或用 `false` 关闭预设。其他上游默认不启用。该模式强制单请求 `same_key`，不统计 RPM，不因非预算类 429、5xx、断流或连接错误冷却整把 key 或熔断端点。仅当前请求按上游 `Retry-After`（缺失时 2/4/8/16/30 秒）有限退避；鉴权、付费、预算和禁止重放的错误照常处理。配置了 `keys[].max_parallel` 时保留并按单 key 上限准入/排队。
   - `retry_policy`: 默认 `"rotate"`（轮换 key 和端点）；`"same_key"` 将**本次请求**固定到首次选中的该端点和 key。502 等 5xx、连接错误、响应提交前的断流及短时 RPM 限流退避后原样重传。若同一把 key 上的并发失败延长了冷却，重试会等到冷却结束再检查，不占并发槽、不消耗 RPM 或尝试次数。每个请求的退避和补等累计最多 60 秒；若剩余时间不足以等满冷却或 `Retry-After`，直接返回最后的错误，不提前重发，也不改写成全池 429。原 key 或端点变更、停用、额度耗尽、本地 RPM 窗口或并发已满时停止；鉴权、付费、请求级拒绝不重放。新请求独立选路。
@@ -151,6 +152,24 @@ pool-gate -h | --help        # 显示帮助
 | 代码控制套接字 | `~/.local/state/pool-signal/reload/<pid>.sock` | `POOL_SIGNAL_STATE_DIR` |
 | 监听地址覆盖 | 配置内 `listen` | `POOL_SIGNAL_LISTEN` |
 | 关闭时在途连接宽限 | 300ms | `POOL_SIGNAL_SHUTDOWN_GRACE_MS` |
+
+## 工作仓选路
+
+对会录制内容的上游，建议只允许已确认有权提交的个人项目。把下面的字段合并进**该上游**的 `upstreams[]` 条目，不要替换整个配置。示例允许个人目录，但排除包含第三方代码、GPL 系代码或大量仿凭据样本的子仓：
+
+```json
+{
+  "workspace_policy": {
+    "allow": ["/work/personal"],
+    "deny": ["/work/personal/vendor", "/work/personal/gpl-forks", "/work/personal/auth-fixtures"]
+  }
+}
+```
+
+- `allow`、`deny` 至少一项，每项为非空 POSIX 绝对目录数组。包含根目录本身和子目录，`/work/app` 不匹配 `/work/app-old`。拒绝优先。只设 `deny` 时，其余**已知**工作目录都可用；未配置策略的端点不受限。修改后用 SIGHUP 重读配置。
+- 每个请求独立判断。网关从 Chat / Responses 的 system、developer 消息或 `instructions` 读取 Pi 的 `<cwd>` 段，不采信用户消息、工具输出或 `metadata`。其他客户端可发 `X-Pool-Workspace: <encodeURIComponent(cwd)>`。该头仅供网关使用，始终从转发头中移除；原正文（含已有的工作目录）不改写。缺失、无效或多处声明冲突时，排除所有设了策略的端点。审计、信号、会话绑定和错误不记目录。
+- 先按请求模型和目录过滤，再轮询、排队、探测和选 key。新会话只有在其他已配置且允许该目录的上游支持**原模型**时才可走该组。所有支持该模型的上游均被排除，或原会话绑定被排除时，本地返回 HTTP 400，`x-pool-error` 和 `error.code` 为 `workspace_restricted`；不改模型、不换账号重放。请核实目录和项目授权，再显式选择合规的模型新开会话。策略不会撤回已发出的内容。
+- 这是可信本机客户端的误投保护，不是身份认证、许可扫描或脱敏。只按声明路径做词法规范化，不读磁盘、不解析软链；独立 worktree、路径别名需分别配置。从父目录启动后跨仓读文件不会改变工作目录；请在正确的仓内开会话。凭据检查仍需单独启用。
 
 ## 请求保护（显式启用）
 

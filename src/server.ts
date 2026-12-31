@@ -15,6 +15,7 @@ import type { PoolConfig } from "./core.ts";
 import { guardRequest, inspectRequestPayload, isProtectedUpstream, safeGuardError, type GuardErrorCode, type RequestGuardOptions } from "./request-guard.ts";
 import { createAudit, noteAttempt, noteInput, noteTerminal, type AuditRecord } from "./audit.ts";
 import { createListener } from "./listener.ts";
+import { requestWorkspace, workspaceAllowed, WORKSPACE_ERROR, WORKSPACE_HEADER } from "./workspace.ts";
 
 export interface GatewayServer {
 	server: http.Server;
@@ -31,6 +32,7 @@ export interface GatewayServer {
 export interface GatewayPool {
 	readonly cfg: {
 		models?: string[];
+		upstreams?: UpstreamConfig[];
 		credentialGuard?: boolean;
 		keys?: PoolConfig["keys"];
 		disabledKeys?: PoolConfig["disabledKeys"];
@@ -44,7 +46,7 @@ export interface GatewayPool {
 	enabledCount(): number;
 	acquireKey(exclude?: Set<string>): KeyState | null;
 	acquireRoute(exclude?: Set<string>, opts?: RouteOptions): Route | null;
-	routeError?(model?: string, headers?: HeaderBag): { status: number; code: string; message: string } | null;
+	routeError?(model?: string, headers?: HeaderBag, workspace?: string | null): { status: number; code: string; message: string } | null;
 	commitSessionBinding?(route: Route): void;
 	releaseKey(k: KeyState, success?: boolean): void;
 	noteFailure(
@@ -52,8 +54,8 @@ export interface GatewayPool {
 		kind: string,
 		opts?: { retryAfter?: string | null; body?: string; upstream?: UpstreamConfig },
 	): Promise<void>;
-	computeSignal(nowMs?: number, model?: string, headers?: HeaderBag): Record<string, any>;
-	nextRetryAfter(nowMs?: number, includeQuota?: boolean, model?: string, headers?: HeaderBag): number;
+	computeSignal(nowMs?: number, model?: string, headers?: HeaderBag, workspace?: string | null): Record<string, any>;
+	nextRetryAfter(nowMs?: number, includeQuota?: boolean, model?: string, headers?: HeaderBag, workspace?: string | null): number;
 	classifyResponse(status: number, bodyText: string): string;
 	markUpstreamSuccess(upstream: UpstreamConfig): void;
 	markUpstreamFailure(upstream: UpstreamConfig, error?: string): void;
@@ -430,7 +432,7 @@ async function proxy(
 	const baseHeaders: Record<string, string> = {};
 	for (const [k, v] of Object.entries(req.headers)) {
 		const lk = k.toLowerCase();
-		if (HOP_HEADERS.has(lk) || lk === "authorization") continue;
+		if (HOP_HEADERS.has(lk) || lk === "authorization" || lk === WORKSPACE_HEADER) continue;
 		if (v == null) continue;
 		baseHeaders[k] = Array.isArray(v) ? v.join(", ") : v;
 	}
@@ -441,12 +443,12 @@ async function proxy(
 	const clientStreaming = requestJson?.stream === true;
 	const requestModel = typeof requestJson?.model === "string" ? requestJson.model : undefined;
 	if (cfg.audit && original) noteInput(res, cfg.models, requestModel, inspectRequestPayload(original).modalities);
-	const bindingError = pool.routeError?.(requestModel, req.headers);
-	if (bindingError) {
-		sendJson(res, bindingError.status, {
-			error: { message: bindingError.message, type: "invalid_request", code: bindingError.code },
-		});
-		return;
+	let workspace: string | null | undefined;
+	function denyWorkspace() {
+		const { status, code, message } = WORKSPACE_ERROR;
+		noteTerminal(res, code);
+		sendJson(res, status, { error: { type: "invalid_request", code, message } }, { "x-pool-error": code });
+		return false;
 	}
 	function reject(code: GuardErrorCode) {
 		noteTerminal(res, code);
@@ -485,9 +487,22 @@ async function proxy(
 
 	while (retryAllowed && attempts < maxAttempts && !clientGone && !res.headersSent) {
 		const active = pool.cfg;
+		// A queued or retrying request may wake up under a stricter configuration.
+		if (workspace === undefined && active.upstreams?.some(u => u?.workspace_policy)) {
+			workspace = requestWorkspace(req.headers[WORKSPACE_HEADER], original, requestJson);
+		}
+		const routeError = pool.routeError?.(requestModel, req.headers, workspace);
+		if (routeError) {
+			if (routeError.code === WORKSPACE_ERROR.code) denyWorkspace();
+			else sendJson(res, routeError.status, {
+				error: { message: routeError.message, type: "invalid_request", code: routeError.code },
+			});
+			return;
+		}
 		let prepared: UpstreamConfig | undefined;
 		let sendBody = body;
 		const preflight = (target: UpstreamConfig): boolean => {
+			if (!workspaceAllowed(target.workspace_policy, workspace)) return denyWorkspace();
 			const convert = target.protocol === "openai-responses" && path === "/v1/chat/completions";
 			const protectedRoute = isProtectedUpstream(target, active.credentialGuard);
 			try {
@@ -507,7 +522,7 @@ async function proxy(
 		let blocked: PinnedBlock | undefined;
 		let queued: Promise<boolean> | undefined;
 		const route = pool.acquireRoute(excluded, {
-			model: requestModel, headers: req.headers, pinned, preflight,
+			model: requestModel, headers: req.headers, workspace, pinned, preflight,
 			onPinnedBlocked: block => { blocked = block; },
 			queue: { signal: cancellation.signal, wait: ready => { queued = ready; } },
 		});
@@ -558,6 +573,11 @@ async function proxy(
 			const probeHttpError = probeStatus < 200 || probeStatus >= 300;
 			const probeIssue = !probe.error && !probeHttpError ? jsonIssue(probe.body ?? Buffer.alloc(0)) : undefined;
 			if (!probe.error && !probeHttpError && !probeIssue) {
+				// No content sent yet. Re-select and recheck before binding after a reload.
+				if (pool.cfg !== active) {
+					pool.releaseKey(k, false);
+					continue;
+				}
 				console.log(`[pool-gate] upstream=${upstream.name} key=${k.name} probe=ok path=${path}`);
 				pool.commitSessionBinding?.(route);
 			} else if (probe.error) {
@@ -743,7 +763,7 @@ async function proxy(
 
 	if (clientGone || res.headersSent) return;
 	noteTerminal(res, "upstream_unavailable");
-	const payload = pool.computeSignal(undefined, requestModel, req.headers);
+	const payload = pool.computeSignal(undefined, requestModel, req.headers, workspace);
 	const unavailableStates = ["quota_cooldown", "rpm_throttled", "upstream_blocked"];
 	const availableKeys = payload?.signal?.rpm?.available_keys;
 	if (last && !pinned && availableKeys === 0 && unavailableStates.includes(payload.state)) {
@@ -752,13 +772,13 @@ async function proxy(
 	if (last) {
 		const extra: Record<string, string> = { "x-pool-state": payload.state };
 		if (unavailableStates.includes(payload.state) && !last.headers["retry-after"]) {
-			extra["Retry-After"] = String(pool.nextRetryAfter(undefined, true, requestModel, req.headers));
+			extra["Retry-After"] = String(pool.nextRetryAfter(undefined, true, requestModel, req.headers, workspace));
 		}
 		sendUpstreamError(res, last.status, last.headers, last.body, extra);
 		return;
 	}
 	const state = payload.state;
-	const after = pool.nextRetryAfter(undefined, true, requestModel, req.headers);
+	const after = pool.nextRetryAfter(undefined, true, requestModel, req.headers, workspace);
 	console.log(`[pool-gate] unavailable state=${state} retry_after=${after} path=${path}`);
 	sendJson(
 		res,

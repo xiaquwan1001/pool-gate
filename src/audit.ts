@@ -3,7 +3,7 @@ import type { PoolConfig } from "./core.ts";
 import type { ModalityCounts } from "./request-guard.ts";
 import type { UpstreamErrorCode } from "./upstream-error.ts";
 
-type Terminal = UpstreamErrorCode | "ok" | "invalid_request" | "incomplete" | "http_error";
+type Terminal = UpstreamErrorCode | "workspace_restricted" | "ok" | "invalid_request" | "incomplete" | "http_error";
 export interface AuditRecord {
 	ts: number;
 	protocol: "chat" | "responses" | "other";

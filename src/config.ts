@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { configPath } from "./paths.ts";
+import { normalizeWorkspacePolicy, WORKSPACE_HEADER } from "./workspace.ts";
 
 import type { PoolConfig } from "./core.ts";
 import { KEYRING_PREFIX, keyringLookup, parseKeyringRef } from "./keyring.ts";
@@ -59,6 +60,7 @@ const UPSTREAM_FIELDS = new Set([
 	"health_check",
 	"protocol",
 	"models",
+	"workspace_policy",
 	"key_info",
 	"concurrency_only_limit",
 	"retry_policy",
@@ -146,6 +148,7 @@ export function validateConfigObject(raw: unknown, source = configPath()): Recor
 		raw.upstreams.forEach((item, idx) => {
 			if (!isPlainObject(item)) return;
 			rejectUnknownFields(item, UPSTREAM_FIELDS, `upstreams[${idx}]`, source);
+			normalizeWorkspacePolicy(item.workspace_policy, `config ${source}: upstreams[${idx}].workspace_policy`);
 			if (item.health_check !== undefined) {
 				if (!isPlainObject(item.health_check)) {
 					throw new Error(`config ${source}: upstreams[${idx}].health_check 必须是对象`);
@@ -184,6 +187,9 @@ export function validateConfigObject(raw: unknown, source = configPath()): Recor
 				if (typeof item.session_header !== "string" || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(item.session_header.trim())) {
 					throw new Error(`config ${source}: upstreams[${idx}].session_header 必须是合法 HTTP 头名`);
 				}
+				if (item.session_header.trim().toLowerCase() === WORKSPACE_HEADER) {
+					throw new Error(`config ${source}: upstreams[${idx}].session_header 不能使用保留的工作目录头`);
+				}
 				if (item.key_binding !== "session") {
 					throw new Error(`config ${source}: upstreams[${idx}].session_header 需要配合 key_binding: "session"`);
 				}
@@ -207,6 +213,9 @@ export function validateConfigObject(raw: unknown, source = configPath()): Recor
 					throw new Error(`config ${source}: upstreams[${idx}].headers 必须是对象`);
 				}
 				for (const [hk, hv] of Object.entries(item.headers)) {
+					if (hk.toLowerCase() === WORKSPACE_HEADER) {
+						throw new Error(`config ${source}: upstreams[${idx}].headers 不能设置保留的工作目录头`);
+					}
 					if (typeof hv !== "string") {
 						throw new Error(`config ${source}: upstreams[${idx}].headers.${hk} 必须是字符串`);
 					}

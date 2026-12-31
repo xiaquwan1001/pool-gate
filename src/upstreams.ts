@@ -5,6 +5,8 @@
  * 状态容器（health map / 轮询计数器）由 src/pool.ts 持有并调用这里的纯函数转移。
  */
 
+import { normalizeWorkspacePolicy, WORKSPACE_HEADER, type WorkspacePolicy } from "./workspace.ts";
+
 export const DEFAULT_UPSTREAM = "https://api.llm.ustc.edu.cn";
 
 export const DEFAULT_HEALTH_INTERVAL_S = 30;
@@ -32,6 +34,8 @@ export interface UpstreamConfig {
 	protocol?: UpstreamProtocol;
 	/** 该上游支持的模型 id 白名单；缺省/空数组表示接受任意模型（旧行为）。 */
 	models?: string[];
+	/** 只接收来自允许目录的请求；启用后工作目录未知也拒绝。 */
+	workspace_policy?: WorkspacePolicy;
 	/** 是否拉取 /key/info 额度信息；默认 true，不支持该接口的上游显式设 false。 */
 	key_info?: boolean;
 	/** 仅按端点并发调度，瞬时错误只在本次请求内退避；false 关闭端点预设。 */
@@ -108,7 +112,9 @@ export function normalizeUpstreams(rawUpstreams: unknown, legacyUpstream?: strin
 	const out: UpstreamConfig[] = [];
 	const seen = new Set<string>();
 	const add = (raw: any, idx: number, fallbackName: string) => {
+		const workspace_policy = normalizeWorkspacePolicy(raw?.workspace_policy);
 		const url = normalizeUrl(raw?.url ?? raw?.base_url);
+		if (workspace_policy && !url) throw new Error("workspace_policy requires an upstream URL");
 		if (!url) return;
 		let name = String(raw?.name ?? "").trim() || fallbackName;
 		if (seen.has(name)) name = `${name}-${idx + 1}`;
@@ -145,10 +151,12 @@ export function normalizeUpstreams(rawUpstreams: unknown, legacyUpstream?: strin
 		const session_header = typeof raw?.session_header === "string" && raw.session_header.trim()
 			? raw.session_header.trim().toLowerCase()
 			: undefined;
+		if (session_header === WORKSPACE_HEADER) throw new Error("Reserved workspace header");
 		let headers: Record<string, string> | undefined;
 		if (raw?.headers && typeof raw.headers === "object" && !Array.isArray(raw.headers)) {
 			const pairs: Record<string, string> = {};
 			for (const [k, v] of Object.entries(raw.headers)) {
+				if (k.toLowerCase() === WORKSPACE_HEADER) throw new Error("Reserved workspace header");
 				if (typeof v === "string") pairs[k] = v;
 			}
 			if (Object.keys(pairs).length) headers = pairs;
@@ -160,6 +168,7 @@ export function normalizeUpstreams(rawUpstreams: unknown, legacyUpstream?: strin
 			...(hc ? { health_check: hc } : {}),
 			...(protocol !== "openai-chat" ? { protocol } : {}),
 			...(models && models.length ? { models } : {}),
+			...(workspace_policy ? { workspace_policy } : {}),
 			...(key_info === false ? { key_info: false } : {}),
 			...(concurrency_only_limit !== undefined ? { concurrency_only_limit } : {}),
 			...(concurrency_only_limit || raw?.retry_policy === "same_key" ? { retry_policy: "same_key" } : {}),
