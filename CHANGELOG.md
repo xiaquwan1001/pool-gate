@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased — 2026-12-31
+## 0.9.3 — 2026-12-31
+
+- 上游出站请求遵循 `https_proxy`/`no_proxy` 环境变量（移除 `agent: false`，启用 `http.setGlobalProxyFromEnv`），不再绕过全局代理。
 
 - `budget --group pirten` 增加[本地额度与并发视图](README.md#本地额度与并发视图)，按 key 区分在途请求、活跃会话和历史绑定，显示日免拒绝和恢复时间；不查询上游计费网页。
 

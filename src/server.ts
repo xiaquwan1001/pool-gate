@@ -1,6 +1,9 @@
 import http from "node:http";
 import https from "node:https";
 
+// 上游出站遵循 https_proxy/no_proxy 环境变量；请求不得再传 agent:false，否则会绕过全局代理。
+http.setGlobalProxyFromEnv?.();
+
 import { Readable } from "node:stream";
 import { createBrotliDecompress, createUnzip } from "node:zlib";
 
@@ -315,7 +318,6 @@ function sendUpstream(
 				path: upstreamPath,
 				method,
 				headers: hdrs,
-				agent: false,
 			},
 			(ures) => resolve({ status: ures.statusCode ?? 0, headers: ures.headers, res: ures, req: creq }),
 		);
