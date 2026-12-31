@@ -2,6 +2,8 @@
 
 ## Unreleased — 2026-12-31
 
+- `budget --group pirten` 增加[本地额度与并发视图](README.md#本地额度与并发视图)，按 key 区分在途请求、活跃会话和历史绑定，显示日免拒绝和恢复时间；不查询上游计费网页。
+
 - 新增可选 `upstreams[].workspace_policy`：按 Pi 工作目录或仅本地使用的 `X-Pool-Workspace` 过滤候选。无符合条件的同模型端点或既有绑定被排除时，返回本地 400 `workspace_restricted`，不改模型或转移绑定。
 
 - 运维结论：pirten 上游明确拒绝 ping/test/回复 ok 等纯测试请求以及纯聊天/无工具调用请求（400 `upstream_error` 或 `本站仅支持带工具调用的编程 Agent 客户端`）；`probe_before_content` 不得用于 pirten。

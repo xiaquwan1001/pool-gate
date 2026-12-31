@@ -2,11 +2,11 @@ import fs from "node:fs";
 import http from "node:http";
 import readline from "node:readline";
 
-import { DEFAULT_UPSTREAM, loadConfig, saveConfig, listenerAddr, configPath, pidPath, readJson, signalPath, stateDir } from "./config.ts";
+import { DEFAULT_UPSTREAM, loadConfig, loadBudgetConfig, saveConfig, listenerAddr, configPath, pidPath, readJson, signalPath, stateDir } from "./config.ts";
 import { cmdReload } from "./control.ts";
 import { createLiveGateway } from "./reload.ts";
 import { Pool } from "./pool.ts";
-import type { UpstreamConfig } from "./upstreams.ts";
+import { usesLocalBudget, type UpstreamConfig } from "./upstreams.ts";
 import { SCHEMA, isoFromMs, parseIsoMs, budgetExhaustedUntil, type Bucket, type KeyState } from "./core.ts";
 import {
 	DEFAULT_KEYRING_SERVICE,
@@ -39,7 +39,8 @@ function hasFlag(args: string[], name: string): boolean {
 const USAGE = `用法：pool-gate [命令] [选项]
 
 命令：
-  budget [--json]              打表看每把 key 额度（默认命令，--json 输出结构化数据）
+  budget [--group 组名] [--json]
+                               按组查看额度或本地并发与绑定（默认命令）
   serve [--host H] [--port P]
                                启动网关（默认 127.0.0.1:4000）
   reload [--rollback]          检查并切换已安装的数据面代码，或切回上一代；不重读配置
@@ -59,18 +60,26 @@ function printHelp(): number {
 // serve
 // ---------------------------------------------------------------------------
 
-/** 只接续近期网关明确记录、且仍在有效期内的预算拒绝；不从估算或旧窗口推断。 */
-export function restoreBudgetHolds(pool: Pool, snapshot: any, now: number): void {
-	if (snapshot?.schema !== SCHEMA || !Array.isArray(snapshot.keys) || !Number.isFinite(snapshot.ts)) return;
+function recentSignal(snapshot: any, now: number): boolean {
+	if (snapshot?.schema !== SCHEMA || !Array.isArray(snapshot.keys) || !Number.isFinite(snapshot.ts)) return false;
 	const age = now - snapshot.ts * 1000;
-	if (age < 0 || age > 90_000) return;
+	return age >= 0 && age <= 90_000;
+}
+
+/** 只接续近期网关明确记录、且仍在有效期内的预算拒绝；不从估算或旧窗口推断。 */
+export function restoreBudgetHolds(pool: Pool, snapshot: any, now: number, scope: "local" | "remote" | "all" = "all"): void {
+	if (!recentSignal(snapshot, now)) return;
 	for (const row of snapshot.keys) {
 		const k = pool.keys.get(row?.name);
 		if (!k || k.disabled || !Number.isFinite(row.exhausted_until)) continue;
-		if (row.upstream != null && row.upstream !== pool.upstreamForKey(k).name) continue;
+		const upstream = pool.upstreamForKey(k);
+		const local = usesLocalBudget(upstream);
+		if (scope !== "all" && local !== (scope === "local")) continue;
+		if ((row.upstream != null || local) && row.upstream !== upstream.name) continue;
 		const until = row.exhausted_until * 1000;
 		if (until <= now || !Number.isFinite(new Date(until).getTime())) continue;
 		k.exhaustedUntil = Math.max(k.exhaustedUntil, until);
+		if (row.quota_reason === "daily_free_quota") k.quotaReason = row.quota_reason;
 		const day = row.buckets?.["24h"];
 		const reset = parseIsoMs(day?.reset);
 		if (day?.user_reported && reset && reset > now && reset <= until && Number.isFinite(day.spend) &&
@@ -80,13 +89,16 @@ export function restoreBudgetHolds(pool: Pool, snapshot: any, now: number): void
 	}
 }
 
-function restoreRecentSignal(pool: Pool): void {
-	const snapshot = readJson(signalPath(), { ts: 0 });
+function currentSignal(snapshot: any, now: number): boolean {
 	// 配置更新后可能有同名新 key，不沿用更新前的快照。
 	const modified = fs.statSync(configPath(), { throwIfNoEntry: false })?.mtimeMs;
-	if (modified != null && snapshot?.ts >= Math.floor(modified / 1000)) {
-		restoreBudgetHolds(pool, snapshot, Date.now());
-	}
+	return modified != null && recentSignal(snapshot, now) && snapshot.ts >= Math.floor(modified / 1000);
+}
+
+function restoreRecentSignal(pool: Pool, scope: "all" | "remote" = "all"): void {
+	const snapshot = readJson(signalPath(), null);
+	const now = Date.now();
+	if (currentSignal(snapshot, now)) restoreBudgetHolds(pool, snapshot, now, scope);
 }
 
 async function cmdServe(args: string[]): Promise<number> {
@@ -265,26 +277,130 @@ function budgetCell(b: ReturnType<typeof bucketOut> | undefined, colorize: boole
 	return `${amount} ${bar(pct, colorize && !b.derived)} ${(pct * 100).toFixed(1).padStart(5)}%`;
 }
 
+type LocalSignal = { snapshot: any; source: "live" | "snapshot" | "unavailable" };
+type LocalBudgetRow = ReturnType<typeof localBudgetRow>;
+
+async function localSignal(pool: Pool): Promise<LocalSignal> {
+	const [host, port] = listenerAddr(pool.cfg);
+	// 只读回环，不带任何认证头，也不沿用上游代理。
+	const address = host === "localhost" ? "127.0.0.1" : host === "::1" ? "[::1]" : host;
+	if (address === "127.0.0.1" || address === "[::1]") {
+		try {
+			const snapshot = await httpGetJson(`http://${address}:${port}/pool/status`, 1000);
+			// 监听地址可能被另一实例复用，不能因此遮住本实例有效的文件快照。
+			if (currentSignal(snapshot, Date.now()) && snapshot.keys.some((r: any) => {
+				const key = pool.keys.get(r?.name);
+				if (!key) return false;
+				const u = pool.upstreamForKey(key);
+				return usesLocalBudget(u) && r.upstream === u.name;
+			})) return { snapshot, source: "live" };
+		} catch { /* 未启动或旧网关，退到本地快照。 */ }
+	}
+	const snapshot = readJson(signalPath(), null);
+	return currentSignal(snapshot, Date.now()) ? { snapshot, source: "snapshot" } : { snapshot: null, source: "unavailable" };
+}
+
+function counter(value: unknown): number | null {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function printLocalBudget(rows: LocalBudgetRow[], width: number) {
+	const enabled = rows.filter(r => !r.disabled);
+	const exhausted = enabled.filter(r => r.quota_state === "exhausted").length;
+	const sample = rows.find(r => r.source !== "unavailable");
+	const { upstream, group_inflight, concurrency_limit, queued } = sample ?? rows[0];
+	const label = !sample ? "本地状态不可用" : sample.source === "live" ? "本地实时" :
+		`本地快照 ${sample.sampled_at?.slice(11, 19)} CST`;
+	const summary = sample ? `${exhausted}/${enabled.length} 把已耗尽` : "额度未确认";
+	const capacity = `组并发 ${group_inflight ?? "?"}/${concurrency_limit ?? "-"}`;
+	console.log(`[${upstream} · ${label}] ${summary}，${capacity}${concurrency_limit ? `，排队 ${queued ?? "?"}` : ""}`);
+	console.log(`${"key".padEnd(width)} 额度状态  在途/上限  活跃会话  已绑会话  原因 / reset`);
+	for (const r of rows) {
+		const state = r.quota_state === "unknown" ? (r.source === "unavailable" ? "状态未知" : "未见耗尽") : quotaLabels[r.quota_state] + "  ";
+		const load = `${r.inflight ?? "?"}/${r.max_parallel ?? "-"}`;
+		const active = String(r.active_sessions ?? (r.bound_sessions == null ? "-" : "?")).padEnd(8);
+		const bound = String(r.bound_sessions ?? "-").padEnd(8);
+		const reason = r.quota_reason === "daily_free_quota" ? "今日免费额度耗尽" : "预算耗尽";
+		const hold = r.exhausted_until ? `${reason}，预计至 ${r.exhausted_until.slice(5, 16).replace("T", " ")} CST` : "-";
+		console.log(`${r.name.padEnd(width)} ${state}  ${load.padEnd(9)}  ${active}  ${bound}  ${hold}`);
+	}
+	console.log("活跃会话按在途请求去重；已绑会话含历史绑定。本地不查询余额，? 表示未知，- 表示未设置或不适用。");
+}
+
+function localBudgetRow(k: KeyState, upstream: UpstreamConfig, now: number, signal: LocalSignal, bindings?: Map<string, number>) {
+	const { snapshot, source } = signal;
+	const row = snapshot?.keys.find((r: any) => r?.name === k.name && r.upstream === upstream.name);
+	const group = row && snapshot.signal?.upstream?.groups?.[upstream.name];
+	const base = budgetRow(k, upstream, now);
+	return {
+		...base,
+		...(row?.disabled === true ? { disabled: true, quota_state: "disabled" as const } : {}),
+		source: row ? source : "unavailable" as const,
+		sampled_at: row ? isoFromMs(snapshot.ts * 1000) : null,
+		quota_reason: base.exhausted_until ? k.quotaReason ?? "budget" : null,
+		inflight: counter(row?.inflight),
+		max_parallel: k.maxParallel,
+		active_sessions: bindings ? counter(row?.active_sessions) : null,
+		bound_sessions: bindings ? counter(row?.bound_sessions) ?? bindings.get(k.name) ?? 0 : null,
+		group_inflight: counter(group?.inflight),
+		concurrency_limit: upstream.concurrency_only_limit || null,
+		queued: counter(group?.queued),
+	};
+}
+
 async function cmdBudget(args: string[]): Promise<number> {
-	const cfg = loadConfig();
+	const groupName = flagValue(args, "--group");
+	if (args.some(a => a === "--group" || a.startsWith("--group=")) && (!groupName || groupName.startsWith("--"))) {
+		console.error("budget --group 需要组名");
+		return 2;
+	}
+	let cfg;
+	try { cfg = loadBudgetConfig(groupName); }
+	catch (error) {
+		// JSON 语法错误可能带有原始片段，不将配置内容带入命令输出。
+		if (error instanceof Error && error.message.startsWith("config 读取失败")) {
+			console.error("无法读取额度配置，请检查配置格式和权限");
+			return 1;
+		}
+		throw error;
+	}
 	const pool = new Pool(cfg);
+	if (groupName && !pool.upstreams.some(u => u.name === groupName)) {
+		console.error("未找到指定的上游组");
+		return 2;
+	}
 	if (!pool.keys.size) {
 		console.error("没有找到 keys（检查 ~/.config/pool-signal/keys.json）");
 		return 1;
 	}
-	restoreRecentSignal(pool);
+	const selected = pool.upstreams.filter(u => !groupName || groupName === u.name);
+	const local = selected.filter(usesLocalBudget);
+	// 常规组仍先接续文件中的预算拒绝，再拉 /key/info；本地组最后采样，避免等待远端期间并发过时。
+	if (local.length < selected.length) restoreRecentSignal(pool, "remote");
 	await pool.refreshAll();
+	const signal = local.length ? await localSignal(pool) : null;
 	const now = Date.now();
-	const rows = [...pool.keys.values()].map((k) => budgetRow(k, pool.upstreamForKey(k), now));
+	if (signal) restoreBudgetHolds(pool, signal.snapshot, now, "local");
+	const bindings = new Map(local.filter(u => u.key_binding === "session").map(u => [u.name, pool.sessionBindingCounts(u.name)]));
+	const rows = [...pool.keys.values()].map(k => {
+		const upstream = pool.upstreamForKey(k);
+		return signal && usesLocalBudget(upstream)
+			? localBudgetRow(k, upstream, now, signal, bindings.get(upstream.name))
+			: budgetRow(k, upstream, now);
+	});
 	if (hasFlag(args, "--json")) {
 		console.log(JSON.stringify(rows, null, 2));
 		return 0;
 	}
 	const width = Math.max(5, ...rows.map((r) => r.name.length));
 	const pad = (s: string) => s + " ".repeat(Math.max(0, 34 - s.replace(/\x1b\[[0-9;]*m/g, "").length));
-	for (const upstream of pool.upstreams) {
+	for (const upstream of selected) {
 		const group = rows.filter((r) => r.upstream === upstream.name);
 		if (!group.length) continue;
+		if (usesLocalBudget(upstream)) {
+			printLocalBudget(group.filter((r): r is LocalBudgetRow => "source" in r), width);
+			continue;
+		}
 		const enabled = group.filter((r) => !r.disabled);
 		const count = enabled.filter((r) => r.quota_state === "exhausted").length;
 		const uncertain = enabled.filter((r) => r.quota_state === "unknown" || r.quota_state === "estimated").length;
@@ -310,7 +426,9 @@ async function cmdBudget(args: string[]): Promise<number> {
 			if (r.error) console.log("  额度查询失败");
 		}
 	}
-	console.log("\n各窗口显示已用量；任一窗口或用户预算耗尽即不可用。~ 为分时桶估算，不代表用户总额；? 未知；* 上一窗口。");
+	if (rows.some(r => !("source" in r))) {
+		console.log("\n各窗口显示已用量；任一窗口或用户预算耗尽即不可用。~ 为分时桶估算，不代表用户总额；? 未知；* 上一窗口。");
+	}
 	return 0;
 }
 
@@ -571,7 +689,12 @@ async function cmdKeys(args: string[]): Promise<number> {
 
 function httpGetJson(url: string, timeoutMs: number): Promise<any> {
 	return new Promise((resolve, reject) => {
-		const req = http.get(url, { timeout: timeoutMs }, (res) => {
+		const req = http.get(url, { agent: false, signal: AbortSignal.timeout(timeoutMs) }, (res) => {
+			if (res.statusCode !== 200) {
+				res.destroy();
+				reject(new Error("status unavailable"));
+				return;
+			}
 			const chunks: Buffer[] = [];
 			res.on("data", (c: Buffer) => chunks.push(c));
 			res.on("end", () => {
@@ -583,7 +706,6 @@ function httpGetJson(url: string, timeoutMs: number): Promise<any> {
 			});
 			res.on("error", reject);
 		});
-		req.on("timeout", () => req.destroy(new Error("timeout")));
 		req.on("error", reject);
 	});
 }

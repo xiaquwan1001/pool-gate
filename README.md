@@ -50,7 +50,8 @@ pool-gate                    # 默认同 budget（看额度表）
 pool-gate serve [--host H] [--port P]
 pool-gate reload             # 检查已安装的数据面代码，成功后只切换新请求
 pool-gate reload --rollback  # 切回本进程上一次成功切换前的代码，不改配置和磁盘文件
-pool-gate budget [--json]    # 打表看每把 key 额度（--json 输出结构化数据）
+pool-gate budget [--group 组名] [--json]   # 按上游组查看额度或本地并发
+pool-gate budget --group pirten           # 只看 Pirten，不查其他上游或解析其凭据
 pool-gate keys list|add <name> [--upstream <组名>] [--plaintext]|enable <name>|disable <name>|rm <name>
 pool-gate signal [--json]    # 输出 pool-signal/1 契约信号
 pool-gate -h | --help        # 显示帮助
@@ -122,6 +123,7 @@ pool-gate -h | --help        # 显示帮助
   - `models`: 该上游支持的模型 id 白名单；请求里的 `model` 只会路由到包含它的上游（缺省/空数组接受任意模型，旧行为）。
   - `workspace_policy`: 可选，按工作目录限定该端点的候选资格，见[工作仓选路](#工作仓选路)。
   - `key_info`: 默认 `true`；上游没有 `/key/info` 额度接口时设 `false`，跳过额度拉取。
+  - `local_budget`: 设为 `true` 时须配合 `key_info: false`，改用[本地额度与并发视图](#本地额度与并发视图)。官方 Pirten 源且 `key_info: false` 时默认开启，无需改现有配置；可设 `false` 关闭。其他端点默认不开启。
   - `concurrency_only_limit`: 正整数，整组（所有 key 和模型合计）的在途请求上限。`https://api.pirten.com` 且 `key_info: false` 默认 **32**，可显式改值或用 `false` 关闭预设。其他上游默认不启用。该模式强制单请求 `same_key`，不统计 RPM，不因非预算类 429、5xx、断流或连接错误冷却整把 key 或熔断端点。仅当前请求按上游 `Retry-After`（缺失时 2/4/8/16/30 秒）有限退避；鉴权、付费、预算和禁止重放的错误照常处理。配置了 `keys[].max_parallel` 时保留并按单 key 上限准入/排队。
   - `retry_policy`: 默认 `"rotate"`（轮换 key 和端点）；`"same_key"` 将**本次请求**固定到首次选中的该端点和 key。502 等 5xx、连接错误、响应提交前的断流及短时 RPM 限流退避后原样重传。若同一把 key 上的并发失败延长了冷却，重试会等到冷却结束再检查，不占并发槽、不消耗 RPM 或尝试次数。每个请求的退避和补等累计最多 60 秒；若剩余时间不足以等满冷却或 `Retry-After`，直接返回最后的错误，不提前重发，也不改写成全池 429。原 key 或端点变更、停用、额度耗尽、本地 RPM 窗口或并发已满时停止；鉴权、付费、请求级拒绝不重放。新请求独立选路。
   - `key_binding` / `session_header`: 默认 `key_binding: "rotate"`（按剩余额度逐请求选 key）。设为 `"session"` 后，网关按 `session_header`（默认 `x-session-affinity`）里的会话 id **把同一个 Pi 会话固定到一把 key**：同一会话内的后续轮次、工具续答、切换模型（同上游组）都沿用原 key；新会话按「已有绑定数 / `max_parallel`」分摊到可用 key（未设上限的 key 按绑定数平摊）。**只有首次请求成功后才落盘绑定**到 `~/.local/state/pool-signal/session-keys.json`（`POOL_SIGNAL_SESSION_KEYS` 可覆盖），网关重启/热重载后同一 session id 仍用原 key；首次请求失败不会占用绑定，但该次请求内仍固定原 key、不跨账号重放（上游明确拒绝时把错误交还调用方）。下一次请求（例如调用方重试）作为未绑定会话按可用 key 重新选路，成功后绑定到实际成功的 key。已绑定的 key 不可用（额度耗尽、冷却、限流、并发满、停用）时返回 429/原错误，绝不自动切到另一账号；绑定路由的单请求重试也不换号。若该上游启用 `probe_before_content`，新会话首个内容请求会先用最小固定 prompt 探测候选 key（不带用户内容与会话头）；探测失败可安全换下一把 key，探测通过后才发送真实内容并提交绑定。上游启用此模式时，缺少或非法会话头的请求直接 400 `session_header_required`，不会落到上游。注意：会话 id 必须由客户端发送——Pi 可在 `models.json` 的 provider `compat` 开启 `sendSessionAffinityHeaders: true`（`sessionAffinityFormat: "openai"`）让 Pi 自动带 `x-session-affinity`；`session_handoff` / `subagent` 会开新的 Pi 会话（新 session id），因此按新会话独立绑定，不继承旧会话的 key。
@@ -152,6 +154,15 @@ pool-gate -h | --help        # 显示帮助
 | 代码控制套接字 | `~/.local/state/pool-signal/reload/<pid>.sock` | `POOL_SIGNAL_STATE_DIR` |
 | 监听地址覆盖 | 配置内 `listen` | `POOL_SIGNAL_LISTEN` |
 | 关闭时在途连接宽限 | 300ms | `POOL_SIGNAL_SHUTDOWN_GRACE_MS` |
+
+## 本地额度与并发视图
+
+`pool-gate budget --group pirten` 只读本机网关；不带 `--group` 时，常规上游仍查各自的额度窗口。只筛选本地组时不解析 keyring 或环境变量中的 key，不调用 Pirten 的 API 或计费网页。组名不同请替换成配置里的 `name`。
+
+- **额度状态**：上游明确拒绝每日免费额度时显示“已耗尽”、原因和预计恢复时间（北京时间次日零点）。普通并发满不算日免耗尽。“未见耗尽”只表示没有有效的拒绝记录，不代表还有余额，也不推算累计计费。
+- **在途/上限**：这把 key 当前占用的请求槽数与 `max_parallel`（未设为 `-`）。组并发与排队另列。**活跃会话**按在途请求的会话 ID 去重，包括正在进行的首请求，不含排队、退避。**已绑会话**是已提交的绑定总数，含历史会话，不是并发。会话列需要 `key_binding: "session"`，不输出会话 ID。
+- 优先取回环 `/pool/status`，失败时标注本地快照及采样时间。只使用最近 90 秒且不早于配置修改的同组同名信号；缺失的实时数据为 `?`，不会显示成零。旧网关或离线时可从本地绑定文件统计已绑数。
+- `--json` 沿用每把 key 一项的数组。未确认额度仍为 `quota_state: "unknown"`；每日免费额度耗尽时 `quota_reason: "daily_free_quota"`，`exhausted_until` 为带时区的时间。本地组另有 `source`（`live` / `snapshot` / `unavailable`）、`sampled_at`、`inflight`、`max_parallel`、`active_sessions`、`bound_sessions`、`group_inflight`、`concurrency_limit`、`queued`，未知或不适用为 `null`。
 
 ## 工作仓选路
 

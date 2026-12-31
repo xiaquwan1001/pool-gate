@@ -61,7 +61,7 @@ HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选
 
 - `Pool` 的 key 状态（额度桶、冷却、exhausted、inflight、rpm 窗口）、key→上游组映射、端点健康状态在进程内存中维护；12h 桶缓存写 `buckets.json` 用于 24h 估算。
 - `server.ts` 通过 `GatewayServerOptions` 提供请求生命周期挂载点：`onRequest` 进入时、`routes` 在自定义路由匹配时、`transformRequest` 在 `POST /v1/*` 转发前改写请求体、`transformResponse` 在上游 2xx 响应流透传前改写响应流；均只作为可选接入点，不改变核心纯函数与 Pool 状态机。
-- 多上游配置：`upstreams: [{ name, url, weight?, health_check?, models?, protocol?, key_info?, concurrency_only_limit?, retry_policy?, key_binding?, session_header?, headers?, stream_buffer?, probe_before_content? }]`；旧 `upstream` 字段归一化为单元素 `default` 组。key 的 `upstream`/`group` 字段指定所属组，未指定落入默认上游；`keys[].max_parallel`（正整数）显式限制单 key 并发，优先于 `/key/info` 并在仅并发模式保留；转发与 `/key/info` 刷新都按目标端点解析 URL。
+- 多上游配置：`upstreams: [{ name, url, weight?, health_check?, models?, protocol?, key_info?, local_budget?, concurrency_only_limit?, retry_policy?, key_binding?, session_header?, headers?, stream_buffer?, probe_before_content? }]`；旧 `upstream` 字段归一化为单元素 `default` 组。key 的 `upstream`/`group` 字段指定所属组，未指定落入默认上游；`keys[].max_parallel`（正整数）显式限制单 key 并发，优先于 `/key/info` 并在仅并发模式保留；转发与 `/key/info` 刷新都按目标端点解析 URL。
 - 会话绑定：`key_binding: "session"` 的上游在选路前先按 `(upstream, session id)` 查找持久化绑定；已绑定的会话只尝试原 key（不可用即返回空，绝不换 key/上游）。首次出现的会话在可用 key 中按「已有绑定数 / `max_parallel`」分摊（未设上限按绑定数），并在请求成功后才落盘，因此失败的首请求不占用绑定，成功后的同一会话始终一把。绑定路由在请求内等价于强制 `same_key`；`computeSignal`/`nextRetryAfter` 按请求模型和会话头也只统计该会话绑定的 key，避免另一把健康 key 造成误报可用。
 - 内容探测：`upstreams[].probe_before_content: true` 时，在发送用户内容前先向候选 key 发最小固定 prompt（`openai-responses` 用 `/responses` + `input:"ping"`/`max_output_tokens:1`，`openai-chat` 用 `/chat/completions` + `messages:[{role:"user",content:"ping"}]`/`max_tokens:1`，非流式、不带客户端会话头）。探测的 key 级失败按失败矩阵记账后换下一把 key，不发送用户内容；探测通过后才发真实内容并固定该 key（会话绑定在探测通过后即提交）。探测请求不占 `max_attempts`，不进入审计内容计数；对 `rotate` 上游，探测通过后本次内容请求也固定该 key，避免内容已发出后再跨账号重放。**pirten 明确拒绝 ping/test/回复 ok 等纯测试/纯聊天/无工具调用请求，不能在该上游启用探测。**
 - 加权轮询把端点按 `weight` 展开为槽位并按计数器轮转；网络错误/5xx 将该端点标为不可用（指数退避 2/4/8/16/32/60s，到点后半开重试，成功清零）；应用层 4xx 不切换上游。`core.ts` 纯函数仍不感知上游，端点选择与健康转移都在 `upstreams.ts` / `Pool` 层。
@@ -151,6 +151,6 @@ HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选
 - `signal.rpm`: `window_s=60`、`saturated`、`saturated_keys`、`available_keys`
 - `signal.upstream`: `groups`、`degraded_groups`、`inflight`。`groups[组名]` 包含 `{ status, healthy, available_keys, enabled_keys, inflight, fail_count, unavailable_until, last_error }`；`status` 为 `healthy | degraded | exhausted | no_keys | unavailable`（`unavailable` 表示端点被动健康退避中，`exhausted` 表示组内启用 key 均不可用）。仅并发组另有 `concurrency_limit`、`queued`，`inflight` 统计整组占槽；满载不等于 key 不健康。`degraded_groups` 列出端点不可用或组内 key 因 upstream 错误冷却的组名；无多上游上下文时保持空 `groups` 与旧 `degraded_groups` 语义。
 - `data_sources`: key 数、启用数、刷新年龄
-- `keys[]`: 每 key 状态摘要（不含 key 明文；`signal --json` CLI 输出会删掉 `keys`）
+- `keys[]`: 每 key 状态摘要（不含 key 明文；`signal --json` CLI 输出会删掉 `keys`）。明确日免拒绝在 `exhausted_until` 有效期内带 `quota_reason: "daily_free_quota"`。会话绑定组另有 `max_parallel`、`bound_sessions`（调度器已提交的绑定数）和 `active_sessions`（在途内容请求的去重会话数；存在旧代或无会话的未跟踪槽位时为 `null`）。只传计数，不传标识。CLI 读取规则见[本地额度与并发视图](../README.md#本地额度与并发视图)。
 
 扩展或替换 `computeSignal` 时，如需兼容服务端 429 判定与现有消费者，建议保留上述同形字段（至少 `schema` / `state` / `severity` / `summary` / `retry` / `signal.rpm.available_keys`）；多上游聚合是增量字段，缺失或未知字段不应破坏旧消费者。
