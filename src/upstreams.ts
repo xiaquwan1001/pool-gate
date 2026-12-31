@@ -38,6 +38,8 @@ export interface UpstreamConfig {
 	workspace_policy?: WorkspacePolicy;
 	/** 是否拉取 /key/info 额度信息；默认 true，不支持该接口的上游显式设 false。 */
 	key_info?: boolean;
+	/** 不提供 /key/info 的上游可用本地拒绝和并发状态展示预算。 */
+	local_budget?: boolean;
 	/** 仅按端点并发调度，瞬时错误只在本次请求内退避；false 关闭端点预设。 */
 	concurrency_only_limit?: number | false;
 	/** Input modalities this endpoint has explicitly verified. Missing means legacy/unrestricted. */
@@ -98,6 +100,15 @@ function normalizeHealthCheck(raw: unknown): HealthCheckConfig | undefined {
 	return { interval_s, timeout_s };
 }
 
+function isPirten(url: string): boolean {
+	return URL.parse(url)?.origin === "https://api.pirten.com";
+}
+
+/** 缺省不写入配置对象，便于热升级已运行的 Pirten 端点。 */
+export function usesLocalBudget(u: UpstreamConfig): boolean {
+	return u.key_info === false && (u.local_budget ?? isPirten(u.url));
+}
+
 function normalizeUrl(raw: unknown): string {
 	return String(raw ?? "")
 		.trim()
@@ -131,9 +142,13 @@ export function normalizeUpstreams(rawUpstreams: unknown, legacyUpstream?: strin
 			? raw.models.map((m: unknown) => String(m).trim()).filter(Boolean)
 			: undefined;
 		const key_info = raw?.key_info === false ? false : undefined;
+		const local_budget = raw?.local_budget;
+		if (local_budget !== undefined && (typeof local_budget !== "boolean" || (local_budget && key_info !== false))) {
+			throw new Error("Invalid local_budget: requires key_info: false");
+		}
 		// 只匹配官方源，不根据可任意命名的组名或 key_info 本身猜测限流策略。
 		let concurrency_only_limit = raw?.concurrency_only_limit;
-		if (concurrency_only_limit === undefined && key_info === false && URL.parse(url)?.origin === "https://api.pirten.com") {
+		if (concurrency_only_limit === undefined && key_info === false && isPirten(url)) {
 			concurrency_only_limit = 32;
 		}
 		if (concurrency_only_limit !== undefined && concurrency_only_limit !== false &&
@@ -170,6 +185,7 @@ export function normalizeUpstreams(rawUpstreams: unknown, legacyUpstream?: strin
 			...(models && models.length ? { models } : {}),
 			...(workspace_policy ? { workspace_policy } : {}),
 			...(key_info === false ? { key_info: false } : {}),
+			...(local_budget !== undefined ? { local_budget } : {}),
 			...(concurrency_only_limit !== undefined ? { concurrency_only_limit } : {}),
 			...(concurrency_only_limit || raw?.retry_policy === "same_key" ? { retry_policy: "same_key" } : {}),
 			...(key_binding ? { key_binding } : {}),

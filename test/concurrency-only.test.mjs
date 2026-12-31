@@ -8,7 +8,8 @@ import test from "node:test";
 import { loadConfig, validateConfigObject } from "../src/config.ts";
 import { Pool } from "../src/pool.ts";
 import { createGatewayServer } from "../src/server.ts";
-import { normalizeUpstreams } from "../src/upstreams.ts";
+import { normalizeUpstreams, usesLocalBudget } from "../src/upstreams.ts";
+import { cstNextMidnightMs } from "../src/core.ts";
 
 const json = (res, status = 200, message = "busy", headers = {}) => {
 	res.writeHead(status, { "content-type": "application/json", ...headers });
@@ -20,6 +21,14 @@ test("Pirten preset is origin-specific, overridable and stable across config nor
 	const [preset] = normalizeUpstreams([base]);
 	assert.equal(preset.concurrency_only_limit, 32);
 	assert.equal(preset.retry_policy, "same_key");
+	assert.equal(usesLocalBudget(preset), true);
+	assert.equal(usesLocalBudget({ ...preset, local_budget: false }), false);
+	assert.equal(usesLocalBudget({ ...preset, key_info: true }), false);
+	for (const invalid of [{ local_budget: 1 }, { local_budget: true, key_info: true }]) {
+		const upstreams = [{ ...base, ...invalid }];
+		assert.throws(() => validateConfigObject({ upstreams }), /local_budget/);
+		assert.throws(() => normalizeUpstreams(upstreams), /local_budget/);
+	}
 	assert.deepEqual(normalizeUpstreams([preset]), [preset]);
 	for (const limit of [false, 8]) {
 		const [u] = normalizeUpstreams([{ ...base, concurrency_only_limit: limit }]);
@@ -29,6 +38,8 @@ test("Pirten preset is origin-specific, overridable and stable across config nor
 		const [u] = normalizeUpstreams([{ ...base, name: "pirten", url }]);
 		assert.equal(u.concurrency_only_limit, undefined);
 		assert.equal(u.retry_policy, undefined);
+		assert.equal(usesLocalBudget(u), false);
+		assert.equal(usesLocalBudget(normalizeUpstreams([{ ...u, local_budget: true }])[0]), true);
 	}
 	for (const bad of [0, -1, 0.5, true, "32", null]) {
 		const upstreams = [{ ...base, concurrency_only_limit: bad }];
@@ -115,6 +126,40 @@ test("32 slots are shared across keys; request 33 waits and resumes on the first
 	for (const k of pool.keys.values()) assert.deepEqual(k.rpmTimes, []);
 });
 
+test("signal distinguishes attempts, distinct active sessions and committed bindings without exposing IDs", async t => {
+	const held = [];
+	const { call, pool, group } = await fixture(t, res => held.push(res), {
+		limit: 4, keyConfig: [{ max_parallel: 3 }],
+	});
+	const stats = () => {
+		const signal = pool.computeSignal();
+		assert.doesNotMatch(JSON.stringify(signal), /private-|fake0/);
+		const k = signal.keys[0];
+		assert.equal(k.max_parallel, 3);
+		return [k.inflight, k.active_sessions, k.bound_sessions];
+	};
+	const first = call("private-a");
+	await t.waitFor(() => assert.equal(held.length, 1));
+	assert.deepEqual(stats(), [1, 1, 0]);
+	json(held.shift());
+	assert.equal((await first).status, 200);
+	assert.deepEqual(stats(), [0, 0, 1]);
+	const batch = Promise.all([call("private-a"), call("private-a"), call("private-b")]);
+	await t.waitFor(() => assert.equal(held.length, 3));
+	assert.deepEqual(stats(), [3, 2, 1]);
+	const extra = call("private-queued");
+	await t.waitFor(() => assert.equal(group().queued, 1));
+	assert.deepEqual(stats(), [3, 2, 1]);
+	for (const res of held.splice(0)) json(res);
+	await batch;
+	await t.waitFor(() => assert.equal(held.length, 1));
+	assert.deepEqual(stats(), [1, 1, 2]);
+	json(held.shift(), 429, "并发额度已满");
+	assert.equal((await extra).status, 429);
+	assert.deepEqual(stats(), [0, 0, 2]);
+	assert.equal(pool.computeSignal().keys[0].exhausted_until, null);
+});
+
 test("queued cancellation is removed without sending or consuming the next free slot", async t => {
 	let held;
 	const { call, group, hits } = await fixture(t, (res, id) => {
@@ -168,6 +213,7 @@ test("a 429 waits only for this request's Retry-After, then rejoins the queue wi
 	const first = call("first");
 	await t.waitFor(() => assert.ok(hits.length === 1 && group().inflight === 0));
 	assert.equal(pool.keys.get("k0").cooldownUntil, 0);
+	assert.equal(pool.computeSignal().keys[0].active_sessions, 0);
 	const other = call("other");
 	await t.waitFor(() => assert.ok(held));
 	await t.waitFor(() => assert.equal(group().queued, 1), { timeout: 3000 });
@@ -218,6 +264,13 @@ test("daily free quota 429 on unbound session does not replay in-request; next r
 	assert.equal(pool.state.sessionBindings.size, 0);
 	const exhausted = [...pool.keys.values()].find(k => k.exhaustedUntil > Date.now());
 	assert.ok(exhausted, "quota-rejected key must be marked exhausted");
+	const reset = cstNextMidnightMs(Date.now());
+	const row = pool.computeSignal().keys.find(k => k.name === exhausted.name);
+	assert.equal(row.quota_reason, "daily_free_quota");
+	assert.equal(row.exhausted_until, reset / 1000);
+	assert.equal(row.active_sessions, 0);
+	assert.equal(row.bound_sessions, 0);
+	assert.equal(pool.computeSignal(reset).keys.find(k => k.name === exhausted.name).quota_reason, undefined);
 	const second = await call("quota-session");
 	assert.equal(second.status, 200);
 	assert.equal(hits.length, 2);

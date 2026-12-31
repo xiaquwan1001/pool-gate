@@ -62,6 +62,7 @@ const UPSTREAM_FIELDS = new Set([
 	"models",
 	"workspace_policy",
 	"key_info",
+	"local_budget",
 	"concurrency_only_limit",
 	"retry_policy",
 	"key_binding",
@@ -173,6 +174,9 @@ export function validateConfigObject(raw: unknown, source = configPath()): Recor
 			if (item.key_info !== undefined && typeof item.key_info !== "boolean") {
 				throw new Error(`config ${source}: upstreams[${idx}].key_info 必须是布尔值`);
 			}
+			if (item.local_budget !== undefined && (typeof item.local_budget !== "boolean" || (item.local_budget && item.key_info !== false))) {
+				throw new Error(`config ${source}: upstreams[${idx}].local_budget 必须为布尔值，启用时需要 key_info: false`);
+			}
 			const cap = item.concurrency_only_limit;
 			if (cap !== undefined && cap !== false && (!Number.isSafeInteger(cap) || cap <= 0)) {
 				throw new Error(`config ${source}: upstreams[${idx}].concurrency_only_limit 必须是正整数或 false`);
@@ -226,18 +230,16 @@ export function validateConfigObject(raw: unknown, source = configPath()): Recor
 	return raw;
 }
 
-function normalizeEntries(group: unknown): KeyEntry[] {
+function normalizeEntries(group: unknown, resolveValue: (raw: unknown, upstream?: string) => string | undefined): KeyEntry[] {
 	const out: KeyEntry[] = [];
 	for (const item of Array.isArray(group) ? group : []) {
 		if (!item || typeof item !== "object") continue;
-		const value = expandSecret((item as any).value);
-		if (!value) continue;
-		const entry: KeyEntry = {
-			name: String((item as any).name || `key${out.length + 1}`),
-			value,
-		};
-		const upstream = (item as any).upstream ?? (item as any).group;
-		if (typeof upstream === "string" && upstream.trim()) entry.upstream = upstream.trim();
+		const name = item.upstream ?? item.group;
+		const upstream = typeof name === "string" ? name.trim() || undefined : undefined;
+		const value = resolveValue(item.value, upstream);
+		if (value === undefined) continue;
+		const entry: KeyEntry = { name: String(item.name || `key${out.length + 1}`), value };
+		if (upstream) entry.upstream = upstream;
 		if (Number.isSafeInteger((item as any).max_parallel) && (item as any).max_parallel > 0) {
 			entry.max_parallel = (item as any).max_parallel;
 		}
@@ -247,6 +249,15 @@ function normalizeEntries(group: unknown): KeyEntry[] {
 }
 
 export function loadConfig(): PoolConfig {
+	return readConfig();
+}
+
+/** 仅供 budget 展示；不解析无须查询 /key/info 的凭据，不能拿来转发。 */
+export function loadBudgetConfig(group?: string): PoolConfig {
+	return readConfig({ group });
+}
+
+function readConfig(budget?: { group?: string }): PoolConfig {
 	let raw: any = {};
 	try {
 		const parsed = JSON.parse(fs.readFileSync(configPath(), "utf8"));
@@ -256,8 +267,20 @@ export function loadConfig(): PoolConfig {
 	}
 	const upstreams = normalizeUpstreams(raw.upstreams, String(raw.upstream || DEFAULT_UPSTREAM));
 	const defaultUpstream = upstreams.find((u) => u.name === "default") ?? upstreams[0];
-	const keys = normalizeEntries(raw.keys);
-	const disabledKeys = normalizeEntries(raw.disabledKeys);
+	const resolveValue = (value: unknown, group?: string) => {
+		if (budget) {
+			const endpoint = upstreams.find(u => u.name === group) ?? defaultUpstream;
+			// 筛组前先分配缺省 key 名，避免 key2 在单组视图中变成 key1。
+			if ((budget.group && budget.group !== endpoint.name) || endpoint.key_info === false) {
+				return typeof value === "string" && value ? "" : undefined;
+			}
+		}
+		return expandSecret(value) || undefined;
+	};
+	const selected = (k: KeyEntry) => !budget?.group ||
+		(upstreams.find(u => u.name === k.upstream) ?? defaultUpstream).name === budget.group;
+	const keys = normalizeEntries(raw.keys, resolveValue).filter(selected);
+	const disabledKeys = normalizeEntries(raw.disabledKeys, resolveValue).filter(selected);
 	const cfg: PoolConfig = {
 		version: CONFIG_VERSION,
 		upstream: defaultUpstream?.url ?? String(raw.upstream || DEFAULT_UPSTREAM).replace(/\/+$/, ""),

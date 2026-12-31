@@ -81,6 +81,8 @@ export interface KeyState {
 	configuredMaxParallel?: number | null;
 	cooldownUntil: number;
 	exhaustedUntil: number;
+	/** 只记录明确的日免拒绝；与 exhaustedUntil 同时过期，不保留上游原文。 */
+	quotaReason?: "daily_free_quota";
 	failCount: number;
 	rpmTimes: number[];
 	inflight: number;
@@ -113,8 +115,14 @@ export interface PoolConfig {
 	audit?: boolean | { enabled?: boolean; maxEntries?: number; ttlMs?: number };
 }
 
+const DAILY_FREE_RE = /daily[ _-]+free[ _-]+quota|(?:今日|今天|当日|每日)的?免费额度/i;
+
+export function isDailyFreeQuota(body: string): boolean {
+	return DAILY_FREE_RE.test(httpErrorText(body));
+}
+
 export const BUDGET_RE =
-	/budget_exceeded|ExceededBudget|Budget has been exceeded|over budget|pool out of budget|Spend=.*Limit|Current cost.*Max budget|daily (?:free )?quota|used (?:your )?(?:daily|free|monthly)[^.]{0,24}quota|free quota (?:exhausted|exceeded|limit|used)|quota (?:exceeded|exhausted|limit reached)|insufficient[_ ]quota|超过预算|额度/i;
+	/budget_exceeded|ExceededBudget|Budget has been exceeded|over budget|pool out of budget|Spend=.*Limit|Current cost.*Max budget|daily (?:free )?quota|used (?:your )?(?:daily|free|monthly)[^.]{0,24}quota|free quota (?:exhausted|exceeded|limit|used)|quota (?:exceeded|exhausted|limit reached)|insufficient[_ ]quota|超过预算|(?<!并发)额度/i;
 export const RPM_RE = /per-key rate limit|rate limit exceeded|too many requests|\brpm\b/i;
 export const CONTEXT_TOO_LARGE_RE =
 	/context[ _-]?(?:window|length|too large|limit exceeded)|context_length_exceeded|maximum context|prompt is too long|input token count.*exceed|reduce the length of the messages|上下文.*(?:过长|超限)|超过.*上下文/i;
@@ -518,7 +526,7 @@ const FAILURE_RULES: FailureRule[] = [
 	{ match: (s) => s === 401 || s === 403, kind: "auth", reason: "auth", ...CREDENTIAL },
 	{ match: (s) => s === 402, kind: "payment", reason: "payment_required", ...CREDENTIAL },
 	{
-		match: (s, b) => s === 429 && BUDGET_RE.test(b),
+		match: (s, b) => s === 429 && (DAILY_FREE_RE.test(b) || BUDGET_RE.test(b)),
 		kind: "budget",
 		reason: "budget",
 		...CREDENTIAL,
@@ -589,6 +597,8 @@ export interface SignalContext {
 	upstreams: readonly UpstreamConfig[];
 	keyGroups?: ReadonlyMap<string, string> | Record<string, string>;
 	upstreamHealth?: ReadonlyMap<string, UpstreamHealth> | Record<string, UpstreamHealth>;
+	/** 只传计数，不让会话标识进入信号或调度策略。 */
+	sessions?: ReadonlyMap<string, { active_sessions: number | null; bound_sessions: number }>;
 	/** 整组并发，不受按会话、模型过滤候选 key 的影响。 */
 	concurrency?: ReadonlyMap<string, { inflight: number; queued: number }>;
 }
@@ -829,7 +839,9 @@ export function computeSignal(
 			disabled: k.disabled,
 			cooldown_until: k.cooldownUntil > nowMs ? Math.floor(k.cooldownUntil / 1000) : null,
 			exhausted_until: k.exhaustedUntil > nowMs ? Math.floor(k.exhaustedUntil / 1000) : null,
+			...(k.exhaustedUntil > nowMs && k.quotaReason ? { quota_reason: k.quotaReason } : {}),
 			inflight: k.inflight,
+			...(context?.sessions?.has(k.name) ? { max_parallel: k.maxParallel, ...context.sessions.get(k.name) } : {}),
 			last_error: k.lastError || null,
 			info_error: k.infoError || null,
 			buckets: Object.fromEntries(

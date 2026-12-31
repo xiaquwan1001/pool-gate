@@ -1,6 +1,7 @@
 import {
 	applyInfo,
 	failureCooldownMs,
+	isDailyFreeQuota,
 	makeKeyState,
 	normalizeInfo,
 	resolveBudgetUntil,
@@ -138,6 +139,7 @@ function upstreamFingerprint(u: UpstreamConfig): string {
 		models: u.models ?? [],
 		workspace_policy: u.workspace_policy ?? null,
 		key_info: u.key_info !== false,
+		local_budget: u.local_budget,
 		concurrency_only_limit: u.concurrency_only_limit || null,
 		retry_policy: u.retry_policy ?? "rotate",
 		key_binding: u.key_binding ?? "rotate",
@@ -168,6 +170,8 @@ class PoolState {
 	activeKeys = new Map<KeyState, string>();
 	waiters = new Map<string, Set<() => void>>();
 	sessionBindings = new Map<string, SessionBinding>();
+	// 可跨代共享。每个在途尝试一个对象，同一会话并行请求可独立释放。
+	activeSessions?: Map<KeyState, Set<{ session: string }>>;
 	rrCounter = 0;
 	cache: Record<string, Record<string, number>>;
 	lastProbe = new Map<string, number>();
@@ -227,6 +231,7 @@ export class Pool {
 				probing: undefined,
 				refreshPromise: null,
 				sessionBindings: new Map(),
+				activeSessions: undefined,
 				cache: {},
 			}),
 			probing: new WeakSet(),
@@ -299,6 +304,45 @@ export class Pool {
 		return undefined;
 	}
 
+	/** 复用新会话分摊口径；已提交的历史绑定不是实时并发。 */
+	sessionBindingCounts(upstream: string): Map<string, number> {
+		const load = new Map<string, number>();
+		for (const b of this.state.sessionBindings.values()) {
+			if (b.upstream === upstream) load.set(b.key, (load.get(b.key) ?? 0) + 1);
+		}
+		return load;
+	}
+
+	trackSessionAttempt(route: Route, headers: HeaderBag): (() => void) | undefined {
+		const session = sessionIdFor(route.upstream, headers);
+		if (!session) return;
+		const active = this.state.activeSessions ??= new Map();
+		const attempts = active.get(route.key) ?? new Set<{ session: string }>();
+		const attempt = { session };
+		attempts.add(attempt);
+		active.set(route.key, attempts);
+		return () => {
+			if (attempts.delete(attempt) && !attempts.size) active.delete(route.key);
+		};
+	}
+
+	private sessionCounts() {
+		const counts = new Map<string, { active_sessions: number | null; bound_sessions: number }>();
+		for (const u of this.upstreams) {
+			if (u.key_binding !== "session") continue;
+			const bound = this.sessionBindingCounts(u.name);
+			for (const key of this.keys.values()) {
+				if (this.state.keyGroup.get(key.name) !== u.name) continue;
+				const attempts = this.state.activeSessions?.get(key);
+				// 旧代在途、探测及无会话的编程调用不能当成零个活跃会话。
+				const active = (attempts?.size ?? 0) !== key.inflight ? null :
+					attempts ? new Set(Array.from(attempts, a => a.session)).size : 0;
+				counts.set(key.name, { active_sessions: active, bound_sessions: bound.get(key.name) ?? 0 });
+			}
+		}
+		return counts;
+	}
+
 	private availableSessionKey(
 		upstream: UpstreamConfig,
 		nowMs: number,
@@ -312,10 +356,7 @@ export class Pool {
 			candidates.push(k);
 		}
 		if (!candidates.length) return null;
-		const load = new Map<string, number>();
-		for (const b of this.state.sessionBindings.values()) {
-			if (b.upstream === upstream.name) load.set(b.key, (load.get(b.key) ?? 0) + 1);
-		}
+		const load = this.sessionBindingCounts(upstream.name);
 		// 新会话按「已有会话数 / 单 key 并发上限」分摊；无上限的 key 保持按会话数平摊。
 		const ratio = (k: KeyState) => {
 			const cap = k.maxParallel != null && k.maxParallel > 0 ? k.maxParallel : 1;
@@ -910,6 +951,8 @@ export class Pool {
 			const userBudget = userBudgetRejection(body, now);
 			if (userBudget) k.h24 = userBudget;
 			const until = resolveBudgetUntil(k, now, body);
+			if (isDailyFreeQuota(body)) k.quotaReason = "daily_free_quota";
+			else if (k.exhaustedUntil <= now) k.quotaReason = undefined;
 			k.exhaustedUntil = Math.max(k.exhaustedUntil, until);
 			k.cooldownUntil = 0;
 			k.lastStatus = "exhausted";
@@ -983,6 +1026,7 @@ export class Pool {
 				(!existing || u.name === existing.upstream.name)),
 			upstreamHealth: this.upstreamHealth,
 			keyGroups: this.state.keyGroup,
+			sessions: this.sessionCounts(),
 			concurrency: new Map(this.upstreams.filter(u => u.concurrency_only_limit).map(u => [u.name, {
 				inflight: this.groupInflight(u.name), queued: this.state.waiters.get(u.name)?.size ?? 0,
 			}])),

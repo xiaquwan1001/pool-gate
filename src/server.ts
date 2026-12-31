@@ -48,6 +48,7 @@ export interface GatewayPool {
 	acquireRoute(exclude?: Set<string>, opts?: RouteOptions): Route | null;
 	routeError?(model?: string, headers?: HeaderBag, workspace?: string | null): { status: number; code: string; message: string } | null;
 	commitSessionBinding?(route: Route): void;
+	trackSessionAttempt?(route: Route, headers: HeaderBag): (() => void) | undefined;
 	releaseKey(k: KeyState, success?: boolean): void;
 	noteFailure(
 		k: KeyState,
@@ -612,15 +613,19 @@ async function proxy(
 		noteAttempt(res, attempts);
 		if (requestBackoff || upstream.retry_policy === "same_key" || route.bound || upstream.probe_before_content) pinned = route;
 		// Both releaseKey and noteFailure consume the slot, including on the overflow path.
+		const endSession = pool.trackSessionAttempt?.(route, req.headers);
 		let settled = false;
-		const release = (success: boolean) => {
-			if (settled) return;
+		const settle = () => {
+			if (settled) return false;
 			settled = true;
-			pool.releaseKey(k, success);
+			endSession?.();
+			return true;
+		};
+		const release = (success: boolean) => {
+			if (settle()) pool.releaseKey(k, success);
 		};
 		const failAttempt = async (kind: string, detail: string, text = "", retryAfter?: string) => {
-			if (settled) return;
-			settled = true;
+			if (!settle()) return;
 			await pool.noteFailure(k, kind, { body: text, retryAfter, upstream });
 			const log = `[pool-gate] upstream=${upstream.name} key=${k.name} ${detail} kind=${kind}`;
 			if (!pinned) {
@@ -709,8 +714,7 @@ async function proxy(
 				if (res.headersSent || result.toolOutput || result.interrupted) {
 					noteTerminal(res, "stream_interrupted");
 					// Irreversible: no retry, including same_key and buffered tool deltas.
-					settled = true;
-					await pool.noteFailure(k, "upstream", { upstream });
+					if (settle()) await pool.noteFailure(k, "upstream", { upstream });
 					console.log(`[pool-gate] upstream=${upstream.name} key=${k.name} action=truncate reason=${reason}`);
 					// A committed tool delta followed by a bare socket reset invites an SDK retry.
 					// Only append an error when we own complete SSE frames (no arbitrary hook).

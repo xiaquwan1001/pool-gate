@@ -143,6 +143,7 @@ test("CLI: one keep-alive listener, continuous old SSE, 32 shared slots and FIFO
 	writeFileSync(g.server, g.green);
 	assert.match(await g.reload(), /code reload [a-f0-9]{12} -> [a-f0-9]{12}/);
 	assert.equal(await health(), "green");
+	assert.deepEqual((await g.status()).keys.map(k => k.active_sessions), [1, 1]);
 	const green = g.post("green", "b");
 	await t.waitFor(async () => assert.equal((await g.group()).queued, 2));
 	assert.equal((await g.group()).inflight, 32);
@@ -176,6 +177,7 @@ test("CLI: one keep-alive listener, continuous old SSE, 32 shared slots and FIFO
 	assert.equal((await g.group()).inflight, 0);
 	assert.equal((await g.group()).queued, 0);
 	assert.equal(g.hits.length, 35);
+	assert.deepEqual((await g.status()).keys.map(k => k.active_sessions), [0, 0]);
 	assert.deepEqual(g.pidInfo(), original);
 });
 
