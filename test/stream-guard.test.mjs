@@ -175,7 +175,7 @@ for (const retry of fixed ? ["rotate", "same_key"] : ["rotate"]) {
 					if (mode === "event") res.end(event({ type: "error", message: "transport error" }));
 				}, { retry, buffer, idle: 0.15, convert: mode === "event" });
 				const result = await g.call();
-				if (buffer) terminal(result, "stream_interrupted", true);
+				if (buffer) terminal(result, "stream_interrupted");
 				else {
 					assert.ok(!result.aborted && !result.headers["x-pool-error"]);
 					assert.ok(result.tail.includes('"code":"stream_interrupted"') && result.tail.includes('"partial_output":true'));
@@ -226,8 +226,32 @@ test("buffered Chat bridge: discard an undelivered local proposal, same key retr
 	assert.equal(g.inflight(), 0);
 });
 
+test("buffered same-key native Chat and Responses retry undelivered client function proposals", async t => {
+	const cases = [
+		{ path: chat, convert: false, tools: functions, first: tool, second: tool + done, expect: "tool_calls" },
+		{ path: responses, convert: false, tools: [{ type: "function", name: "sample" }], first: proposal,
+			second: proposal.replace("lost", "kept") + event({ type: "response.completed", response: { status: "completed" } }), expect: "kept" },
+	];
+	for (const c of cases) await t.test(c.path, async t => {
+		const g = await fixture(t, async (res, i) => {
+			start(res);
+			if (i === 1) {
+				res.write(c.first);
+				await delay(20);
+				return res.destroy();
+			}
+			res.end(c.second);
+		}, { retry: "same_key", buffer: true, convert: c.convert, single: true });
+		const r = await g.call({ path: c.path, tools: c.tools });
+		assert.equal(r.status, 200);
+		assert.ok(r.tail.includes(c.expect));
+		assert.equal(g.stats.upstream, 2);
+		assert.equal(g.stats.failures, 1);
+	});
+});
+
 test("buffered bridge: no proposal retry with hosted tools, hooks, incomplete error fragments or refusals", async t => {
-	for (const mode of ["hosted", "mixed", "unknown", "orphan", "hook", "cut", "refusal", "native"]) await t.test(mode, async t => {
+	for (const mode of ["hosted", "mixed", "unknown", "orphan", "hook", "cut", "refusal"]) await t.test(mode, async t => {
 		const g = await fixture(t, res => {
 			start(res);
 			res.write(mode === "unknown" ? proposal.replace("sample", "undeclared") : proposal);
@@ -237,9 +261,8 @@ test("buffered bridge: no proposal retry with hosted tools, hooks, incomplete er
 			if (mode === "cut") res.write('data: {"error":{');
 			res.end();
 		}, { ...bridged, hook: mode === "hook" ? s => s : undefined });
-		const result = await g.call({ tools: mode === "mixed" ? [...functions, { type: "web_search" }] : functions,
-			path: mode === "native" ? responses : chat });
-		terminal(result, mode === "refusal" ? "credential_risk" : "stream_interrupted", true);
+		const result = await g.call({ tools: mode === "mixed" ? [...functions, { type: "web_search" }] : functions });
+		terminal(result, mode === "refusal" ? "credential_risk" : "stream_interrupted");
 		g.check(1, mode === "refusal" ? 0 : 1);
 	});
 });
@@ -254,8 +277,8 @@ test("observer sees only error vocabulary; callback failures never change HTTP o
 	assert.equal((await g.call()).status, 403);
 	terminal(await g.call(), "credential_risk");
 	assert.deepEqual(events, [
-		{ phase: "http", status: 403, reason: "request", hints: ["permission_error", "unsupported", "client", "invalid"], committed: false, tool: false },
-		{ phase: "sse", status: 200, reason: "credential_risk", hints: [], committed: false, tool: false },
+		{ phase: "http", status: 403, reason: "request", hints: ["permission_error", "unsupported", "client", "invalid"], committed: false, tool: false, upstream: "primary" },
+		{ phase: "sse", status: 200, reason: "credential_risk", hints: [], committed: false, tool: false, upstream: "secondary" },
 	]);
 	g.check(2);
 });
@@ -323,7 +346,7 @@ test("a failed JSON response with tool output cannot be replayed", async (t) => 
 	const g = await fixture(t, (res) => json(res, 200, {
 		status: "failed", error: { message: "unknown" }, output: [{ type: "function_call" }],
 	}));
-	terminal(await g.call({ stream: false }), "stream_interrupted", true);
+	terminal(await g.call({ stream: false }), "stream_interrupted");
 	g.check(1, 1);
 });
 

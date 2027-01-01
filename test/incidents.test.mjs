@@ -18,7 +18,7 @@ const account = { code: "permission_error", message: "You have not accepted the 
 test("incident types: opt-in, bounded, no raw errors, semantic distinction even at identical status/code", t => {
 	const { dir, file, record, flush } = fixture(t);
 	const tag = `tag-${Math.random()}`;
-	const first = summarize("http", 403, "request", { ...account, message: account.message + tag, metadata: { message: "balance" } });
+	const first = summarize("http", 403, "request", { ...account, message: account.message + tag, metadata: { message: "balance" } }, false, false, "pirten");
 	assert.deepEqual(first.hints, ["permission_error", "not", "accepted", "current", "agreement"]);
 	record(first); flush();
 	assert.throws(() => statSync(file), { code: "ENOENT" });
@@ -27,16 +27,26 @@ test("incident types: opt-in, bounded, no raw errors, semantic distinction even 
 	assert.throws(() => statSync(file), { code: "ENOENT" });
 	chmodSync(dir, 0o700);
 	record(first); flush();
-	record(summarize("http", 403, "request", account));
-	record(summarize("http", 403, "request", { ...account, message: "unsupported client" }));
-	record(summarize("sse", 200, "credential_risk", account));
-	record(summarize("sse", 200, tag, { code: tag, input: "balance" }));
+	record(summarize("http", 403, "request", account, false, false, "pirten"));
+	record(summarize("http", 403, "request", { ...account, message: "unsupported client" }, false, false, "pirten"));
+	record(summarize("sse", 200, "credential_risk", account, false, false, "pirten"));
+	record(summarize("sse", 200, tag, { code: tag, input: "balance" }, false, false, "pirten"));
 	flush();
 	assert.equal(statSync(file).mode & 0o777, 0o600);
 	assert.ok(!readFileSync(file, "utf8").includes(tag));
 	const rows = readIncidents(dir);
 	assert.equal(rows.length, 4);
 	assert.equal(rows.find(r => r.hints.includes("agreement")).count, 2);
+	assert.ok(rows.every(r => r.upstream === "pirten"));
+	record(summarize("http", 403, "request", account, false, false, "default"));
+	flush();
+	assert.equal(readIncidents(dir).length, 5);
+	record(summarize("http", 403, "request", account, false, false, "pirten"));
+	record(summarize("http", 403, "request", { ...account, message: "unsupported client" }, false, false, "pirten"));
+	record(summarize("sse", 200, "credential_risk", account, false, false, "pirten"));
+	record(summarize("sse", 200, tag, { code: tag, input: "balance" }, false, false, "pirten"));
+	flush();
+	assert.equal(readIncidents(dir).length, 5);
 	assert.deepEqual(rows.filter(r => r.phase === "sse").map(r => r.hints), [[], []]);
 	assert.deepEqual(readIncidents(dir, Date.now() + 8 * 86400000), []);
 	writeFileSync(file, JSON.stringify([{ ...rows[0], hints: [tag] }]));
@@ -108,4 +118,40 @@ test("triage: one draft per type, busy deferral, explicit one-at-a-time dispatch
 	assert.equal(calls, 2);
 	config.auto_dispatch = 1;
 	assert.throws(() => sync(rows, opts));
+});
+
+test("triage: a reviewer on the incident's own upstream is not dispatched", t => {
+	const { dir, record, flush } = fixture(t);
+	mkdirSync(dir, { mode: 0o700 });
+	record(summarize("http", 429, "concurrency", { code: "rate_limit_error", message: "Your rolling allowance is too low." }, false, false, "pirten"));
+	flush();
+	const rows = readIncidents(dir);
+	assert.equal(rows[0].upstream, "pirten");
+	assert.ok(rows[0].hints.includes("rolling") && rows[0].hints.includes("allowance"));
+	const tasks = [];
+	const created = [];
+	function run(action, ...args) {
+		const value = flag => args[args.indexOf(flag) + 1];
+		if (action === "config") return { config: { auto_dispatch: 0, enabled: 1 } };
+		if (action === "list") return { tasks: [...tasks] };
+		if (action === "create") {
+			const task = { id: `t${tasks.length}`, state: "new", title: args[0], spec: value("--spec"), acceptance: value("--acceptance"),
+				cwd: value("--cwd"), role: value("--role"), idem_key: value("--key"), attempt: 0,
+				max_attempts: 1, locks: [{ resource: value("--lock"), amount: 1 }] };
+			tasks.push(task);
+			return { task };
+		}
+		if (action === "promote") { tasks.find(t => t.id === args[0]).state = "todo"; return {}; }
+		assert.equal(action, "dispatch");
+		created.push(value("--model"));
+		const task = tasks.find(t => t.state === "todo");
+		Object.assign(task, { state: "doing", attempt: 1 });
+		return { dispatched: [task] };
+	}
+	const opts = { run, model: "custom.ustc-pool/gpt-6.3-astra", canDispatch: () => true, modelGroups: new Set(["pirten"]) };
+	assert.deepEqual(sync(rows, opts), { created: 1, dispatched: 0 });
+	assert.equal(tasks[0].state, "new");
+	assert.deepEqual(sync(rows, { ...opts, modelGroups: new Set(["default"]) }), { created: 0, dispatched: 1 });
+	assert.equal(tasks[0].state, "doing");
+	assert.deepEqual(created, ["custom.ustc-pool/gpt-6.3-astra"]);
 });

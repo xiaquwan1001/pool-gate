@@ -103,21 +103,63 @@ export class ResponseInspection {
 	issue?: ResponseIssue;
 	terminal: "completed" | "incomplete" | undefined;
 	toolOutput = false;
-	// A proposed client function is not a hosted tool execution. Only the built-in
-	// Chat bridge can prove ownership of both the declaration and delivery.
+	// A proposed client function is not a hosted tool execution. When every tool
+	// output observed so far matches a declared client function (Chat or Responses
+	// shape), an undelivered buffered attempt can be discarded without replaying side effects.
 	functionDeltasOnly = true;
 	private proposals = new Set<string>();
+	private chatCalls = new Map<string, string>();
 	private readonly clientFunctions?: Set<string>;
 
 	constructor(tools?: unknown) {
-		if (Array.isArray(tools) && tools.length && tools.every(t => t?.type === "function" &&
-			typeof t.function?.name === "string" && t.function.name.length > 0)) {
-			this.clientFunctions = new Set(tools.map(t => t.function.name));
+		if (!Array.isArray(tools) || !tools.length) return;
+		const names: string[] = [];
+		for (const t of tools) {
+			const name = t?.type === "function"
+				? (typeof t?.function?.name === "string" ? t.function.name : typeof t?.name === "string" ? t.name : "")
+				: "";
+			if (!name) return;
+			names.push(name);
 		}
+		this.clientFunctions = new Set(names);
 	}
 	missingTerminal = false;
 	received = false;
 	interrupted = false;
+
+	/** True only when this tool evidence belongs to a declared client function. */
+	private clientToolEvidence(obj: any, type: string): boolean {
+		const item = obj?.item;
+		if ((type === "response.output_item.added" || type === "response.output_item.done") && item?.type === "function_call") {
+			if (!this.clientFunctions?.has(item.name) || typeof item.id !== "string" || !item.id) return false;
+			this.proposals.add(item.id);
+			return true;
+		}
+		if (type === "response.function_call_arguments.delta" || type === "response.function_call_arguments.done") {
+			return !item && this.proposals.has(obj?.item_id);
+		}
+		if (typeof type === "string" && type.startsWith("response.")) return false;
+		if (!Array.isArray(obj?.choices)) return false;
+		let ok = true;
+		for (const choice of obj.choices) {
+			const delta = choice?.delta ?? choice?.message;
+			const calls = delta?.tool_calls;
+			if (Array.isArray(calls)) {
+				for (const call of calls) {
+					const index = String(call?.index ?? 0);
+					const functionName = typeof call?.function?.name === "string" ? call.function.name : "";
+					if (functionName) {
+						const known = this.chatCalls.get(index);
+						if (!this.clientFunctions?.has(functionName) || (known && known !== functionName)) { ok = false; continue; }
+						this.chatCalls.set(index, functionName);
+					} else if (!this.chatCalls.has(index)) ok = false;
+				}
+			}
+			if (delta?.function_call) ok = false;
+			if (choice?.finish_reason === "tool_calls" && this.chatCalls.size === 0) ok = false;
+		}
+		return ok;
+	}
 
 	private inspectFrame(frame: string): void {
 		let name = "";
@@ -152,15 +194,7 @@ export class ResponseInspection {
 		const type = obj?.type ?? name;
 		if (hasToolOutput(obj, name)) {
 			this.toolOutput = true;
-			const item = obj?.item;
-			const proposal = (type === "response.output_item.added" || type === "response.output_item.done") &&
-				item?.type === "function_call" && this.clientFunctions?.has(item.name) && typeof item.id === "string" && item.id;
-			if (proposal) this.proposals.add(item.id);
-			const delta = (type === "response.function_call_arguments.delta" || type === "response.function_call_arguments.done") &&
-				!item && this.proposals.has(obj?.item_id);
-			if ((!proposal && !delta) || obj?.response || obj?.output || obj?.choices) {
-				this.functionDeltasOnly = false;
-			}
+			if (!this.clientToolEvidence(obj, type)) this.functionDeltasOnly = false;
 		}
 		const issue = responseIssue(obj, name);
 		if (issue) {

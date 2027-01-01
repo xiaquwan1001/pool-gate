@@ -27,7 +27,7 @@
 | `src/workspace.ts` | 解析本机客户端工作目录、校验上游目录名单并匹配；不查询文件系统或缓存路径 |
 | `src/request-guard.ts` | 内置反代在占用前检查原始、转换后和出站请求；启用方式及可信计量见 [请求保护](../README.md#请求保护显式启用) |
 | `src/upstream-error.ts` / `src/response-stream.ts` | 提取上游协议错误，逐帧检查后再转换、缓冲或透传；已提交或存在工具副作用风险时不再重放 |
-| `src/incidents.ts` | 可选的错误语义词表和有界聚合，不执行任务板命令；见[异常复核](triage.md) |
+| `src/incidents.ts` | 可选的错误语义词表、上游组名和有界聚合，不执行任务板命令；见[异常复核](triage.md) |
 | `src/audit.ts` | 可选有界内存审计；finish/close 只结算一次，不持有正文 |
 | `src/cli.ts` / `src/main.ts` | `serve` / `budget` / `keys` / `signal` / `reload`、SIGHUP 配置热重载 |
 | `src/listener.ts` / `src/control.ts` / `src/reload.ts` | 固定 HTTP 监听器、独立 Unix 控制客户端、候选加载与按请求切换 |

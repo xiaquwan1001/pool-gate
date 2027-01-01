@@ -17,6 +17,7 @@ const vocabulary = new Set((
 	"not no never required missing invalid inactive disabled suspended deactivated expired active accepted accept current agreement terms " +
 	"permission unauthorized denied forbidden unsupported allowed client proxy relay account key subscription plan payment billing " +
 	"balance credits insufficient budget exceeded exhausted quota free daily reset rate limit concurrent concurrency parallel tasks " +
+	"rolling allowance dashboard review progress status low " +
 	"capacity overload overloaded busy unavailable temporarily retry later timeout connection closed disconnected stream " +
 	"interrupted incomplete failed error model input tool tools context tokens length maximum turns session " +
 	"账号 账户 禁用 过期 未激活 失活 协议 未签署 未接受 客户端 中转 不支持 权限 余额 不足 额度 免费 每日 并发 限制 上限 限流 超时 重试 断开 连接 模型 工具 会话"
@@ -33,6 +34,8 @@ export interface Incident {
 	hints: string[];
 	committed: boolean;
 	tool: boolean;
+	/** Configured upstream group that produced the failure; never a URL or key. */
+	upstream: string;
 }
 export interface IncidentRow extends Incident {
 	id: string;
@@ -41,17 +44,19 @@ export interface IncidentRow extends Incident {
 	count: number;
 }
 
-export function summarize(phase: Phase, status: number, reason: string, error: unknown, committed = false, tool = false): Incident {
+const upstreamName = (value: unknown) => typeof value === "string" && /^[A-Za-z0-9._-]{1,40}$/.test(value) ? value : "";
+
+export function summarize(phase: Phase, status: number, reason: string, error: unknown, committed = false, tool = false, upstream = ""): Incident {
 	const text = reason === "credential_risk" ? "" : errorText(error).slice(0, 2048).toLowerCase();
 	const hints = new Set<string>();
 	for (const word of text.match(/[a-z0-9_-]+/g) ?? []) if (vocabulary.has(word)) hints.add(word);
 	for (const word of chinese) if (text.includes(word)) hints.add(word);
-	return { phase, status, reason: reasons.has(reason) ? reason : "unknown", hints: [...hints].slice(0, 16), committed, tool };
+	return { phase, status, reason: reasons.has(reason) ? reason : "unknown", hints: [...hints].slice(0, 16), committed, tool, upstream: upstreamName(upstream) };
 }
 
 function fingerprint(event: Incident): string {
 	return createHash("sha256").update(JSON.stringify([
-		event.phase, event.status, event.reason, event.hints, event.committed, event.tool,
+		event.phase, event.status, event.reason, event.hints, event.committed, event.tool, event.upstream,
 	])).digest("hex").slice(0, 24);
 }
 
@@ -62,10 +67,12 @@ export function incidentDir() { return path.join(stateDir(), "incidents"); }
 export function readIncidents(dir = incidentDir(), now = Date.now()): IncidentRow[] {
 	const rows = readJson<IncidentRow[]>(path.join(dir, "types.json"), []);
 	if (!Array.isArray(rows)) return [];
-	return rows.slice(0, MAX_TYPES).filter(r => r && Object.keys(r).length === 10 && ["probe", "http", "sse", "json", "connection"].includes(r.phase) &&
+	return rows.slice(0, MAX_TYPES).filter(r => r && Object.keys(r).length === 11 && ["probe", "http", "sse", "json", "connection"].includes(r.phase) &&
 		Number.isInteger(r.status) && r.status >= 0 && r.status <= 599 && (reasons.has(r.reason) || r.reason === "unknown") &&
 		Array.isArray(r.hints) && r.hints.length <= 16 && r.hints.every((h: string) => vocabulary.has(h)) &&
-		typeof r.committed === "boolean" && typeof r.tool === "boolean" && Number.isSafeInteger(r.count) && r.count > 0 &&
+		typeof r.committed === "boolean" && typeof r.tool === "boolean" &&
+		typeof r.upstream === "string" && (r.upstream === "" || /^[A-Za-z0-9._-]{1,40}$/.test(r.upstream)) &&
+		Number.isSafeInteger(r.count) && r.count > 0 &&
 		Number.isSafeInteger(r.first) && Number.isSafeInteger(r.last) && r.first <= r.last && r.last <= now && r.last > now - WEEK &&
 		r.id === fingerprint(r));
 }
