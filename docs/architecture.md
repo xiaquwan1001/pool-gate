@@ -26,7 +26,8 @@
 | `src/responses.ts` | Chat Completions 与 Responses 请求、JSON 及 SSE 事件的格式转换 |
 | `src/workspace.ts` | 解析本机客户端工作目录、校验上游目录名单并匹配；不查询文件系统或缓存路径 |
 | `src/request-guard.ts` | 内置反代在占用前检查原始、转换后和出站请求；启用方式及可信计量见 [请求保护](../README.md#请求保护显式启用) |
-| `src/upstream-error.ts` / `src/response-stream.ts` | 提取上游协议错误，逐帧检查后再转换、缓冲或透传；已提交或出现工具输出后不再重放 |
+| `src/upstream-error.ts` / `src/response-stream.ts` | 提取上游协议错误，逐帧检查后再转换、缓冲或透传；已提交或存在工具副作用风险时不再重放 |
+| `src/incidents.ts` | 可选的错误语义词表和有界聚合，不执行任务板命令；见[异常复核](triage.md) |
 | `src/audit.ts` | 可选有界内存审计；finish/close 只结算一次，不持有正文 |
 | `src/cli.ts` / `src/main.ts` | `serve` / `budget` / `keys` / `signal` / `reload`、SIGHUP 配置热重载 |
 | `src/listener.ts` / `src/control.ts` / `src/reload.ts` | 固定 HTTP 监听器、独立 Unix 控制客户端、候选加载与按请求切换 |
@@ -106,6 +107,7 @@ HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选
 | `422` 含预算关键词 | `budget`（budget） | 刷新 key 额度后 `exhaustedUntil = max(..., reset 兜底)` | 是 |
 | `429` + 预算/每日免费额度关键词 | `budget`（budget） | 同上 | 是（默认 rotate；`same_key`/会话绑定请求不换） |
 | `429` + 其他（RPM） | `rpm`（rate_limit） | `cooldownUntil = now + clamp(Retry-After||2s, 1..60s)`，`failCount++` | 是 |
+| `401/403` 明确账号失活、未接受协议（含 `permission_error`） | `account_inactive` | 进程内停用，未绑定的新请求避开；绑定会话后续本地 403 | 否，不重放内容 |
 | `403` 客户端限制 | `request`（client_not_allowed） | 不冷却或停用 key | 否 |
 | `401/403`（非客户端限制或内容拒绝） | `auth`（auth） | 本进程内 `disabled=true` | 是 |
 | 任意错误状态 + 内容/隐私拒绝文本，或 2xx 内嵌 SSE/JSON 错误 / Responses failed 命中内容拒绝 | `request`（content_refusal，requestScoped） | 不记失败，不冷却/停用 key，不标记端点不可用；SSE 已开始后仅结束本次流 | 否，单次尝试且不重放给其他 key/上游 |
@@ -118,9 +120,13 @@ HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选
 | `400` 其他 | `request`（invalid_request） | 同上 | 否 |
 | 其他 `4xx` / 未知 | `request`（client_error）/ `passthrough` | 同上 | 否 |
 
-凭证问题（`auth` / `payment` / `budget` / `rpm` / `upstream`，`credential: true`）会冷却或停用 key 并轮换；请求问题（`request` / `passthrough` / `credential_risk`，`requestScoped: true`）不连累健康 key；凭据风险不透传原文。
+凭证问题（`auth` / `account_inactive` / `payment` / `budget` / `rpm` / `upstream`，`credential: true`）按上表冷却或停用 key；请求问题（`request` / `passthrough` / `credential_risk`，`requestScoped: true`）不连累健康 key；凭据风险不透传原文。
 
 `budget` 的 reset 优先级：已刷新额度桶正在耗尽 → 错误体里出现的 `3h/12h/24h` 对应桶 reset → `h24.reset` → CST 次日零点；最终不早于 `now + 300s`（若前面没有更晚的 reset）。全不可用且符合条件时返回 `429 + Retry-After + x-pool-state`。
+
+## 流结算
+
+断流与缺终帧不是成功。已发出响应头、终帧、无法安全分类的残片、明确拒绝、取消或工具副作用风险都阻止透明重试。普通未提交传输错误仍走原退避。仅当开启整包缓冲、没有响应钩子且本次请求已固定 key，完整事件之间的 EOF 也可丢弃缓冲后在原路由重试。内置 Chat → Responses 桥若请求只声明客户端函数、上游函数项目名与声明一致且参数增量可匹配项目 ID，未交付的函数提议也可安全丢弃；托管工具、混合声明、未知项目和错误事件不享有此例外。截断日志的 `blocked_by` 区分已提交、终帧、工具输出和不确定中断。
 
 ## 超时与等待预算（分层契约）
 
@@ -130,7 +136,7 @@ HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选
 | --- | --- | --- | --- |
 | 等响应头 + 上游 socket 静默 | `timeout_s`（默认 1200s） | 单次尝试的 `ClientRequest.setTimeout`；等待响应头与读取响应体都生效；任意 socket 数据都会刷新，慢速滴流可延长总耗时 | 当前尝试按 `upstream` 失败记账（仅并发模式不触发共享冷却），未提交时按策略轮换/重试 |
 | 流式首块 | `first_byte_timeout_s`（默认 120s，0 关闭） | **收到上游响应头后**才开始，到首个 SSE 数据前为止；不包含等待响应头时间 | `first_byte_timeout`：仅在允许重放时按端点策略重试；绑定路由不换 key |
-| 响应体静默 | `stream_idle_timeout_s`（默认 300s，0 关闭） | 非流式缓冲从收到响应头起；流式收到首块后按块/读取重置；等待客户端 `drain` 期间暂停计时 | `stream_idle_timeout`：记账并断开客户端 |
+| 响应体静默 | `stream_idle_timeout_s`（默认 300s，0 关闭） | 非流式缓冲从收到响应头起；流式收到首块后按块/读取重置；等待客户端 `drain` 期间暂停计时 | `stream_idle_timeout`：未提交时按流结算规则判断，已提交则终止 |
 | 单请求重试等待 | 60s 计划预算（`same_key` / 绑定路由） | 只计计划退避、`Retry-After` 与并发冷却补等；不含网络/上游处理时间和定时器容差 | 剩余不足则不截短、直接返回最后错误；客户端断开立即取消 |
 | 关闭清理宽限 | `gateway.close(graceMs)` 默认 1000ms；CLI `POOL_SIGNAL_SHUTDOWN_GRACE_MS` 默认 300ms（硬退出 `grace+1s`） | 从关闭开始计时，先断空闲连接，再给在途连接收尾窗口 | 宽限到点 `closeAllConnections()` 强制断开；不计入任何请求超时预算 |
 

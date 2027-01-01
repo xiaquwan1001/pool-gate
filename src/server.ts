@@ -8,7 +8,7 @@ import { Readable } from "node:stream";
 import { createBrotliDecompress, createUnzip } from "node:zlib";
 
 import { failureCooldownMs, HOP_HEADERS, isRequestScopedFailure, parseRetryAfterSeconds, type KeyState } from "./core.ts";
-import { classifyTerminal, poolError, type UpstreamErrorCode } from "./upstream-error.ts";
+import { classifyTerminal, httpErrorText, poolError, type UpstreamErrorCode } from "./upstream-error.ts";
 import { bufferedFrames, jsonIssue, MAX_BUFFER_BYTES, ResponseInspection, type ResponseIssue } from "./response-stream.ts";
 import type { HeaderBag, PinnedBlock, Route, RouteOptions } from "./pool.ts";
 import { chatToResponsesRequest, createResponsesToChatStream, responsesToChatResponse } from "./responses.ts";
@@ -18,6 +18,7 @@ import type { PoolConfig } from "./core.ts";
 import { guardRequest, inspectRequestPayload, isProtectedUpstream, safeGuardError, type GuardErrorCode, type RequestGuardOptions } from "./request-guard.ts";
 import { createAudit, noteAttempt, noteInput, noteTerminal, type AuditRecord } from "./audit.ts";
 import { createListener } from "./listener.ts";
+import { summarize, type Incident, type Phase } from "./incidents.ts";
 import { requestWorkspace, workspaceAllowed, WORKSPACE_ERROR, WORKSPACE_HEADER } from "./workspace.ts";
 
 export interface GatewayServer {
@@ -116,6 +117,8 @@ export interface GatewayServerOptions extends RequestGuardOptions {
 	transformRequest?: TransformRequest;
 	/** 上游成功响应流透传前改写；返回新可读流（或 undefined 保持原流）。 */
 	transformResponse?: TransformResponse;
+	/** Sanitized failure metadata only; the observer never decides routing. */
+	onIncident?: (event: Incident) => void;
 }
 
 function sendJson(
@@ -458,6 +461,10 @@ async function proxy(
 		sendJson(res, 400, safeGuardError(code), { "x-pool-error": code });
 		return false;
 	}
+	function observe(phase: Phase, status: number, reason: string, error?: unknown, tool = false) {
+		try { options.onIncident?.(summarize(phase, status, reason, error, res.headersSent, tool)); }
+		catch { /* monitoring must never affect settlement or retries */ }
+	}
 	const excluded = new Set<string>();
 	const limit = Number(cfg.max_attempts);
 	const maxAttempts = Number.isSafeInteger(limit) ? Math.max(1, limit) : 6;
@@ -584,10 +591,11 @@ async function proxy(
 				console.log(`[pool-gate] upstream=${upstream.name} key=${k.name} probe=ok path=${path}`);
 				pool.commitSessionBinding?.(route);
 			} else if (probe.error) {
-				markFailure(`probe_${probe.error}`);
+				observe("probe", 0, "connection_error");
+				markFailure("probe_connection_error");
 				await pool.noteFailure(k, "upstream", { upstream });
 				excluded.add(k.name);
-				console.log(`[pool-gate] upstream=${upstream.name} key=${k.name} probe=error error=${probe.error} action=rotate path=${path}`);
+				console.log(`[pool-gate] upstream=${upstream.name} key=${k.name} probe=error error=connection_error action=rotate path=${path}`);
 				last = { status: 502, headers: { "x-pool-error": "upstream_unavailable" }, body: Buffer.from(JSON.stringify(poolError("upstream_unavailable"))) };
 				continue;
 			} else {
@@ -595,6 +603,7 @@ async function proxy(
 					? (pool.classifyResponse(429, probeText) === "budget" ? "budget" : "upstream")
 					: pool.classifyResponse(probeStatus, probeText);
 				const kind = requestBackoff && classified === "rpm" ? "concurrency" : classified;
+				observe("probe", probeStatus, kind, probeIssue?.error ?? httpErrorText(probeText));
 				if (!probeIssue && isRequestScopedFailure(kind)) {
 					pool.releaseKey(k, false);
 					const native = path === "/v1/responses";
@@ -630,6 +639,11 @@ async function proxy(
 			if (!settle()) return;
 			await pool.noteFailure(k, kind, { body: text, retryAfter, upstream });
 			const log = `[pool-gate] upstream=${upstream.name} key=${k.name} ${detail} kind=${kind}`;
+			if (kind === "account_inactive") {
+				console.log(`${log} action=return reason=account_inactive path=${path}`);
+				retryAllowed = false;
+				return;
+			}
 			if (!pinned) {
 				excluded.add(k.name);
 				console.log(`${log} action=rotate path=${path}`);
@@ -683,6 +697,7 @@ async function proxy(
 			const jsonResponse = /(?:application\/json|\+json)\b/i.test(upRes.headers["content-type"] ?? "");
 			const sse = isSseHeaders(upRes.headers) || (!httpError && clientStreaming && !jsonResponse);
 			if (upRes.headers["x-pool-error"] === "credential_risk") {
+				observe("http", status, "credential_risk");
 				upRes.req.destroy();
 				release(false);
 				if (!clientGone) sendTerminalError(res, "credential_risk", native, false);
@@ -696,6 +711,9 @@ async function proxy(
 				return;
 			}
 			const issue = result.issue;
+			if (issue?.code || result.failure) {
+				observe(httpError ? "http" : sse ? "sse" : "json", status, issue?.code ?? result.failure!, issue?.error, result.toolOutput);
+			}
 			if (issue?.code) {
 				const cause = classifyTerminal(issue.code, attempts, res.headersSent || !!result.toolOutput);
 				noteTerminal(res, cause.classification);
@@ -713,11 +731,19 @@ async function proxy(
 			if (result.failure) {
 				const reason = result.failure;
 				markFailure(reason);
-				if (res.headersSent || result.toolOutput || result.interrupted) {
+				// Only a completely private attempt can be discarded. No alternate key,
+				// response hook, hosted tools, ambiguous fragment or explicit rejection.
+				const privateStream = pinned && sse && !httpError && !options.transformResponse &&
+					(upstream.stream_buffer ?? cfg.stream_buffer) && !result.terminal && !issue &&
+					(!result.interrupted || result.missingTerminal);
+				const retryProposals = privateStream && clientStreaming && convertResponses && result.functionDeltasOnly;
+				const blockedBy = res.headersSent ? "committed" : result.terminal ? "terminal" :
+					result.toolOutput && !retryProposals ? "tool_output" :
+					result.interrupted && !privateStream ? "interrupted" : undefined;
+				if (blockedBy) {
 					noteTerminal(res, "stream_interrupted");
-					// Irreversible: no retry, including same_key and buffered tool deltas.
 					if (settle()) await pool.noteFailure(k, "upstream", { upstream });
-					console.log(`[pool-gate] upstream=${upstream.name} key=${k.name} action=truncate reason=${reason}`);
+					console.log(`[pool-gate] upstream=${upstream.name} key=${k.name} action=truncate reason=${reason} blocked_by=${blockedBy}`);
 					// A committed tool delta followed by a bare socket reset invites an SDK retry.
 					// Only append an error when we own complete SSE frames (no arbitrary hook).
 					if (res.headersSent && !(sse && result.toolOutput && !options.transformResponse)) res.destroy();
@@ -746,6 +772,7 @@ async function proxy(
 			const classified = pool.classifyResponse(status, text);
 			const kind = requestBackoff && classified === "rpm" ? "concurrency" : classified;
 			const retryAfter = upRes.headers["retry-after"];
+			observe("http", status, kind, issue?.error);
 			if (isRequestScopedFailure(kind)) {
 				release(false);
 				if (kind === "credential_risk") sendTerminalError(res, "credential_risk", native, false);
@@ -761,6 +788,7 @@ async function proxy(
 				if (!clientGone && !res.writableEnded) res.destroy();
 				return;
 			}
+			observe("connection", 0, "connection_error");
 			markFailure("connection_error");
 			await failAttempt("upstream", "error=connection_error");
 			last = { status: 502, headers: { "x-pool-error": "upstream_unavailable" }, body: Buffer.from(JSON.stringify(poolError("upstream_unavailable"))) };
@@ -772,7 +800,7 @@ async function proxy(
 	const payload = pool.computeSignal(undefined, requestModel, req.headers, workspace);
 	const unavailableStates = ["quota_cooldown", "rpm_throttled", "upstream_blocked"];
 	const availableKeys = payload?.signal?.rpm?.available_keys;
-	if (last && !pinned && availableKeys === 0 && unavailableStates.includes(payload.state)) {
+	if (last && retryAllowed && !pinned && availableKeys === 0 && unavailableStates.includes(payload.state)) {
 		last = null;
 	}
 	if (last) {
@@ -811,7 +839,10 @@ interface ResponseResult {
 	issue?: ResponseIssue;
 	failure?: string;
 	interrupted?: boolean;
+	missingTerminal?: boolean;
+	terminal?: ResponseInspection["terminal"];
 	toolOutput?: boolean;
+	functionDeltasOnly?: boolean;
 }
 
 function waitForDrain(res: http.ServerResponse): Promise<void> {
@@ -839,7 +870,7 @@ async function consumeResponse(
 ): Promise<ResponseResult> {
 	const { res } = ctx;
 	const httpError = upRes.status < 200 || upRes.status >= 300;
-	const inspect = new ResponseInspection();
+	const inspect = new ResponseInspection(convert && sse && !hook ? request?.tools : undefined);
 	const streams: Readable[] = [upRes.res];
 	let timer: NodeJS.Timeout | undefined;
 	let failure: string | undefined;
@@ -946,10 +977,12 @@ async function consumeResponse(
 	}
 	if (inspect.terminal === "incomplete") noteTerminal(res, "incomplete");
 	if (inspect.issue) failure = sse ? "upstream_error_event" : "upstream_error_body";
-	if (!failure && sse && !inspect.terminal) failure = "stream_missing_terminal";
+	if (inspect.missingTerminal && !inspect.issue) failure = "stream_missing_terminal";
+	else if (!failure && sse && !inspect.terminal) failure = "stream_interrupted";
 	return {
 		issue: inspect.issue, failure: failure ?? (inspect.interrupted ? "stream_interrupted" : undefined),
-		interrupted: inspect.interrupted, toolOutput: inspect.toolOutput,
+		interrupted: inspect.interrupted, missingTerminal: inspect.missingTerminal, terminal: inspect.terminal,
+		toolOutput: inspect.toolOutput, functionDeltasOnly: inspect.functionDeltasOnly,
 	};
 }
 

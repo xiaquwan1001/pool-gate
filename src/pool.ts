@@ -395,9 +395,15 @@ export class Pool {
 		const supporting = this.upstreams.filter((u) => supportsModel(u, model));
 		if (!supporting.length) return null;
 		const eligible = supporting.filter(u => workspaceAllowed(u.workspace_policy, workspace));
-		if (eligible.length < supporting.length) {
-			const bound = this.existingSessionBinding(model, headers);
-			if (!eligible.length || (bound && !eligible.includes(bound.upstream))) return WORKSPACE_ERROR;
+		const bound = this.existingSessionBinding(model, headers);
+		if (!eligible.length || (bound && !eligible.includes(bound.upstream))) return WORKSPACE_ERROR;
+		if (bound) {
+			const k = this.keys.get(bound.binding.key);
+			if (k?.disabled && k.lastError === "account_inactive" && this.state.keyGroup.get(k.name) === bound.upstream.name) {
+				// A previously successful session cannot change account. Do not advertise
+				// a short Retry-After for an operator action.
+				return { status: 403, code: "account_inactive", message: "The bound account needs attention. Restore access or start a new session." };
+			}
 		}
 		const routable = eligible.some((u) => u.key_binding !== "session" || !!sessionIdFor(u, headers));
 		if (routable) return null;
@@ -486,6 +492,10 @@ export class Pool {
 			} else {
 				if (wasDisabled.has(item.name)) {
 					prev.disabled = false;
+					if (prev.lastError === "account_inactive" || prev.lastError === "auth") {
+						prev.lastError = "";
+						prev.lastStatus = "unknown";
+					}
 					updatedKeys.add(item.name);
 					refreshSet.add(item.name);
 				}
@@ -915,8 +925,8 @@ export class Pool {
 
 	releaseKey(k: KeyState, success = false): void {
 		// 并发成功不能解除同一把 key 上尚未到期的付费、鉴权或额度拒绝。
-		const hold = k.disabled || Math.max(k.cooldownUntil, k.exhaustedUntil) > this.now();
-		if (success && !(hold && this.upstreamForKey(k).concurrency_only_limit)) {
+		const hold = Math.max(k.cooldownUntil, k.exhaustedUntil) > this.now();
+		if (success && !k.disabled && !(hold && this.upstreamForKey(k).concurrency_only_limit)) {
 			k.cooldownUntil = 0;
 			k.failCount = 0;
 			k.lastStatus = "ok";
@@ -957,10 +967,10 @@ export class Pool {
 			k.cooldownUntil = 0;
 			k.lastStatus = "exhausted";
 			k.lastError = "budget";
-		} else if (kind === "auth") {
+		} else if (kind === "auth" || kind === "account_inactive") {
 			k.disabled = true;
-			k.lastStatus = "auth";
-			k.lastError = "auth";
+			k.lastStatus = kind;
+			k.lastError = kind;
 		} else if (kind === "payment") {
 			const delayMs = failureCooldownMs("payment", k.failCount);
 			k.cooldownUntil = Math.max(k.cooldownUntil, now + delayMs);

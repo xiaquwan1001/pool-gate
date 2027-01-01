@@ -30,6 +30,7 @@ export type FailureKind =
 	| "budget"
 	| "rpm"
 	| "auth"
+	| "account_inactive"
 	| "payment"
 	| "upstream"
 	| "request"
@@ -501,6 +502,10 @@ const REQUEST_SCOPED: Pick<FailureClassification, "credential" | "requestScoped"
 const CLIENT_NOT_ALLOWED_RE =
 	/permission_error|unsupported (?:client|client type)|client not allowed|不支持脚本|不支持.*中转|中转转发/i;
 
+// permission_error is also used for account prerequisites. Only trust explicit
+// evidence in protocol error fields, not the generic code or echoed request.
+const INACTIVE_ACCOUNT_RE = /\b(?:not (?:yet )?accepted (?:the )?(?:[a-z-]+ ){0,5}agreement|agreement_not_accepted|(?:account|api[ _-]?key)[ _-](?:(?:is|has been) )?(?:inactive|not active|disabled|deactivated|suspended|expired))\b|(?:尚未|未)(?:接受|同意|签署).{0,16}协议|(?:账号|账户|API[ _-]?key)(?:已|处于)?(?:失活|未激活|停用|禁用|冻结|过期)/i;
+
 const FAILURE_RULES: FailureRule[] = [
 	// A credential warning explicitly about request/input content is terminal and request-scoped.
 	{
@@ -515,6 +520,12 @@ const FAILURE_RULES: FailureRule[] = [
 		kind: "request",
 		reason: "content_refusal",
 		...REQUEST_SCOPED,
+	},
+	{
+		match: (s, b) => (s === 401 || s === 403) && INACTIVE_ACCOUNT_RE.test(b),
+		kind: "account_inactive",
+		reason: "account_inactive",
+		...CREDENTIAL,
 	},
 	// 客户端指纹/中转限制属于请求级拒绝：不冷却或停用 key。
 	{

@@ -105,6 +105,19 @@ test("classifyFailure/classifyResponse cover the error matrix", () => {
 	}
 });
 
+test("403 permission errors: explicit inactive account vs client policy vs refusal", () => {
+	const classify = (message, extra = {}) => classifyFailure(403, JSON.stringify({
+		error: { code: "permission_error", message, ...extra }, metadata: { message: "account deactivated" },
+	}));
+	for (const message of ["account is inactive", "API key disabled", "未签署当前协议", "agreement_not_accepted"]) {
+		assert.equal(classify(message).kind, "account_inactive");
+	}
+	assert.equal(classify("Unsupported client").reason, "client_not_allowed");
+	assert.equal(classify("permission denied").reason, "client_not_allowed");
+	assert.equal(classify("account disabled", { type: "content_filter" }).reason, "content_refusal");
+	assert.equal(classify("account disabled", { type: "credential_risk" }).kind, "credential_risk");
+});
+
 test("content/privacy refusals classify as request-scoped and never touch credentials", () => {
 	const refusals = [
 		[400, '{"error":{"message":"content_policy_violation: sensitive content"}}'],

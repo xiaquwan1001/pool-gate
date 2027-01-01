@@ -3,12 +3,13 @@ import { isDeepStrictEqual } from "node:util";
 import { validateConfigObject } from "./config.ts";
 import { normalizeUpstreams } from "./upstreams.ts";
 import { Pool } from "./pool.ts";
+import { incidentRecorder } from "./incidents.ts";
 import { createGatewayHandler } from "./server.ts";
 
 export const GENERATION_ABI = 1;
 
 export function generation(pool: Pool) {
-	return { pool, ...createGatewayHandler(pool) };
+	return { pool, ...createGatewayHandler(pool, { onIncident: incidentRecorder().record }) };
 }
 
 export function candidate(previous: Pool) {

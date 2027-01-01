@@ -27,7 +27,7 @@ const json = (res, status, body) => {
 	res.end(JSON.stringify(body));
 };
 
-async function fixture(t, serve, { retry = "rotate", buffer = false, convert = false, single = false, policy, idle = 1, hook } = {}) {
+async function fixture(t, serve, { retry = "rotate", buffer = false, convert = false, single = false, policy, idle = 1, hook, onIncident } = {}) {
 	const dir = mkdtempSync(join(tmpdir(), "pool-stream-"));
 	for (const [k, v] of Object.entries({ POOL_SIGNAL_STATE_DIR: dir, POOL_SIGNAL_CACHE: join(dir, "cache"), POOL_SIGNAL_CONFIG: join(dir, "config") })) {
 		const prev = process.env[k];
@@ -56,7 +56,7 @@ async function fixture(t, serve, { retry = "rotate", buffer = false, convert = f
 	pool.releaseKey = (...args) => { stats.releases++; return release(...args); };
 	const fail = pool.noteFailure.bind(pool);
 	pool.noteFailure = (...args) => { stats.failures++; return fail(...args); };
-	const gateway = createGatewayServer(pool, { transformResponse: hook });
+	const gateway = createGatewayServer(pool, { transformResponse: hook, onIncident });
 	gateway.server.listen(0, "127.0.0.1");
 	await once(gateway.server, "listening");
 	t.after(async () => {
@@ -66,7 +66,7 @@ async function fixture(t, serve, { retry = "rotate", buffer = false, convert = f
 		pool.stop();
 		rmSync(dir, { recursive: true, force: true });
 	});
-	const call = ({ path = chat, stream = true, signal, onData } = {}) => new Promise((resolve) => {
+	const call = ({ path = chat, stream = true, signal, onData, tools } = {}) => new Promise((resolve) => {
 		stats.client++;
 		let tail = "";
 		const req = http.request({
@@ -87,7 +87,7 @@ async function fixture(t, serve, { retry = "rotate", buffer = false, convert = f
 			res.once("error", () => finish(true));
 		});
 		req.once("error", () => resolve({ aborted: true, headers: {}, tail }));
-		req.end(JSON.stringify({ model: "test", stream, ...(path === chat ? { messages: [] } : { input: "hi" }) }));
+		req.end(JSON.stringify({ model: "test", stream, tools, ...(path === chat ? { messages: [] } : { input: "hi" }) }));
 	});
 	const inflight = () => [...pool.keys.values()].reduce((sum, key) => sum + key.inflight, 0);
 	const check = (requests = 1, failures = 0, tools = 0) => {
@@ -188,6 +188,14 @@ for (const retry of fixed ? ["rotate", "same_key"] : ["rotate"]) {
 		test(`${retry}, buffer=${buffer}: clean EOF without a terminal frame is not completion`, async (t) => {
 			const g = await fixture(t, (res) => { start(res); res.end(delta); }, { retry, buffer });
 			const result = await g.call();
+			if (buffer && retry === "same_key") {
+				assert.equal(result.status, 502);
+				assert.equal(result.headers["x-pool-error"], "upstream_unavailable");
+				assert.equal(g.stats.upstream, 2);
+				assert.equal(g.stats.failures, 2);
+				assert.equal(g.inflight(), 0);
+				return;
+			}
 			if (buffer) terminal(result, "stream_interrupted");
 			else assert.equal(result.aborted, true);
 			assert.ok(!result.tail.includes("[DONE]"));
@@ -195,6 +203,62 @@ for (const retry of fixed ? ["rotate", "same_key"] : ["rotate"]) {
 		});
 	}
 }
+
+const functions = [{ type: "function", function: { name: "sample" } }];
+const proposal = event({ type: "response.output_item.added", item: { type: "function_call", id: "lost", name: "sample" } });
+const bridged = { retry: "same_key", convert: true, buffer: true };
+
+test("buffered Chat bridge: discard an undelivered local proposal, same key retry delivers one complete call", async t => {
+	const g = await fixture(t, async (res, i) => {
+		start(res);
+		if (i === 1) {
+			res.write(proposal + event({ type: "response.function_call_arguments.delta", item_id: "lost", delta: "{" }));
+			await delay(20);
+			return res.destroy();
+		}
+		res.end(proposal.replace("lost", "kept") + event({ type: "response.completed", response: { status: "completed" } }));
+	}, bridged);
+	const r = await g.call({ tools: functions });
+	assert.equal(r.status, 200);
+	assert.ok(r.tail.includes("kept") && !r.tail.includes("lost"));
+	assert.deepEqual(g.stats, { upstream: 2, client: 1, tools: 1, releases: 1, failures: 1 });
+	assert.equal(g.pool.keys.get("primary").rpmTimes.length, 2);
+	assert.equal(g.inflight(), 0);
+});
+
+test("buffered bridge: no proposal retry with hosted tools, hooks, incomplete error fragments or refusals", async t => {
+	for (const mode of ["hosted", "mixed", "unknown", "orphan", "hook", "cut", "refusal", "native"]) await t.test(mode, async t => {
+		const g = await fixture(t, res => {
+			start(res);
+			res.write(mode === "unknown" ? proposal.replace("sample", "undeclared") : proposal);
+			if (mode === "orphan") res.write(event({ type: "response.function_call_arguments.delta", item_id: "missing", delta: "{" }));
+			if (mode === "hosted") res.write(event({ type: "response.output_item.added", item: { type: "web_search_call" } }));
+			if (mode === "refusal") res.write(event({ type: "error", code: "credential_risk" }));
+			if (mode === "cut") res.write('data: {"error":{');
+			res.end();
+		}, { ...bridged, hook: mode === "hook" ? s => s : undefined });
+		const result = await g.call({ tools: mode === "mixed" ? [...functions, { type: "web_search" }] : functions,
+			path: mode === "native" ? responses : chat });
+		terminal(result, mode === "refusal" ? "credential_risk" : "stream_interrupted", true);
+		g.check(1, mode === "refusal" ? 0 : 1);
+	});
+});
+
+test("observer sees only error vocabulary; callback failures never change HTTP or SSE settlement", async t => {
+	const events = [];
+	const g = await fixture(t, (res, n) => {
+		if (n === 1) return json(res, 403, { error: { code: "permission_error", message: "unsupported client " + marker() } });
+		start(res);
+		res.end(delta + event({ type: "error", code: "credential_risk", message: "account " + marker() }));
+	}, { buffer: true, onIncident(e) { events.push(e); throw new Error("observer offline"); } });
+	assert.equal((await g.call()).status, 403);
+	terminal(await g.call(), "credential_risk");
+	assert.deepEqual(events, [
+		{ phase: "http", status: 403, reason: "request", hints: ["permission_error", "unsupported", "client", "invalid"], committed: false, tool: false },
+		{ phase: "sse", status: 200, reason: "credential_risk", hints: [], committed: false, tool: false },
+	]);
+	g.check(2);
+});
 
 test("ordinary parameter and authentication errors keep their own policy; success text is never classified", async (t) => {
 	const g = await fixture(t, (res, i) => {

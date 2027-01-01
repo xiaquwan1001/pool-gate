@@ -9,7 +9,7 @@
 - **薄外壳**：状态与刷新循环（[`src/pool.ts`](src/pool.ts)）、HTTP 反代与 SSE 透传（[`src/server.ts`](src/server.ts)）、CLI（[`src/cli.ts`](src/cli.ts)）。
 - **稳定契约**：`pool-signal/1`（`pool-gate signal --json` + `~/.local/state/pool-signal/signal.json`），pi 侧 `pi-pool-signal` 扩展只读消费。
 
-文档：[架构与契约](docs/architecture.md) · [扩展调度策略](docs/extending.md) · [systemd 部署](docs/systemd.md)
+文档：[架构与契约](docs/architecture.md) · [扩展调度策略](docs/extending.md) · [异常复核](docs/triage.md) · [systemd 部署](docs/systemd.md)
 
 ## 与 Pi 的职责边界
 
@@ -136,8 +136,8 @@ pool-gate -h | --help        # 显示帮助
 - `keys` 命令修改后向网关 pid 发 `SIGHUP` 热重载；手动编辑文件后发 `kill -HUP $(...)` 即可。热重载是细粒度的：网关对比新旧配置，只重建发生变化的 upstream/key，只刷新受影响 key 的额度，未变更上游的健康状态、探测节流与未变更 key 的冷却/额度/inflight/运行期停用状态全部保留，不重启进程、不打断其他上游的在途请求。未变更上游复用原对象（配置代际身份），旧代上游的在途探测/请求结果不会写入已替换或已移除的新配置。
 - `max_attempts` 默认 6（含首次请求的总尝试次数；`same_key` 即使只有一把 key 也能重试）。
 - `timeout_s`（默认 1200 秒）：单次上游尝试的 socket 静默超时，覆盖**等待响应头**阶段，也贯穿响应体读取（与首块/静默计时同时生效，先到者触发）。它是连续无数据上限，不是端到端总耗时上限；慢速滴流会刷新 socket 计时。
-- `first_byte_timeout_s`（默认 120 秒，0 = 关闭）：**收到上游响应头之后**，流式响应首块数据的等待上限（不包含等响应头时间）。未提交、没有工具输出或终止证据的临时故障才可按策略重试；客户端尚未收到字节本身不保证重放安全。
-- `stream_idle_timeout_s`（默认 300 秒，0 = 关闭）：收到响应头后，响应体（流式首块之后及非流式整包缓冲）连续无数据的静默超时；开始向客户端透传后继续按块重置。超时按断流处理（同一套失败记账 + 断开客户端连接）。
+- `first_byte_timeout_s`（默认 120 秒，0 = 关闭）：**收到上游响应头之后**，流式响应首块数据的等待上限（不包含等响应头时间）。仅在未提交且可确认重放安全时按策略重试，参见下方流结算。
+- `stream_idle_timeout_s`（默认 300 秒，0 = 关闭）：收到响应头后，响应体（流式首块之后及非流式整包缓冲）连续无数据的静默超时；开始向客户端透传后继续按块重置。超时按断流处理（未提交且安全时可重试，已提交则终止）。
 
 **超时口径（分层，无端到端硬上限）**：一次请求没有单个字段定义的端到端硬截止时间。等待上游响应头受 `timeout_s` 的 socket 静默超时约束；收到头后流式首块另计 `first_byte_timeout_s`；响应体再受 `stream_idle_timeout_s` 约束。`same_key` / 会话绑定请求的计划退避与补等另计，累计最多 60 秒且**不含**上游处理时间。进程关闭时的 `gateway.close(graceMs)`（默认 1000ms）或 CLI `POOL_SIGNAL_SHUTDOWN_GRACE_MS`（默认 300ms，另有 `grace+1s` 硬退出）只用于退出收尾，不计入请求预算，超过宽限会强制断开在途连接。重试安全门槛不随超时口径变化。
 - schema 严格校验：`version` 仅支持 `1`（缺省兼容旧文件）；上述字段之外的未知字段（含 `keys[]` 项、`upstreams[]` 项、`health_check` 子字段）加载即报错。
@@ -224,15 +224,15 @@ pool-gate -h | --help        # 显示帮助
   - **凭证问题**（`credential: true`，冷却/停用 key 并轮换）：
     - `422` 含预算文本 / `429` 额度文本（含 `daily free quota` 等每日免费额度） → 该 key 标 exhausted 到 reset（无 reset 时按 12h/24h 桶或 CST 次日零点兜底）。
     - `429` RPM 文本 → 按 `Retry-After` 或 2s 短冷却，上限 60s。
-    - `401/403` 鉴权失败 → 本进程内停用该 key；明确的客户端限制或内容拒绝除外。
+    - `401/403` 鉴权失败 → 本进程内停用该 key；明确的客户端限制或内容拒绝除外。错误字段明确指向账号未签协议、失活或停用时，优先于通用 `permission_error` 判为 `account_inactive`。当前内容请求不换号；未绑定的后续请求避开它；此前已成功绑定该账号的会话收到本地 403 而非反复 429。恢复账号后可显式 disable 再 enable，单纯重读相同配置不清除隔离。
     - `402` → 该 key 冷却 30 分钟（`payment`）。
     - `5xx` / 连接断开 → 该 key 指数短冷却（2/4/8/16/30s），同时把该上游端点标为不可用，按指数退避（2/4/8/16/32/60s）恢复，请求自动转移到其他健康端点。
   - **请求问题**（`requestScoped: true`，原样返回，不冷却健康 key、不轮换 key、不切换上游、不标记上游不可用）：
     - `400`（`invalid_request`）、`404`/`410`（模型下架）、`413`（`payload_too_large`）、`422` 非额度（`unprocessable_entity`）、`400/413/422` 且含 context-too-large 文本（`context_too_large`）等语义均保留上游响应。
     - 上游明确拒绝内容（例如错误码 `content_policy_violation` 或 `content_filter`）归类为 `content_refusal`，不再重放。HTTP 错误保留原状态和响应体；2xx 内嵌拒绝在 Chat SSE 中返回错误事件，原生 Responses SSE 保留原事件，JSON 返回 400。尚未发送响应头时附带 `x-pool-error: content_refusal`。
-- **流结算**：SSE 按事件跨块检查；正常 incomplete 与无终帧 EOF 分开处理。提交或出现部分工具增量后不再由网关重放。内置 SSE 管线在已提交工具增量后遇到断流，会在完整帧边界发 `stream_interrupted` 错误事件，不补成功终帧；无法保证边界时断开连接。`stream_buffer` 默认关闭；开启时最多缓冲 64 MiB，溢出后继续按帧检查，不退化为原始字节直通。JSON 需要完整检查（正常响应 64 MiB、错误响应 1 MiB），超限时拒绝而非透传未检查的前缀。已取消的请求不再尝试。
+- **流结算**：SSE 按事件跨块检查；正常 incomplete 与无终帧 EOF 分开处理。已提交、尾帧无法判定、明确拒绝或出现可能已执行的工具时不重放。开启 `stream_buffer` 且本次请求已固定 key 时，完整事件之间无终帧 EOF 可在原 key 上有限重试。仅内置 Chat → Responses 桥、无响应钩子、只声明客户端函数且返回的调用与声明匹配时，整包尚未交付的函数提议也可随失败缓冲丢弃重试；不适用于原生工具或托管工具。内置 SSE 管线在已提交工具增量后遇到断流，会在完整帧边界发 `stream_interrupted` 错误事件，不补成功终帧；无法保证边界时断开连接。`stream_buffer` 默认关闭；开启时最多缓冲 64 MiB，溢出后继续按帧检查，不退化为原始字节直通。JSON 需要完整检查（正常响应 64 MiB、错误响应 1 MiB），超限时拒绝而非透传未检查的前缀。已取消的请求不再尝试。
 - 全不可用 → `429` + `Retry-After` + `x-pool-state`。
-- 只监听回环；日志不含 key 明文。
+- 只监听回环；日志不含 key 明文。可在源码仓启用[异常复核](docs/triage.md)：只保存有限词表的错误线索、协议状态和计数，独立脚本按类型生成任务板草稿，派发另行启用。
 
 `pool-signal/1` 的 `signal.upstream.groups` 按上游组聚合状态与可用 key 数（`status`、`healthy`、`available_keys`、`enabled_keys`、`inflight`、`fail_count`、`unavailable_until`、`last_error`），并保留 `degraded_groups` / `inflight` 兼容字段。字段、状态机与 24h 推导细节见 [docs/architecture.md](docs/architecture.md)。
 

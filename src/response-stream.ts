@@ -103,6 +103,19 @@ export class ResponseInspection {
 	issue?: ResponseIssue;
 	terminal: "completed" | "incomplete" | undefined;
 	toolOutput = false;
+	// A proposed client function is not a hosted tool execution. Only the built-in
+	// Chat bridge can prove ownership of both the declaration and delivery.
+	functionDeltasOnly = true;
+	private proposals = new Set<string>();
+	private readonly clientFunctions?: Set<string>;
+
+	constructor(tools?: unknown) {
+		if (Array.isArray(tools) && tools.length && tools.every(t => t?.type === "function" &&
+			typeof t.function?.name === "string" && t.function.name.length > 0)) {
+			this.clientFunctions = new Set(tools.map(t => t.function.name));
+		}
+	}
+	missingTerminal = false;
 	received = false;
 	interrupted = false;
 
@@ -136,7 +149,19 @@ export class ResponseInspection {
 			}
 			obj = { message: data };
 		}
-		this.toolOutput ||= hasToolOutput(obj, name);
+		const type = obj?.type ?? name;
+		if (hasToolOutput(obj, name)) {
+			this.toolOutput = true;
+			const item = obj?.item;
+			const proposal = (type === "response.output_item.added" || type === "response.output_item.done") &&
+				item?.type === "function_call" && this.clientFunctions?.has(item.name) && typeof item.id === "string" && item.id;
+			if (proposal) this.proposals.add(item.id);
+			const delta = (type === "response.function_call_arguments.delta" || type === "response.function_call_arguments.done") &&
+				!item && this.proposals.has(obj?.item_id);
+			if ((!proposal && !delta) || obj?.response || obj?.output || obj?.choices) {
+				this.functionDeltasOnly = false;
+			}
+		}
 		const issue = responseIssue(obj, name);
 		if (issue) {
 			// A later explicit refusal outranks a transport error; a credential refusal always wins.
@@ -145,7 +170,6 @@ export class ResponseInspection {
 			}
 			return;
 		}
-		const type = obj?.type ?? name;
 		if (type === "response.incomplete") this.terminal = "incomplete";
 		else if (type === "response.completed" || obj?.done === true) this.terminal = "completed";
 	}
@@ -157,7 +181,7 @@ export class ResponseInspection {
 		};
 		if (sse) {
 			const partial = (text: string) => {
-				if (!text) return;
+				if (!text.trim() || /^:[^\r\n]*\s*$/.test(text)) return;
 				this.inspectFrame(text);
 				this.toolOutput ||= /"(?:tool_calls|function_call|function_call_arguments)"/.test(text);
 				this.interrupted = true;
@@ -168,7 +192,12 @@ export class ResponseInspection {
 				if (!this.issue || httpError) yield Buffer.from(frame);
 				if (this.terminal && !httpError) return; // never forward events after a terminal frame
 			}
-			if (!this.issue && !httpError) this.interrupted = true;
+			// Keep withholding the buffer, but distinguish EOF between complete frames
+			// from a cut JSON/error fragment, which cannot safely be classified.
+			if (!this.issue && !httpError) {
+				this.missingTerminal = true;
+				this.interrupted = true;
+			}
 			return;
 		}
 

@@ -253,6 +253,49 @@ test("per-key max_parallel queues bound sessions instead of hitting upstream con
 	assert.equal(group().inflight, 0);
 });
 
+test("403 account prerequisite stops this request and fences the key for future sessions", async t => {
+	const { call, hits, pool, config, reload } = await fixture(t, (res, _, n) => {
+		if (n !== 1) return json(res);
+		res.writeHead(403, { "content-type": "application/json" });
+		res.end(JSON.stringify({ code: "permission_error", type: "permission_error",
+			message: "You have not accepted the current sample agreement." }));
+	}, { keys: 2, attempts: 3 });
+	assert.equal((await call("fresh")).status, 403);
+	assert.equal(hits.length, 1);
+	assert.equal(pool.state.sessionBindings.size, 0);
+	const inactive = pool.keys.get("k0");
+	assert.equal(inactive.disabled, true);
+	assert.equal(inactive.lastError, "account_inactive");
+	assert.equal(inactive.inflight, 0);
+	assert.equal(pool.computeSignal().signal.upstream.groups.p.available_keys, 1);
+	reload();
+	assert.equal((await call("fresh")).status, 200);
+	assert.equal((await call("handoff")).status, 200);
+	assert.deepEqual(hits.map(h => h.key), ["Bearer fake0", "Bearer fake1", "Bearer fake1"]);
+	config.disabledKeys = [config.keys.shift()];
+	reload();
+	config.keys.push(config.disabledKeys.pop());
+	reload();
+	assert.equal(inactive.disabled, false);
+	assert.equal(inactive.lastError, "");
+});
+
+test("previously bound inactive account returns actionable 403 locally, not a retry loop or replay", async t => {
+	const { call, hits } = await fixture(t, (res, _, n) => {
+		if (n === 2) return json(res, 403, "Account is inactive");
+		json(res);
+	}, { keys: 2, attempts: 3 });
+	assert.equal((await call("bound")).status, 200);
+	assert.equal((await call("bound")).status, 403);
+	const denied = await call("bound");
+	assert.equal(denied.status, 403);
+	assert.equal(JSON.parse(denied.text).error.code, "account_inactive");
+	assert.equal(denied.headers.get("retry-after"), null);
+	assert.equal(hits.length, 2);
+	assert.equal((await call("next")).status, 200);
+	assert.notEqual(hits[1].key, hits[2].key);
+});
+
 test("daily free quota 429 on unbound session does not replay in-request; next request uses another key", async t => {
 	const { call, hits, pool } = await fixture(t, (res, session, index) => {
 		if (index === 1) return json(res, 429, "You have used your daily free quota. It resets at midnight Beijing time.");
