@@ -1,6 +1,6 @@
 {
   "name": "pool-gate",
-  "version": "0.9.3",
+  "version": "0.10.0",
   "description": "Lightweight local model-pool gateway: OpenAI-compatible reverse proxy that schedules API keys by upstream quota/rate-limit state, with a pure-function core, injectable scheduling policy and the pool-signal/1 signal contract. Zero runtime dependencies.",
   "keywords": [
     "ai-gateway",
@@ -52,10 +52,10 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/xiaquwan1001/pool-gate.git"
+    "url": "git+https://github.com/xuqianhui1001/pool-gate.git"
   },
-  "homepage": "https://github.com/xiaquwan1001/pool-gate#readme",
+  "homepage": "https://github.com/xuqianhui1001/pool-gate#readme",
   "bugs": {
-    "url": "https://github.com/xiaquwan1001/pool-gate/issues"
+    "url": "https://github.com/xuqianhui1001/pool-gate/issues"
   }
 }
