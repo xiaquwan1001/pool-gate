@@ -111,9 +111,41 @@ function terminal(result, code, partial = false) {
 	assert.ok(result.tail === JSON.stringify(poolError(code, partial)));
 }
 
+const forwardingBlock = {
+	type: "invalid_request_error", code: "invalid_request_error",
+	message: "Request blocked before forwarding. Check the conversation and tool output for the following possible issue:\n" +
+		"- API key or access token\nRemove or redact it and retry, or start a new session.",
+};
+
 // Run the fixed-key matrix only if the installed scheduler actually supports it.
 const fixed = normalizeUpstreams([{ url: "http://127.0.0.1:1", retry_policy: "same_key" }])[0].retry_policy === "same_key";
 for (const retry of fixed ? ["rotate", "same_key"] : ["rotate"]) {
+	test(`${retry}: pre-forward credential warnings are sanitized before retry or rotation`, async t => {
+		const cases = [
+			["HTTP flat", 400, forwardingBlock],
+			["HTTP nested", 400, { error: forwardingBlock }],
+			["HTTP rate limit", 429, forwardingBlock],
+			["HTTP unavailable", 503, { error: forwardingBlock }],
+			["JSON embedded", 200, { error: forwardingBlock }],
+			["JSON flat", 200, forwardingBlock],
+			["SSE error", 200, { ...forwardingBlock, type: "error" }],
+			["SSE failed", 200, { type: "response.failed", response: { error: forwardingBlock } }],
+			["SSE flat", 200, forwardingBlock],
+		];
+		for (const [label, status, body] of cases) await t.test(label, async t => {
+			const stream = label.startsWith("SSE");
+			const incidents = [];
+			const g = await fixture(t, res => {
+				if (!stream) return json(res, status, body);
+				start(res);
+				res.end(event(body));
+			}, { retry, onIncident: e => incidents.push(e) });
+			terminal(await g.call({ stream }), "credential_risk");
+			g.check();
+			assert.deepEqual(incidents.map(e => [e.reason, e.hints]), [["credential_risk", []]]);
+		});
+	});
+
 	test(`${retry}: HTTP and embedded JSON refusals outrank custom policy, context and content refusal`, async (t) => {
 		const tag = marker();
 		const message = `请求中疑似包含凭据，已在转发前拦截 ${tag}`;
@@ -284,11 +316,15 @@ test("observer sees only error vocabulary; callback failures never change HTTP o
 
 test("ordinary parameter and authentication errors keep their own policy; success text is never classified", async (t) => {
 	const g = await fixture(t, (res, i) => {
-		if (i === 1) return json(res, 400, { error: { message: "invalid parameter", detail: "wrong type" }, metadata: { code: "credential_risk" } });
-		if (i === 2) return json(res, 200, { choices: [{ message: { content: "讨论密钥管理、请求中疑似包含凭据，转发前拦截" } }] });
+		if (i === 1) return json(res, 400, {
+			error: { message: "invalid parameter", detail: "wrong type" }, metadata: { code: "credential_risk", error: forwardingBlock },
+		});
+		if (i === 2) return json(res, 200, {
+			choices: [{ message: { content: "讨论密钥管理、请求中疑似包含凭据，转发前拦截 " + forwardingBlock.message } }],
+		});
 		if (i === 3) {
 			start(res);
-			return res.end(event({ choices: [{ delta: { content: "credential_risk" } }] }) + done);
+			return res.end(event({ choices: [{ delta: { content: "credential_risk " + forwardingBlock.message } }] }) + done);
 		}
 		return json(res, 401, { error: { type: "authentication_error", message: "invalid credentials" } });
 	});
@@ -450,6 +486,18 @@ test("post-commit risk emits only a safe error event, no raw frame, late header 
 		assert.ok(path !== responses || r.tail.includes("event: error"));
 	}
 	g.check(2);
+});
+
+test("post-commit pre-forward credential warning ends a tool stream without replay or a success marker", async t => {
+	const g = await fixture(t, res => {
+		start(res);
+		res.end(tool + event({ error: forwardingBlock }) + done);
+	});
+	const r = await g.call();
+	assert.equal(r.status, 200);
+	assert.ok(!r.aborted && !r.headers["x-pool-error"]);
+	assert.equal(r.tail, tool + "data: " + JSON.stringify(poolError("credential_risk", true)) + "\n\n");
+	g.check();
 });
 
 test("client cancellation before headers, mid-stream and during buffering releases without penalty", async (t) => {

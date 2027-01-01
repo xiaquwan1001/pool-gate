@@ -30,6 +30,11 @@ function responseIssue(obj: any, event = "", httpError = false): ResponseIssue |
 	const type = obj?.type ?? event;
 	const failed = type === "error" || event === "error" || type === "response.failed" || event === "response.failed" ||
 		obj?.status === "failed" || obj?.response?.status === "failed" || obj?.code === "credential_risk";
+	// A flat invalid_request_error can arrive under HTTP 200 without an error event.
+	// Do not turn unrelated flat messages into retryable upstream failures.
+	if (!failed && !httpError && (type === "invalid_request_error" || obj?.code === "invalid_request_error") && isCredentialRisk(obj)) {
+		return { code: "credential_risk", error: null };
+	}
 	const errors = [obj?.response?.error, obj?.error];
 	if (failed || httpError) errors.push(obj?.incomplete_details, obj?.response, obj);
 	let issue: ResponseIssue | undefined;

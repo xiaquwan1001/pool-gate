@@ -82,6 +82,24 @@ test("only protocol errors about credential interception are classified as risk"
 	assert.notEqual(classify(400, { message: "request contains too many tokens" }).reason, "credential_risk");
 });
 
+test("pre-forward credential warning requires both the interception template and the credential category", () => {
+	const prefix = "Request blocked before forwarding. Check the conversation and tool output for the following possible issue";
+	const error = message => ({ type: "invalid_request_error", code: "invalid_request_error", message });
+	for (const message of [prefix + " — API key or access token", prefix + ":\n- API key / access token",
+		prefix + ": access token", prefix + ": database password"]) {
+		for (const body of [error(message), { error: error(message) }]) {
+			const result = classifyFailure(400, JSON.stringify(body));
+			assert.equal(result.kind, "credential_risk");
+			assert.ok(result.requestScoped && !result.credential);
+		}
+	}
+	for (const message of [prefix + ": unsupported parameter", "Request blocked before forwarding. Invalid API key or access token.",
+		prefix + " — missing API key or access token", "Expected API key or access token"]) {
+		assert.equal(classifyFailure(400, JSON.stringify(error(message))).reason, "invalid_request");
+		assert.equal(classifyFailure(401, JSON.stringify(error(message))).kind, "auth");
+	}
+});
+
 test("preflight before reservation: no rotation, hook mutation, failed detector, bad JSON, history and transformed output", async t => {
 	const marker = randomUUID();
 	let calls = 0;

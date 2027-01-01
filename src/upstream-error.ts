@@ -41,6 +41,9 @@ export function isCredentialRisk(value: unknown): boolean {
 	const text = errorText(value);
 	if (/\b(?:credential_risk|credential_detected|request_contains_credentials|secret_detected)\b/i.test(text)) return true;
 	if (/转发前(?:已)?(?:疑似凭据拦截|拦截[:：， ]*疑似凭据)|请求(?:中|内容)?.{0,20}(?:疑似|检测到|包含).{0,18}(?:凭据|密钥|访问令牌)|(?:凭据|密钥|访问令牌).{0,20}(?:转发前拦截|被拦截|检测到)/.test(text)) return true;
+	// Pirten names the finding in a list, not in a "request contains ..." sentence.
+	// Require the interception notice and a credential category, not just an API key mention.
+	if (/\bRequest blocked before forwarding\.\s+Check the conversation and tool output for the following possible issues?\b[\s:–—-]+(?:API key|access token|database password)\b/i.test(text)) return true;
 	// Do not mistake a missing or invalid authentication header for a payload finding.
 	if (/\b(?:invalid|missing|incorrect|expired|malformed)\s+(?:authentication\s+)?(?:credentials?|(?:api|access)[_ -](?:key|token))\b/i.test(text) &&
 		!/\b(?:suspected|detected|intercepted|blocked)\b/i.test(text)) return false;
