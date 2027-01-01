@@ -219,7 +219,7 @@ Pirten Gemini + OpenCode 配置示例（先 `pool-gate keys add pirten-gemini --
 
 上游在 HTTP 或 SSE 错误字段明确返回 `This session has reached its limit of … turns.` 时，按 `conversation_limit` 结束请求，不重试、不惩罚 key。请核对已完成的工作，在新会话继续。工具调用数不是会话轮数。
 
-本地拒绝 HTTP 400 + x-pool-error 和 error.code，网关到上游为零次。明确的上游凭据拦截（包括 HTTP、2xx 内嵌错误及 SSE 错误）优先于自定义重试，终因为 credential_risk，不轮换、不惩罚池、不回显原错误。已提交后使用协议错误或中断，不补写头。其它 pool-error v1 终因包括 unsupported_modality、context_limit、conversation_limit、content_refusal、stream_interrupted、request_cancelled、upstream_unavailable。不要把断流当作已完成或可安全重放；客户端 SDK 的重试独立于本服务。
+本地拒绝 HTTP 400 + x-pool-error 和 error.code，网关到上游为零次。明确的上游凭据拦截（包括 HTTP、2xx 内嵌错误及 SSE 错误）优先于自定义重试，终因为 `credential_risk`，不轮换、不惩罚池、不回显原错误或 `Retry-After`。客户端应先复核输入、工具参数和结果，排除风险并核实副作用后再决定是否发起新请求，不应原样重发。已提交后使用协议错误或中断，不补写头。其它 pool-error v1 终因包括 unsupported_modality、context_limit、conversation_limit、content_refusal、stream_interrupted、request_cancelled、upstream_unavailable。不要把断流当作已完成或可安全重放；客户端 SDK 的重试独立于本服务。
 
 可选顶层 audit: true 或 { enabled: true, maxEntries: 256, ttlMs: 86400000 }。只在服务进程内存中保存内置 POST 反代的一条结算记录，默认关闭，最多 256 条、24 小时，读写时淘汰。通过 gateway.auditSnapshot() 取副本，无 HTTP 接口。模型只记配置列表序号，未知模型和未计量用量为 null；不保存请求正文、身份、工具参数或错误原文。
 
@@ -246,7 +246,8 @@ Pirten Gemini + OpenCode 配置示例（先 `pool-gate keys add pirten-gemini --
 - 选 key：可用 key 中剩余比例最大者；平手看 inflight 最小、最久未用。
 - 以下失败矩阵和断流说明使用默认 `rotate` 策略，`same_key` 的重试范围和例外见上文：
   - **凭证问题**（`credential: true`，冷却/停用 key 并轮换）：
-    - `422` 含预算文本 / `429` 额度文本（含 `daily free quota` 等每日免费额度） → 该 key 标 exhausted 到 reset（无 reset 时按 12h/24h 桶或 CST 次日零点兜底）。
+    - `429` 明确提示 `Your rolling allowance is too low` → 只暂停该 key，返回上游拒绝，不在本次请求换号或重试。按有效的 `Retry-After` 等待，缺失时本地暂停 5 分钟；这不是审核完成时间，也不假定零点恢复。可在 `/pool/status` 查看 `quota_reason: "rolling_allowance"` 和 `exhausted_until`。
+    - `422` 含预算文本 / `429` 其他额度文本（含 `daily free quota` 等每日免费额度） → 该 key 标 exhausted 到 reset（无 reset 时按 12h/24h 桶或 CST 次日零点兜底）。
     - `429` RPM 文本 → 按 `Retry-After` 或 2s 短冷却，上限 60s。
     - `401/403` 鉴权失败 → 本进程内停用该 key；明确的客户端限制或内容拒绝除外。错误字段明确指向账号未签协议、失活或停用时，优先于通用 `permission_error` 判为 `account_inactive`。当前内容请求不换号；未绑定的后续请求避开它；此前已成功绑定该账号的会话收到本地 403 而非反复 429。恢复账号后可显式 disable 再 enable，单纯重读相同配置不清除隔离。
     - `402` → 该 key 冷却 30 分钟（`payment`）。

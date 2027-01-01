@@ -3,6 +3,7 @@ import {
 	applyInfo,
 	failureCooldownMs,
 	isDailyFreeQuota,
+	isRollingAllowance,
 	makeKeyState,
 	normalizeInfo,
 	resolveBudgetUntil,
@@ -675,22 +676,13 @@ export class Pool {
 		});
 	}
 
-	private hasUsableKey(upstream: UpstreamConfig, now: number): boolean {
-		for (const k of this.keys.values()) {
-			if (this.state.keyGroup.get(k.name) !== upstream.name) continue;
-			if (this.policy.blockReason(k, now) === null) return true;
-		}
-		return false;
-	}
-
-	private wakeNext(group: string): void {
+	private wakeNext(group: string, remaining = this.state.waiters.get(group)?.size ?? 0): void {
 		const queue = this.state.waiters.get(group);
-		const upstream = this.upstreamByName(group);
-		if (!queue?.size || this.state.stopped || this.atCapacity(upstream)) return;
-		if (upstream.concurrency_only_limit && !this.hasUsableKey(upstream, this.now())) return;
+		if (!queue?.size || this.state.stopped || this.atCapacity(this.upstreamByName(group))) return;
+		// 最后一把 key 耗尽时也要让等待者重选并得到本地拒绝，否则再无释放事件。
+		// 每次释放最多检查原队列一轮，避免仍受单 key 并发限制的会话反复入队空转。
 		queue.values().next().value!();
-		// 先让队首同步重选并占槽。若已取消或预检拒绝，空位继续交给下一个。
-		if (queue.size) queueMicrotask(() => this.wakeNext(group));
+		if (queue.size && remaining > 1) queueMicrotask(() => this.wakeNext(group, remaining - 1));
 	}
 
 	private takeKey(k: KeyState, now: number, upstream: UpstreamConfig): KeyState {
@@ -953,9 +945,10 @@ export class Pool {
 			now = this.now();
 			const userBudget = userBudgetRejection(body, now);
 			if (userBudget) k.h24 = userBudget;
-			const until = resolveBudgetUntil(k, now, body);
-			if (isDailyFreeQuota(body)) k.quotaReason = "daily_free_quota";
-			else if (k.exhaustedUntil <= now) k.quotaReason = undefined;
+			const until = resolveBudgetUntil(k, now, body, opts.retryAfter);
+			if (until >= k.exhaustedUntil) {
+				k.quotaReason = isRollingAllowance(body) ? "rolling_allowance" : isDailyFreeQuota(body) ? "daily_free_quota" : undefined;
+			}
 			k.exhaustedUntil = Math.max(k.exhaustedUntil, until);
 			k.cooldownUntil = 0;
 			k.lastStatus = "exhausted";

@@ -123,7 +123,7 @@ test("triage: one draft per type, busy deferral, explicit one-at-a-time dispatch
 test("triage: a reviewer on the incident's own upstream is not dispatched", t => {
 	const { dir, record, flush } = fixture(t);
 	mkdirSync(dir, { mode: 0o700 });
-	record(summarize("http", 429, "concurrency", { code: "rate_limit_error", message: "Your rolling allowance is too low." }, false, false, "pirten"));
+	record(summarize("http", 429, "budget", { code: "rate_limit_error", message: "Your rolling allowance is too low." }, false, false, "pirten"));
 	flush();
 	const rows = readIncidents(dir);
 	assert.equal(rows[0].upstream, "pirten");

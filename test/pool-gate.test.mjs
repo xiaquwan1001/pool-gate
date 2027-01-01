@@ -58,6 +58,26 @@ test("daily free quota 429 is budget: matches BUDGET_RE and resolves to CST midn
 	assert.equal(resolveBudgetUntil(k, now, body), cstNextMidnightMs(now));
 });
 
+test("rolling allowance 429 is budget, but not a daily reset or generic concurrency limit", () => {
+	const message = "Your rolling allowance is too low. Check the dashboard for review progress and account status.";
+	const error = { code: "rate_limit_error", type: "rate_limit_error", message };
+	const now = Date.parse("2027-01-01T15:59:50Z"); // Ten seconds before CST midnight.
+	const key = makeKeyState("k", "v");
+	for (const body of [message, JSON.stringify(error), JSON.stringify({ error })]) {
+		assert.equal(classifyResponse(429, body), "budget");
+		assert.equal(classifyFailure(429, body).reason, "rolling_allowance");
+		assert.equal(resolveBudgetUntil(key, now, body), now + 300_000);
+		for (const after of ["invalid", "0", "1e100", new Date(now - 1000).toUTCString()]) {
+			assert.equal(resolveBudgetUntil(key, now, body, after), now + 300_000);
+		}
+		assert.equal(resolveBudgetUntil(key, now, body, "30"), now + 30_000);
+		assert.equal(resolveBudgetUntil(key, now, body, new Date(now + 600_000).toUTCString()), now + 600_000);
+	}
+	assert.equal(classifyResponse(429, JSON.stringify({ error: { message: "Too many concurrent tasks" }, metadata: error })), "rpm");
+	assert.equal(classifyResponse(429, "Check rolling allowance in your dashboard"), "rpm");
+	assert.equal(classifyResponse(400, message), "request");
+});
+
 test("classifyFailure/classifyResponse cover the error matrix", () => {
 	// 凭证问题：冷却/停用 key 并轮换
 	assert.equal(classifyResponse(401, ""), "auth");

@@ -10,6 +10,7 @@ import { Pool } from "../src/pool.ts";
 import { createGatewayServer } from "../src/server.ts";
 import { normalizeUpstreams, usesLocalBudget } from "../src/upstreams.ts";
 import { cstNextMidnightMs } from "../src/core.ts";
+import { poolError } from "../src/upstream-error.ts";
 
 const json = (res, status = 200, message = "busy", headers = {}) => {
 	res.writeHead(status, { "content-type": "application/json", ...headers });
@@ -223,6 +224,96 @@ test("a 429 waits only for this request's Retry-After, then rejoins the queue wi
 	assert.deepEqual(hits.map(h => h.session), ["first", "other", "first"]);
 	assert.equal(hits[0].key, hits[2].key);
 	assert.ok(hits[2].time - hits[0].time >= 990);
+	assert.equal(group().inflight, 0);
+});
+
+test("credential 429 releases the slot without binding, unbinding, forwarding Retry-After or replaying", async t => {
+	let held;
+	const { call, hits, group, pool } = await fixture(t, (res, id, n) => {
+		if (n === 1) held = res;
+		else if (n === 2) json(res);
+		else deny(res);
+	}, { keys: 2, attempts: 2 });
+	function deny(res) {
+		json(res, 429, "Request blocked before forwarding. Check the conversation and tool output for the following possible issue — API key or access token.",
+			{ "retry-after": "1" });
+	}
+	function checkRefusal(r) {
+		assert.equal(r.status, 400);
+		assert.equal(r.headers.get("x-pool-error"), "credential_risk");
+		assert.equal(r.headers.get("retry-after"), null);
+		assert.deepEqual(JSON.parse(r.text), poolError("credential_risk"));
+	}
+	const first = call("fresh");
+	await t.waitFor(() => assert.ok(held));
+	const queued = call("other");
+	await t.waitFor(() => assert.equal(group().queued, 1));
+	deny(held);
+	checkRefusal(await first);
+	assert.equal((await queued).status, 200);
+	// Upstream success establishes a binding; neither a rejected new request nor a
+	// rejected follow-up may change it.
+	const bindings = structuredClone([...pool.state.sessionBindings.values()]);
+	assert.deepEqual(bindings.map(b => b.session), ["other"]);
+	checkRefusal(await call("other"));
+	assert.deepEqual([...pool.state.sessionBindings.values()], bindings);
+	assert.deepEqual(hits.map(h => h.session), ["fresh", "other", "other"]);
+	assert.equal(hits[1].key, hits[2].key);
+	assert.equal(group().queued, 0);
+	assert.equal(group().inflight, 0);
+	assert.equal(group().available_keys, 2);
+	assert.ok([...pool.keys.values()].every(k => !k.failCount && !k.lastError));
+});
+
+test("rolling allowance holds the last key and wakes queued requests to return local quota state", async t => {
+	let held;
+	const { call, hits, group, pool } = await fixture(t, (res, id, n) => {
+		if (n === 1) held = res;
+		else json(res);
+	}, { attempts: 2 });
+	const first = call("first");
+	await t.waitFor(() => assert.ok(held));
+	const waiting = call("other");
+	await t.waitFor(() => assert.equal(group().queued, 1));
+	const before = Date.now();
+	json(held, 429, "Your rolling allowance is too low.", { "retry-after": "420" });
+	const [rejected, blocked] = await Promise.all([first, waiting]);
+	assert.equal(rejected.status, 429);
+	assert.equal(rejected.headers.get("retry-after"), "420");
+	assert.equal(blocked.status, 429);
+	assert.equal(blocked.headers.get("x-pool-state"), "quota_cooldown");
+	assert.equal(hits.length, 1);
+	assert.equal(group().queued, 0);
+	assert.equal(group().inflight, 0);
+	assert.equal(pool.state.sessionBindings.size, 0);
+	const key = pool.keys.get("k0");
+	assert.ok(key.exhaustedUntil >= before + 420_000 && key.exhaustedUntil <= Date.now() + 420_000);
+	assert.equal(pool.computeSignal().keys[0].quota_reason, "rolling_allowance");
+	assert.equal(pool.computeSignal(key.exhaustedUntil).keys[0].state, "ok");
+});
+
+test("rolling allowance blocks only the affected binding, not other sessions or in-flight successes", async t => {
+	let held;
+	const { call, hits, group, pool } = await fixture(t, (res, id, n) => {
+		if (n === 2) held = res;
+		else if (n === 3) json(res, 429, "Your rolling allowance is too low.");
+		else json(res);
+	}, { limit: 2, keys: 2, attempts: 2 });
+	assert.equal((await call("bound")).status, 200);
+	const pending = call("bound");
+	await t.waitFor(() => assert.ok(held));
+	const before = Date.now();
+	assert.equal((await call("bound")).status, 429);
+	json(held);
+	assert.equal((await pending).status, 200);
+	const key = pool.keys.get([...pool.state.sessionBindings.values()][0].key);
+	assert.ok(key.exhaustedUntil >= before + 300_000 && key.exhaustedUntil <= Date.now() + 300_000);
+	assert.equal(group().available_keys, 1);
+	const blocked = await call("bound");
+	assert.equal(blocked.headers.get("x-pool-state"), "quota_cooldown");
+	assert.equal((await call("other")).status, 200);
+	assert.deepEqual(hits.map(h => h.session), ["bound", "bound", "bound", "other"]);
+	assert.notEqual(hits[2].key, hits[3].key);
 	assert.equal(group().inflight, 0);
 });
 

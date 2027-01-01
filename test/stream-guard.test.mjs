@@ -125,6 +125,7 @@ for (const retry of fixed ? ["rotate", "same_key"] : ["rotate"]) {
 			["HTTP flat", 400, forwardingBlock],
 			["HTTP nested", 400, { error: forwardingBlock }],
 			["HTTP rate limit", 429, forwardingBlock],
+			["HTTP nested rate limit", 429, { error: forwardingBlock }],
 			["HTTP unavailable", 503, { error: forwardingBlock }],
 			["JSON embedded", 200, { error: forwardingBlock }],
 			["JSON flat", 200, forwardingBlock],
@@ -136,11 +137,14 @@ for (const retry of fixed ? ["rotate", "same_key"] : ["rotate"]) {
 			const stream = label.startsWith("SSE");
 			const incidents = [];
 			const g = await fixture(t, res => {
+				if (status === 429) res.setHeader("Retry-After", "1");
 				if (!stream) return json(res, status, body);
 				start(res);
 				res.end(event(body));
 			}, { retry, onIncident: e => incidents.push(e) });
-			terminal(await g.call({ stream }), "credential_risk");
+			const result = await g.call({ stream });
+			terminal(result, "credential_risk");
+			assert.equal(result.headers["retry-after"], undefined);
 			g.check();
 			assert.deepEqual(incidents.map(e => [e.reason, e.hints]), [["credential_risk", []]]);
 		});
@@ -238,6 +242,17 @@ for (const retry of fixed ? ["rotate", "same_key"] : ["rotate"]) {
 const functions = [{ type: "function", function: { name: "sample" } }];
 const proposal = event({ type: "response.output_item.added", item: { type: "function_call", id: "lost", name: "sample" } });
 const bridged = { retry: "same_key", convert: true, buffer: true };
+
+test("rolling allowance 429 never rotates even when another endpoint is available", async t => {
+	const g = await fixture(t, res => json(res, 429, {
+		code: "rate_limit_error", message: "Your rolling allowance is too low. Check the dashboard for review progress and account status.",
+	}));
+	const r = await g.call({ stream: false });
+	assert.equal(r.status, 429);
+	assert.match(r.tail, /rolling allowance/);
+	g.check(1, 1);
+	assert.equal(g.pool.computeSignal().keys.filter(k => k.quota_reason === "rolling_allowance").length, 1);
+});
 
 test("buffered Chat bridge: discard an undelivered local proposal, same key retry delivers one complete call", async t => {
 	const g = await fixture(t, async (res, i) => {

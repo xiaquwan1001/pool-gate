@@ -82,8 +82,8 @@ export interface KeyState {
 	configuredMaxParallel?: number | null;
 	cooldownUntil: number;
 	exhaustedUntil: number;
-	/** 只记录明确的日免拒绝；与 exhaustedUntil 同时过期，不保留上游原文。 */
-	quotaReason?: "daily_free_quota";
+	/** 仅保留明确的额度拒绝类型，与 exhaustedUntil 同时过期。 */
+	quotaReason?: "daily_free_quota" | "rolling_allowance";
 	failCount: number;
 	rpmTimes: number[];
 	inflight: number;
@@ -117,6 +117,12 @@ export interface PoolConfig {
 }
 
 const DAILY_FREE_RE = /daily[ _-]+free[ _-]+quota|(?:今日|今天|当日|每日)的?免费额度/i;
+
+const ROLLING_ALLOWANCE_RE = /\byour rolling allowance is too low\b/i;
+
+export function isRollingAllowance(body: string): boolean {
+	return ROLLING_ALLOWANCE_RE.test(httpErrorText(body));
+}
 
 export function isDailyFreeQuota(body: string): boolean {
 	return DAILY_FREE_RE.test(httpErrorText(body));
@@ -449,11 +455,16 @@ export function cstNextMidnightMs(nowMs: number): number {
 
 /**
  * budget 失败后该 key 的 exhaustedUntil 计算（纯函数）：
- * 先用已刷新的额度桶；否则从错误体里找 3h/12h/24h；再退到 h24 reset；最后 CST 次日零点。
- * 永不早于 nowMs + 300s（只要当前没有更晚的浏览器 reset）。
+ * 滚动额度只按 Retry-After 或本地 5 分钟复查间隔处理，不推断审核完成时间。
+ * 其他预算优先采用耗尽桶，再按窗口、h24 或 CST 次日零点兜底。
  */
-export function resolveBudgetUntil(k: KeyState, nowMs: number, body = ""): number {
+export function resolveBudgetUntil(k: KeyState, nowMs: number, body = "", retryAfter?: string | null): number {
 	let until = budgetExhaustedUntil(k, nowMs);
+	if (isRollingAllowance(body)) {
+		const seconds = parseRetryAfterSeconds(retryAfter, nowMs);
+		const deadline = nowMs + Math.ceil((seconds || 300) * 1000);
+		return Math.max(until, Number.isFinite(new Date(deadline).getTime()) ? deadline : nowMs + 300_000);
+	}
 	if (until > nowMs) return until;
 	const lowered = (body ?? "").toLowerCase();
 	let dur: string | null = null;
@@ -536,6 +547,12 @@ const FAILURE_RULES: FailureRule[] = [
 	},
 	{ match: (s) => s === 401 || s === 403, kind: "auth", reason: "auth", ...CREDENTIAL },
 	{ match: (s) => s === 402, kind: "payment", reason: "payment_required", ...CREDENTIAL },
+	{
+		match: (s, b) => s === 429 && ROLLING_ALLOWANCE_RE.test(b),
+		kind: "budget",
+		reason: "rolling_allowance",
+		...CREDENTIAL,
+	},
 	{
 		match: (s, b) => s === 429 && (DAILY_FREE_RE.test(b) || BUDGET_RE.test(b)),
 		kind: "budget",

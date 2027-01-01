@@ -78,7 +78,7 @@ HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选
 - `normalizeInfo`：依次采用上游 `max_budget` + `spend`、显式 24h 桶、`derive24h`（`derived: true`）。用户级拒绝的实耗（`user_reported: true`）在当天优先于估算。`budget` 与 `serve` 在配置未更新时从最近 90 秒的信号恢复尚未过期的 `exhausted_until`。
 - `blockReason(k, nowMs)`：依次判断 disabled / exhausted / budget / cooldown / rpm / parallel。
 - `pickKey(keys, nowMs, exclude)`：过滤可用者，按剩余额度比例最大 → inflight 最小 → 最久未用（`lastUsed` 最小）排序取一。
-- `classifyFailure(status, bodyText)`：表驱动失败规则，返回 `{ kind, reason, credential, requestScoped }`；`classifyResponse` 返回其 `kind`。`401/403→auth`、`402→payment`、`429` 含预算/每日免费额度文本（如 `daily free quota`）→`budget` 否则 `rpm`、`422` 含预算文本→`budget`、`5xx→upstream` 为凭证/上游问题；`400/404/410/413/422/context-too-large` 等为 `request`（`requestScoped`，原样返回、不冷却健康 key）；上游错误字段表明内容/隐私拒绝时优先归为 `request/content_refusal`（`requestScoped`，不轮换、不惩罚凭据）。`isRequestScopedFailure(kind)` 供外壳判定是否透传。
+- `classifyFailure(status, bodyText)`：表驱动失败规则，返回 `{ kind, reason, credential, requestScoped }`；`classifyResponse` 返回其 `kind`。`401/403→auth`、`402→payment`、`429` 含预算、滚动额度不足或每日免费额度文本→`budget` 否则 `rpm`、`422` 含预算文本→`budget`、`5xx→upstream` 为凭证/上游问题；`400/404/410/413/422/context-too-large` 等为 `request`（`requestScoped`，原样返回、不冷却健康 key）；上游错误字段表明内容/隐私拒绝时优先归为 `request/content_refusal`（`requestScoped`，不轮换、不惩罚凭据）。`isRequestScopedFailure(kind)` 供外壳判定是否透传。
 - `parseRetryAfterSeconds` / `failureCooldownMs` / `resolveBudgetUntil` / `cstNextMidnightMs`：失败后的延迟与 exhaustedUntil 计算，供 `Pool.noteFailure` 使用。
 - `trimRpmTimes` / `rpmBlocked`：60s RPM 窗口判断，不修改入参数组。
 - `computeSignal(keys, lastRefresh, nowMs, context?)`：输出 `pool-signal/1`。可选 `context`（`{ upstreams, keyGroups, upstreamHealth }`）用于按上游组聚合 `signal.upstream.groups`；不传时保持旧形态（`groups: {}`）。
@@ -106,6 +106,7 @@ HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选
 | 上游错误明确命中疑似凭据 | `credential_risk`（requestScoped） | 比通用内容拒绝和自定义分类优先，仅返回固定安全错误，不惩罚池 | 否 |
 | `422` 含预算关键词 | `budget`（budget） | 刷新 key 额度后 `exhaustedUntil = max(..., reset 兜底)` | 是 |
 | `429` + 预算/每日免费额度关键词 | `budget`（budget） | 同上 | 是（默认 rotate；`same_key`/会话绑定请求不换） |
+| `429` + `Your rolling allowance is too low` | `budget`（rolling_allowance） | 暂停该 key 至 `Retry-After`，缺省 5 分钟，保留更晚的已确认额度限制 | 否 |
 | `429` + 其他（RPM） | `rpm`（rate_limit） | `cooldownUntil = now + clamp(Retry-After||2s, 1..60s)`，`failCount++` | 是 |
 | `401/403` 明确账号失活、未接受协议（含 `permission_error`） | `account_inactive` | 进程内停用，未绑定的新请求避开；绑定会话后续本地 403 | 否，不重放内容 |
 | `403` 客户端限制 | `request`（client_not_allowed） | 不冷却或停用 key | 否 |
@@ -122,7 +123,7 @@ HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选
 
 凭证问题（`auth` / `account_inactive` / `payment` / `budget` / `rpm` / `upstream`，`credential: true`）按上表冷却或停用 key；请求问题（`request` / `passthrough` / `credential_risk`，`requestScoped: true`）不连累健康 key；凭据风险不透传原文。
 
-`budget` 的 reset 优先级：已刷新额度桶正在耗尽 → 错误体里出现的 `3h/12h/24h` 对应桶 reset → `h24.reset` → CST 次日零点；最终不早于 `now + 300s`（若前面没有更晚的 reset）。全不可用且符合条件时返回 `429 + Retry-After + x-pool-state`。
+除滚动额度外，`budget` 的 reset 优先级：已刷新额度桶正在耗尽 → 错误体里出现的 `3h/12h/24h` 对应桶 reset → `h24.reset` → CST 次日零点；若所选时间已过，暂按 `now + 300s` 处理。全不可用且符合条件时返回 `429 + Retry-After + x-pool-state`。
 
 ## 流结算
 

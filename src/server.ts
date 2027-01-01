@@ -7,7 +7,7 @@ http.setGlobalProxyFromEnv?.();
 import { Readable } from "node:stream";
 import { createBrotliDecompress, createUnzip } from "node:zlib";
 
-import { failureCooldownMs, HOP_HEADERS, isRequestScopedFailure, parseRetryAfterSeconds, type KeyState } from "./core.ts";
+import { failureCooldownMs, HOP_HEADERS, isRequestScopedFailure, isRollingAllowance, parseRetryAfterSeconds, type KeyState } from "./core.ts";
 import { classifyTerminal, poolError, type UpstreamErrorCode } from "./upstream-error.ts";
 import { bufferedFrames, jsonIssue, MAX_BUFFER_BYTES, ResponseInspection, type ResponseIssue } from "./response-stream.ts";
 import type { HeaderBag, PinnedBlock, Route, RouteOptions } from "./pool.ts";
@@ -553,8 +553,9 @@ async function proxy(
 			if (!settle()) return;
 			await pool.noteFailure(k, kind, { body: text, retryAfter, upstream });
 			const log = `[pool-gate] upstream=${upstream.name} key=${k.name} ${detail} kind=${kind}`;
-			if (kind === "account_inactive") {
-				console.log(`${log} action=return reason=account_inactive path=${path}`);
+			if (kind === "account_inactive" || (kind === "budget" && isRollingAllowance(text))) {
+				const reason = kind === "budget" ? "rolling_allowance" : kind;
+				console.log(`${log} action=return reason=${reason} path=${path}`);
 				retryAllowed = false;
 				return;
 			}
