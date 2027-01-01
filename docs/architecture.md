@@ -9,7 +9,7 @@
 
 ## 请求与会话隔离
 
-- 以一次 HTTP 请求为调度单位。按配置的模型名和[工作目录策略](../README.md#工作仓选路)过滤上游；不按客户端、会话 ID、轮次、工具次数或对话内容打分。Chat ↔ Responses 仅转换协议，不追加会话指令。
+- 以一次 HTTP 请求为调度单位。按配置的模型名、请求协议（OpenAI `/v1/*` 或原生 Gemini `/v1beta/*`）和[工作目录策略](../README.md#工作仓选路)过滤上游；不同协议不会因模型通配而串路；不按客户端、会话 ID、轮次、工具次数或对话内容打分。Chat ↔ Responses 仅转换协议，不追加会话指令。
 - 可选 `upstreams[].key_binding: "session"` 按请求头的 Pi 会话 id（`session_header`，默认 `x-session-affinity`）把同一会话固定到同组的一把 key：会话内跨 HTTP 请求、跨模型（同上游组）都一致；**首个请求成功后才**把分配持久化在 `session-keys.json`，进程重启后同一 session id 仍用原 key；首次请求失败不落盘绑定，但该次请求内仍固定原 key、不跨账号重放，下一次请求作为未绑定会话重新选 key 并在成功后绑定。已绑定 key 不可用时直接不可路由（429 或保留原错误），不切换账号重放；缺少或非法会话头时返回 400 `session_header_required`。它只认会话 id，不跨会话继承：`session_handoff` / `subagent` / fork 新会话各自独立绑定；未配置该模式的上游保持逐请求轮换。
 - 只从上游错误的 `type/code/reason/message/detail` 字段或纯文本错误判断拒绝；不扫描回显的 `messages/input/metadata`。明确拒绝时不重放；没有明确错误的传输故障按下方矩阵处理，已向客户端发送数据后不重试。
 - `x-pool-error` 描述当前请求，`pool-signal/1` 描述资源池。两者都不是 GPT 会话质量判断，不触发续做或交接。技能、读数和执行插件的分工见 [README](../README.md#与-pi-的职责边界)。
@@ -23,7 +23,7 @@
 | `src/api.ts` | 包根公开导出（core + policy + Pool + createGatewayServer） |
 | `src/pool.ts` | 每 key 可变状态、`/key/info` 刷新循环、失败状态落盘、信号文件原子写 |
 | `src/server.ts` | `node:http` 反代、SSE 流式透传、失败轮换、429 汇总；只依赖窄接口 `GatewayPool`（`acquireKey`/`acquireRoute`/`noteFailure`/`computeSignal` 等），并提供可选请求生命周期钩子 `routes`/`onRequest`/`transformRequest`/`transformResponse`（不传时行为不变） |
-| `src/responses.ts` | Chat Completions 与 Responses 请求、JSON 和已检查事件的格式转换；不读流、不判错误或 EOF |
+| `src/responses.ts` | Chat Completions 与 Responses 请求、JSON 和已检查事件的格式转换；Gemini 原生协议直接经 `server.ts` 透传，不经过此转换 |
 | `src/workspace.ts` | 解析本机客户端工作目录、校验上游目录名单并匹配；不查询文件系统或缓存路径 |
 | `src/request-guard.ts` | 内置反代在占用前检查原始、转换后和出站请求；启用方式及可信计量见 [请求保护](../README.md#请求保护显式启用) |
 | `src/upstream-error.ts` / `src/response-stream.ts` | 统一 SSE 分帧和 JSON 解析，逐帧检查后将事件交给格式转换器或按原帧透传；已提交或存在工具副作用风险时不再重放 |
@@ -61,7 +61,7 @@ HTTP POST /v1/* ──> Pool.acquireRoute ──> 加权轮询 + 被动健康选
 ```
 
 - `Pool` 的 key 状态（额度桶、冷却、exhausted、inflight、rpm 窗口）、key→上游组映射、端点健康状态在进程内存中维护；12h 桶缓存写 `buckets.json` 用于 24h 估算。
-- `server.ts` 通过 `GatewayServerOptions` 提供请求生命周期挂载点：`onRequest` 进入时、`routes` 在自定义路由匹配时、`transformRequest` 在 `POST /v1/*` 转发前改写请求体、`transformResponse` 在上游 2xx 响应流透传前改写响应流；均只作为可选接入点，不改变核心纯函数与 Pool 状态机。
+- `server.ts` 通过 `GatewayServerOptions` 提供请求生命周期挂载点：`onRequest` 进入时、`routes` 在自定义路由匹配时、`transformRequest` 在代理 POST 转发前改写请求体、`transformResponse` 在上游 2xx 响应流透传前改写响应流；均只作为可选接入点，不改变核心纯函数与 Pool 状态机。
 - 多上游配置：`upstreams: [{ name, url, weight?, health_check?, models?, protocol?, key_info?, local_budget?, concurrency_only_limit?, retry_policy?, key_binding?, session_header?, headers?, stream_buffer? }]`；旧 `upstream` 字段归一化为单元素 `default` 组。key 的 `upstream`/`group` 字段指定所属组，未指定落入默认上游；`keys[].max_parallel`（正整数）显式限制单 key 并发，优先于 `/key/info` 并在仅并发模式保留；转发与 `/key/info` 刷新都按目标端点解析 URL。
 - 会话绑定：`key_binding: "session"` 的上游在选路前先按 `(upstream, session id)` 查找持久化绑定；已绑定的会话只尝试原 key（不可用即返回空，绝不换 key/上游）。首次出现的会话在可用 key 中按「已有绑定数 / `max_parallel`」分摊（未设上限按绑定数），并在请求成功后才落盘，因此失败的首请求不占用绑定，成功后的同一会话始终一把。绑定路由在请求内等价于强制 `same_key`；`computeSignal`/`nextRetryAfter` 按请求模型和会话头也只统计该会话绑定的 key，避免另一把健康 key 造成误报可用。
 - 不用模型请求测试候选账号，也不靠探测结果提前绑定会话。旧配置的处理见[迁移说明](../README.md#配置)。

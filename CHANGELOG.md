@@ -4,6 +4,7 @@
 
 - **破坏性变更**：移除 `probe_before_content` 模型探测及独立重试路径；只接受未配置或 `false`。如需预探测请停留在 0.9.3，否则请先阅读[迁移说明](README.md#配置)。
 
+- 新增原生 Gemini 上游（`protocol: "gemini"`、`/v1beta/models/<id>:generateContent|streamGenerateContent`、`/v1beta/models`），可直接接入 OpenCode `@ai-sdk/google`；出站以池 key 替换 `x-goog-api-key`，保留 OpenCode UA，不入 Chat 翻译、不拉 `/key/info`。调度按请求协议隔离，OpenAI 通配组不会吞掉 Gemini 请求。Gemini 客户端限制（如仅支持 OpenCode）归为请求级错误，不惩罚健康 key；SSE 按 `finishReason` 识别终局与工具副作用，不重放已出现的工具输出。
 - 配置重载用 Node 内置深比较检查归一化端点，移除手写指纹字段副本；等价配置保留在途请求的端点身份。
 - SSE 检查与 Chat 转换共用分帧和解析结果，修复仅用 CR 换行时原生流已完成而转换流误报中断。
 - 账号未签协议或明确失活不再当作一般客户端限制；隔离原 key，不跨账号重放。已绑定会话收到可操作的 403。

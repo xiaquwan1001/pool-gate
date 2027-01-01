@@ -13,7 +13,7 @@ import { bufferedFrames, jsonIssue, MAX_BUFFER_BYTES, ResponseInspection, type R
 import type { HeaderBag, PinnedBlock, Route, RouteOptions } from "./pool.ts";
 import { chatToResponsesRequest, createChatEncoder, responsesToChatResponse } from "./responses.ts";
 import { upstreamParts, type UpstreamParts } from "./upstream.ts";
-import { rejectContentProbe, type UpstreamConfig } from "./upstreams.ts";
+import { isPirten, rejectContentProbe, requestWire, type RequestWire, type UpstreamConfig } from "./upstreams.ts";
 import type { PoolConfig } from "./core.ts";
 import { guardRequest, inspectRequestPayload, isProtectedUpstream, safeGuardError, type GuardErrorCode, type RequestGuardOptions } from "./request-guard.ts";
 import { createAudit, noteAttempt, noteInput, noteTerminal, type AuditRecord } from "./audit.ts";
@@ -50,7 +50,7 @@ export interface GatewayPool {
 	enabledCount(): number;
 	acquireKey(exclude?: Set<string>): KeyState | null;
 	acquireRoute(exclude?: Set<string>, opts?: RouteOptions): Route | null;
-	routeError?(model?: string, headers?: HeaderBag, workspace?: string | null): { status: number; code: string; message: string } | null;
+	routeError?(model?: string, headers?: HeaderBag, workspace?: string | null, wire?: RequestWire): { status: number; code: string; message: string } | null;
 	commitSessionBinding?(route: Route): void;
 	trackSessionAttempt?(route: Route, headers: HeaderBag): (() => void) | undefined;
 	releaseKey(k: KeyState, success?: boolean): void;
@@ -59,8 +59,8 @@ export interface GatewayPool {
 		kind: string,
 		opts?: { retryAfter?: string | null; body?: string; upstream?: UpstreamConfig },
 	): Promise<void>;
-	computeSignal(nowMs?: number, model?: string, headers?: HeaderBag, workspace?: string | null): Record<string, any>;
-	nextRetryAfter(nowMs?: number, includeQuota?: boolean, model?: string, headers?: HeaderBag, workspace?: string | null): number;
+	computeSignal(nowMs?: number, model?: string, headers?: HeaderBag, workspace?: string | null, wire?: RequestWire): Record<string, any>;
+	nextRetryAfter(nowMs?: number, includeQuota?: boolean, model?: string, headers?: HeaderBag, workspace?: string | null, wire?: RequestWire): number;
 	classifyResponse(status: number, bodyText: string): string;
 	markUpstreamSuccess(upstream: UpstreamConfig): void;
 	markUpstreamFailure(upstream: UpstreamConfig, error?: string): void;
@@ -113,7 +113,7 @@ export interface GatewayServerOptions extends RequestGuardOptions {
 		res: http.ServerResponse,
 		ctx: RequestContext,
 	) => MaybePromise<void | boolean>;
-	/** POST /v1/* 读取请求体后、转发前改写请求体；可返回 Buffer/Uint8Array/string/对象。 */
+	/** 代理 POST 读取请求体后、转发前改写请求体；可返回 Buffer/Uint8Array/string/对象。 */
 	transformRequest?: TransformRequest;
 	/** 上游成功响应流透传前改写；返回新可读流（或 undefined 保持原流）。 */
 	transformResponse?: TransformResponse;
@@ -205,6 +205,8 @@ function matchRoute(
 	return routes[path];
 }
 
+const GEMINI_PATH = /^\/v1beta\/models\/([a-zA-Z0-9][a-zA-Z0-9._-]*):(generateContent|streamGenerateContent)$/;
+
 async function handleRequest(
 	pool: GatewayPool,
 	options: GatewayServerOptions,
@@ -237,6 +239,13 @@ async function handleRequest(
 			sendJson(res, 200, pool.computeSignal());
 			return;
 		}
+		if (path === "/v1beta/models") {
+			const ids = new Set(pool.cfg.upstreams?.filter(u => u.protocol === "gemini").flatMap(u => u.models ?? []));
+			sendJson(res, 200, { models: Array.from(ids, id => ({
+				name: "models/" + id, displayName: id, supportedGenerationMethods: ["generateContent", "streamGenerateContent"],
+			})) });
+			return;
+		}
 		if (path === "/v1/models") {
 			const models = pool.cfg.models || [];
 			sendJson(res, 200, {
@@ -250,7 +259,8 @@ async function handleRequest(
 	}
 
 	if (req.method === "POST") {
-		if (!path.startsWith("/v1/")) {
+		const gemini = GEMINI_PATH.exec(path);
+		if (!gemini && !path.startsWith("/v1/")) {
 			sendJson(res, 404, { error: { message: `not found: ${path}`, type: "not_found" } });
 			return;
 		}
@@ -264,7 +274,7 @@ async function handleRequest(
 			body = normalizeRequestBody(transformed);
 			bodyCtx.body = body;
 		}
-		await proxy(pool, options, req, res, url, bodyCtx, body, originalBody);
+		await proxy(pool, options, req, res, url, bodyCtx, body, originalBody, gemini);
 		return;
 	}
 
@@ -303,16 +313,26 @@ function sendUpstream(
 	headers: Record<string, string>,
 	key: string,
 	client: http.ServerResponse,
-	extraHeaders?: Record<string, string>,
+	upstream: UpstreamConfig,
 ): Promise<UpstreamResponse> {
 	return new Promise((resolve, reject) => {
 		const mod = up.scheme === "https" ? https : http;
-		const hdrs = {
-			...headers,
-			...(extraHeaders ?? {}),
-			Authorization: `Bearer ${key}`,
-			"Content-Length": String(body.length),
-		};
+		const hdrs = { ...headers };
+		const gemini = upstream.protocol === "gemini";
+		for (const [name, value] of Object.entries(upstream.headers ?? {})) {
+			const lower = name.toLowerCase();
+			// Gemini uses the real client identification, never a configured substitute.
+			if (gemini && lower === "user-agent") continue;
+			hdrs[lower] = value;
+		}
+		delete hdrs.authorization;
+		delete hdrs["x-goog-api-key"];
+		if (gemini) {
+			delete hdrs["x-api-key"];
+			delete hdrs.cookie;
+			hdrs["x-goog-api-key"] = key;
+		} else hdrs.authorization = `Bearer ${key}`;
+		hdrs["content-length"] = String(body.length);
 		const creq = mod.request(
 			{
 				hostname: up.host,
@@ -367,8 +387,10 @@ async function proxy(
 	ctx: RequestContext,
 	body: Buffer,
 	originalBody: Buffer,
+	gemini: RegExpExecArray | null,
 ): Promise<void> {
 	const path = url.pathname;
+	const wire: RequestWire = gemini ? "gemini" : "openai";
 	const cfg = pool.cfg;
 	const baseHeaders: Record<string, string> = {};
 	for (const [k, v] of Object.entries(req.headers)) {
@@ -377,12 +399,16 @@ async function proxy(
 		if (v == null) continue;
 		baseHeaders[k] = Array.isArray(v) ? v.join(", ") : v;
 	}
-	baseHeaders["Content-Length"] = String(body.length);
 
 	const requestJson = parseRequest(body);
 	const original = body === originalBody ? requestJson : parseRequest(originalBody);
-	const clientStreaming = requestJson?.stream === true;
-	const requestModel = typeof requestJson?.model === "string" ? requestJson.model : undefined;
+	const clientStreaming = gemini ? gemini[2] === "streamGenerateContent" : requestJson?.stream === true;
+	const requestModel = gemini ? gemini[1] : typeof requestJson?.model === "string" ? requestJson.model : undefined;
+	if (gemini && [original, requestJson].some(p => !Array.isArray(p?.contents) ||
+		(p?.model !== undefined && p.model !== requestModel && p.model !== "models/" + requestModel))) {
+		reject("invalid_request");
+		return;
+	}
 	if (cfg.audit && original) noteInput(res, cfg.models, requestModel, inspectRequestPayload(original).modalities);
 	let workspace: string | null | undefined;
 	function denyWorkspace() {
@@ -436,7 +462,7 @@ async function proxy(
 		if (workspace === undefined && active.upstreams?.some(u => u?.workspace_policy)) {
 			workspace = requestWorkspace(req.headers[WORKSPACE_HEADER], original, requestJson);
 		}
-		const routeError = pool.routeError?.(requestModel, req.headers, workspace);
+		const routeError = pool.routeError?.(requestModel, req.headers, workspace, wire);
 		if (routeError) {
 			if (routeError.code === WORKSPACE_ERROR.code) denyWorkspace();
 			else sendJson(res, routeError.status, {
@@ -447,7 +473,12 @@ async function proxy(
 		let prepared: UpstreamConfig | undefined;
 		let sendBody = body;
 		const preflight = (target: UpstreamConfig): boolean => {
+			if (requestWire(target) !== wire) return reject("invalid_request");
 			if (!workspaceAllowed(target.workspace_policy, workspace)) return denyWorkspace();
+			if (gemini && isPirten(target.url) && !/^opencode\//i.test(req.headers["user-agent"] ?? "")) {
+				sendJson(res, 400, { error: { code: "client_not_allowed", message: "Pirten Gemini requires OpenCode." } });
+				return false;
+			}
 			const convert = target.protocol === "openai-responses" && path === "/v1/chat/completions";
 			const protectedRoute = isProtectedUpstream(target, active.credentialGuard);
 			try {
@@ -468,7 +499,7 @@ async function proxy(
 		let blocked: PinnedBlock | undefined;
 		let queued: Promise<boolean> | undefined;
 		const route = pool.acquireRoute(excluded, {
-			model: requestModel, headers: req.headers, workspace, pinned, preflight,
+			model: requestModel, wire, headers: req.headers, workspace, pinned, preflight,
 			onPinnedBlocked: block => { blocked = block; },
 			queue: { signal: cancellation.signal, wait: ready => { queued = ready; } },
 		});
@@ -551,7 +582,10 @@ async function proxy(
 		try {
 			// 地址解析在占用并发槽之后，失败时必须释放并执行故障转移。
 			const upParts = upstreamParts(upstream);
-			const upstreamPath = upParts.prefix + path.slice("/v1".length);
+			// Rebuild from the validated method, never relay a client query key.
+			const upstreamPath = gemini
+				? upParts.root.replace(/\/v1beta$/, "") + path + (clientStreaming ? "?alt=sse" : "")
+				: upParts.prefix + path.slice("/v1".length);
 			const convertResponses =
 				upstream.protocol === "openai-responses" && path === "/v1/chat/completions";
 			let sendPath = upstreamPath;
@@ -572,7 +606,7 @@ async function proxy(
 				upstreamHeaders,
 				k.value,
 				res,
-				upstream.headers,
+				upstream,
 			);
 			const status = upRes.status;
 			const httpError = status < 200 || status >= 300;
@@ -605,7 +639,7 @@ async function proxy(
 				if (httpError && result.body && (issue.code === "content_refusal" || issue.code === "context_limit")) {
 					sendUpstreamError(res, status, upRes.headers, result.body, { "x-pool-error": issue.code });
 				} else if (issue.code === "content_refusal") {
-					sendContentRefusal(res, issue, sse, native);
+					sendContentRefusal(res, issue, sse, native || !!gemini);
 				} else {
 					sendTerminalError(res, cause.classification, native, cause.partial_output);
 				}
@@ -680,7 +714,7 @@ async function proxy(
 
 	if (clientGone || res.headersSent) return;
 	noteTerminal(res, "upstream_unavailable");
-	const payload = pool.computeSignal(undefined, requestModel, req.headers, workspace);
+	const payload = pool.computeSignal(undefined, requestModel, req.headers, workspace, wire);
 	const unavailableStates = ["quota_cooldown", "rpm_throttled", "upstream_blocked"];
 	const availableKeys = payload?.signal?.rpm?.available_keys;
 	if (last && retryAllowed && !pinned && availableKeys === 0 && unavailableStates.includes(payload.state)) {
@@ -689,13 +723,13 @@ async function proxy(
 	if (last) {
 		const extra: Record<string, string> = { "x-pool-state": payload.state };
 		if (unavailableStates.includes(payload.state) && !last.headers["retry-after"]) {
-			extra["Retry-After"] = String(pool.nextRetryAfter(undefined, true, requestModel, req.headers, workspace));
+			extra["Retry-After"] = String(pool.nextRetryAfter(undefined, true, requestModel, req.headers, workspace, wire));
 		}
 		sendUpstreamError(res, last.status, last.headers, last.body, extra);
 		return;
 	}
 	const state = payload.state;
-	const after = pool.nextRetryAfter(undefined, true, requestModel, req.headers, workspace);
+	const after = pool.nextRetryAfter(undefined, true, requestModel, req.headers, workspace, wire);
 	console.log(`[pool-gate] unavailable state=${state} retry_after=${after} path=${path}`);
 	sendJson(
 		res,
@@ -753,7 +787,7 @@ async function consumeResponse(
 ): Promise<ResponseResult> {
 	const { res } = ctx;
 	const httpError = upRes.status < 200 || upRes.status >= 300;
-	const inspect = new ResponseInspection(!hook && sse ? request?.tools : undefined);
+	const inspect = new ResponseInspection(!hook && sse ? request?.tools : undefined, ctx.upstream?.protocol === "gemini");
 	const streams: Readable[] = [upRes.res];
 	let timer: NodeJS.Timeout | undefined;
 	let failure: string | undefined;
