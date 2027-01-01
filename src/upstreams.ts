@@ -17,7 +17,12 @@ export interface HealthCheckConfig {
 	timeout_s: number;
 }
 
-export type UpstreamProtocol = "openai-chat" | "openai-responses";
+export type UpstreamProtocol = "openai-chat" | "openai-responses" | "gemini";
+export type RequestWire = "openai" | "gemini";
+
+export function requestWire(u: UpstreamConfig): RequestWire {
+	return u.protocol === "gemini" ? "gemini" : "openai";
+}
 export const INPUT_MODALITIES = ["text", "image", "audio", "file"] as const;
 export type InputModality = typeof INPUT_MODALITIES[number];
 
@@ -30,7 +35,7 @@ export interface UpstreamConfig {
 	url: string;
 	weight?: number;
 	health_check?: HealthCheckConfig;
-	/** 上游协议：默认 openai-chat（/v1/chat/completions）；openai-responses 表示仅支持 /v1/responses，由网关做翻译。 */
+	/** 默认 openai-chat；openai-responses 可翻译 Chat；gemini 仅接受原生 /v1beta。 */
 	protocol?: UpstreamProtocol;
 	/** 该上游支持的模型 id 白名单；缺省/空数组表示接受任意模型（旧行为）。 */
 	models?: string[];
@@ -100,7 +105,7 @@ function normalizeHealthCheck(raw: unknown): HealthCheckConfig | undefined {
 	return { interval_s, timeout_s };
 }
 
-function isPirten(url: string): boolean {
+export function isPirten(url: string): boolean {
 	return URL.parse(url)?.origin === "https://api.pirten.com";
 }
 
@@ -145,11 +150,11 @@ export function normalizeUpstreams(rawUpstreams: unknown, legacyUpstream?: strin
 			: 1;
 		const hc = normalizeHealthCheck(raw?.health_check);
 		const protocol: UpstreamProtocol =
-			raw?.protocol === "openai-responses" ? "openai-responses" : "openai-chat";
+			raw?.protocol === "gemini" || raw?.protocol === "openai-responses" ? raw.protocol : "openai-chat";
 		const models = Array.isArray(raw?.models)
 			? raw.models.map((m: unknown) => String(m).trim()).filter(Boolean)
 			: undefined;
-		const key_info = raw?.key_info === false ? false : undefined;
+		const key_info = protocol === "gemini" || raw?.key_info === false ? false : undefined;
 		const local_budget = raw?.local_budget;
 		if (local_budget !== undefined && (typeof local_budget !== "boolean" || (local_budget && key_info !== false))) {
 			throw new Error("Invalid local_budget: requires key_info: false");

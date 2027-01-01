@@ -34,6 +34,8 @@ import {
 	markUpstreamFailure,
 	markUpstreamSuccess,
 	normalizeUpstreams,
+	requestWire,
+	type RequestWire,
 	weightedSlots,
 	type UpstreamConfig,
 	type UpstreamHealth,
@@ -58,6 +60,7 @@ export type PinnedBlock =
 
 export interface RouteOptions {
 	model?: string;
+	wire?: RequestWire;
 	headers?: HeaderBag;
 	workspace?: string | null;
 	preflight?: (target: UpstreamConfig) => boolean;
@@ -138,7 +141,8 @@ export function sameUpstream(a: UpstreamConfig, b: UpstreamConfig): boolean {
 	return isDeepStrictEqual(routeSettings(a), routeSettings(b));
 }
 
-function supportsModel(u: UpstreamConfig, model?: string): boolean {
+function supportsModel(u: UpstreamConfig, model?: string, wire?: RequestWire): boolean {
+	if (wire && wire !== requestWire(u)) return false;
 	return !model || !u.models?.length || u.models.includes(model);
 }
 
@@ -278,9 +282,10 @@ export class Pool {
 	private existingSessionBinding(
 		model: string | undefined,
 		headers?: HeaderBag,
+		wire?: RequestWire,
 	): { upstream: UpstreamConfig; binding: SessionBinding } | undefined {
 		for (const upstream of this.upstreams) {
-			if (upstream.key_binding !== "session" || !supportsModel(upstream, model)) continue;
+			if (upstream.key_binding !== "session" || !supportsModel(upstream, model, wire)) continue;
 			const session = sessionIdFor(upstream, headers);
 			if (!session) continue;
 			const binding = this.state.sessionBindings.get(this.sessionKey(upstream.name, session));
@@ -376,11 +381,13 @@ export class Pool {
 		model?: string,
 		headers: HeaderBag = {},
 		workspace?: string | null,
+		wire: RequestWire = "openai",
 	): { status: number; code: string; message: string } | null {
-		const supporting = this.upstreams.filter((u) => supportsModel(u, model));
-		if (!supporting.length) return null;
+		const supporting = this.upstreams.filter((u) => supportsModel(u, model, wire));
+		if (!supporting.length) return wire === "gemini"
+			? { status: 404, code: "model_not_found", message: "No Gemini upstream supports this model." } : null;
 		const eligible = supporting.filter(u => workspaceAllowed(u.workspace_policy, workspace));
-		const bound = this.existingSessionBinding(model, headers);
+		const bound = this.existingSessionBinding(model, headers, wire);
 		if (!eligible.length || (bound && !eligible.includes(bound.upstream))) return WORKSPACE_ERROR;
 		if (bound) {
 			const k = this.keys.get(bound.binding.key);
@@ -661,7 +668,7 @@ export class Pool {
 				const current = this.upstreams.find(u => u.name === group);
 				resolve(!this.state.stopped && !signal.aborted && current?.url === upstream.url &&
 					current.key_binding === upstream.key_binding && current.session_header === upstream.session_header &&
-					supportsModel(current, model));
+					supportsModel(current, model, requestWire(upstream)));
 			};
 			queue.add(wake);
 			signal.addEventListener("abort", wake, { once: true });
@@ -699,7 +706,7 @@ export class Pool {
 		// This legacy entry point has no workspace context.
 		const candidates = [...this.keys.values()].filter(k => {
 			const upstream = this.upstreamForKey(k);
-			return !upstream.workspace_policy && !this.atCapacity(upstream);
+			return requestWire(upstream) === "openai" && !upstream.workspace_policy && !this.atCapacity(upstream);
 		});
 		const k = this.policy.pickKey(candidates, now, exclude);
 		if (!k) return null;
@@ -748,6 +755,7 @@ export class Pool {
 		const cfg = this.cfg;
 		// Run the check synchronously on this candidate, before taking a slot. Do
 		// not fall through to a different candidate on rejection or reload.
+		const wire = opts.wire ?? "openai";
 		const model = typeof opts.model === "string" && opts.model ? opts.model : undefined;
 		const reserve = (key: KeyState, upstream: UpstreamConfig) => {
 			if (opts.preflight && !opts.preflight(upstream)) return null;
@@ -784,7 +792,7 @@ export class Pool {
 		if (opts.pinned) {
 			// 重新占用原 key（含 RPM/并发记账），绝不按同名匹配替换后的凭据或端点。
 			const { key, upstream } = opts.pinned;
-			if (!this.isCurrentUpstream(upstream) || !supportsModel(upstream, model) || !workspaceAllowed(upstream.workspace_policy, opts.workspace)) {
+			if (!this.isCurrentUpstream(upstream) || !supportsModel(upstream, model, wire) || !workspaceAllowed(upstream.workspace_policy, opts.workspace)) {
 				opts.onPinnedBlocked?.({ reason: "upstream_changed" });
 				return null;
 			}
@@ -803,7 +811,7 @@ export class Pool {
 			return route;
 		}
 		// 已有会话绑定：严格沿用原上游和原 key；不可用就失败，绝不换号重放。
-		const existing = this.existingSessionBinding(model, opts.headers);
+		const existing = this.existingSessionBinding(model, opts.headers, wire);
 		if (existing) {
 			if (!workspaceAllowed(existing.upstream.workspace_policy, opts.workspace)) return null;
 			const key = this.keys.get(existing.binding.key);
@@ -838,7 +846,7 @@ export class Pool {
 		const healthy: UpstreamConfig[] = [];
 		const degraded: UpstreamConfig[] = [];
 		for (const u of this.upstreams) {
-			if (!supportsModel(u, model) || !workspaceAllowed(u.workspace_policy, opts.workspace)) continue;
+			if (!supportsModel(u, model, wire) || !workspaceAllowed(u.workspace_policy, opts.workspace)) continue;
 			if (isUpstreamAvailable(this.upstreamHealth.get(u.name), now)) healthy.push(u);
 			else degraded.push(u);
 		}
@@ -984,9 +992,9 @@ export class Pool {
 		return n;
 	}
 
-	private keysForRequest(model?: string, headers: HeaderBag = {}, workspace?: string | null): KeyState[] {
-		if (!model && workspace === undefined) return [...this.keys.values()];
-		const existing = this.existingSessionBinding(model, headers);
+	private keysForRequest(model?: string, headers: HeaderBag = {}, workspace?: string | null, wire?: RequestWire): KeyState[] {
+		if (!model && workspace === undefined && !wire) return [...this.keys.values()];
+		const existing = this.existingSessionBinding(model, headers, wire);
 		if (existing) {
 			if (!workspaceAllowed(existing.upstream.workspace_policy, workspace)) return [];
 			const key = this.keys.get(existing.binding.key);
@@ -995,7 +1003,7 @@ export class Pool {
 		const out: KeyState[] = [];
 		const seen = new Set<string>();
 		for (const u of this.upstreams) {
-			if (!supportsModel(u, model) || !workspaceAllowed(u.workspace_policy, workspace)) continue;
+			if (!supportsModel(u, model, wire) || !workspaceAllowed(u.workspace_policy, workspace)) continue;
 			if (u.key_binding === "session" && !sessionIdFor(u, headers)) continue;
 			for (const k of this.keys.values()) {
 				if (this.state.keyGroup.get(k.name) === u.name && !seen.has(k.name)) {
@@ -1007,16 +1015,16 @@ export class Pool {
 		return out;
 	}
 
-	nextRetryAfter(nowMs?: number, includeQuota = true, model?: string, headers: HeaderBag = {}, workspace?: string | null): number {
-		return this.policy.nextRetryAfter(this.keysForRequest(model, headers, workspace), nowMs ?? this.now(), includeQuota);
+	nextRetryAfter(nowMs?: number, includeQuota = true, model?: string, headers: HeaderBag = {}, workspace?: string | null, wire?: RequestWire): number {
+		return this.policy.nextRetryAfter(this.keysForRequest(model, headers, workspace, wire), nowMs ?? this.now(), includeQuota);
 	}
 
-	computeSignal(nowMs?: number, model?: string, headers: HeaderBag = {}, workspace?: string | null): Record<string, any> {
+	computeSignal(nowMs?: number, model?: string, headers: HeaderBag = {}, workspace?: string | null, wire?: RequestWire): Record<string, any> {
 		const now = nowMs ?? this.now();
-		const scoped = !!model || workspace !== undefined;
-		const existing = scoped ? this.existingSessionBinding(model, headers) : undefined;
-		return this.policy.computeSignal(this.keysForRequest(model, headers, workspace), this.lastRefresh, now, {
-			upstreams: this.upstreams.filter((u) => supportsModel(u, model) &&
+		const scoped = !!model || workspace !== undefined || !!wire;
+		const existing = scoped ? this.existingSessionBinding(model, headers, wire) : undefined;
+		return this.policy.computeSignal(this.keysForRequest(model, headers, workspace, wire), this.lastRefresh, now, {
+			upstreams: this.upstreams.filter((u) => supportsModel(u, model, wire) &&
 				(!scoped || workspaceAllowed(u.workspace_policy, workspace)) &&
 				(!existing || u.name === existing.upstream.name)),
 			upstreamHealth: this.upstreamHealth,

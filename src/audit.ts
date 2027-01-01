@@ -6,7 +6,7 @@ import type { UpstreamErrorCode } from "./upstream-error.ts";
 type Terminal = UpstreamErrorCode | "workspace_restricted" | "ok" | "invalid_request" | "incomplete" | "http_error";
 export interface AuditRecord {
 	ts: number;
-	protocol: "chat" | "responses" | "other";
+	protocol: "chat" | "responses" | "gemini" | "other";
 	model: `model-${number}` | null;
 	modalities: ModalityCounts | null;
 	usage: number | null;
@@ -59,7 +59,8 @@ export function createAudit(config: () => PoolConfig["audit"], clock = Date.now)
 	return {
 		begin(res: ServerResponse, path: string) {
 			if (!prune(clock())) return;
-			const protocol = path === "/v1/chat/completions" ? "chat" : path === "/v1/responses" ? "responses" : "other";
+			const protocol = path === "/v1/chat/completions" ? "chat" : path === "/v1/responses" ? "responses" :
+				path.startsWith("/v1beta/models/") ? "gemini" : "other";
 			pending.set(res, { model: null, modalities: null, retries: 0 });
 			const finish = () => {
 				const state = pending.get(res);

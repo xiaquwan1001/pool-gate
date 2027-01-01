@@ -66,7 +66,10 @@ function hasToolOutput(obj: any, event: string): boolean {
 	const type = obj?.type ?? event;
 	const item = (v: any) => typeof v?.type === "string" && (v.type.endsWith("_call") || v.type === "tool_use");
 	const output = obj?.response?.output ?? obj?.output;
-	return item(obj?.item) || (Array.isArray(output) && output.some(item)) ||
+	return (Array.isArray(obj?.candidates) && obj.candidates.some((c: any) =>
+		Array.isArray(c?.content?.parts) && c.content.parts.some((p: any) =>
+			p?.functionCall || p?.executableCode || p?.codeExecutionResult))) ||
+		item(obj?.item) || (Array.isArray(output) && output.some(item)) ||
 		(typeof type === "string" && /\.(?:\w+_call|function_call_arguments)\./.test(type)) ||
 		(Array.isArray(obj?.choices) && obj.choices.some((choice: any) => {
 			const delta = choice?.delta ?? choice?.message;
@@ -114,7 +117,9 @@ export class ResponseInspection {
 	private chatCalls = new Map<string, string>();
 	private readonly clientFunctions?: Set<string>;
 
-	constructor(tools?: unknown) {
+	private readonly gemini: boolean;
+	constructor(tools?: unknown, gemini = false) {
+		this.gemini = gemini;
 		if (!Array.isArray(tools) || !tools.length) return;
 		const names: string[] = [];
 		for (const t of tools) {
@@ -207,6 +212,15 @@ export class ResponseInspection {
 			}
 			return;
 		}
+		if (this.gemini) {
+			// Gemini terminates with finishReason, not [DONE]. A usage-only
+			// chunk may still follow, so continue inspecting until clean EOF.
+			if (obj?.promptFeedback?.blockReason) this.terminal = "incomplete";
+			if (Array.isArray(obj?.candidates)) for (const candidate of obj.candidates) {
+				if (candidate?.finishReason === "STOP") this.terminal ??= "completed";
+				else if (candidate?.finishReason) this.terminal = "incomplete";
+			}
+		}
 		if (type === "response.incomplete") this.terminal = "incomplete";
 		else if (type === "response.completed") this.terminal = "completed";
 		else if (obj?.done === true) {
@@ -226,7 +240,7 @@ export class ResponseInspection {
 			const partial = (text: string) => {
 				if (!text.trim() || /^:[^\r\n]*\s*$/.test(text)) return;
 				this.inspectFrame(text);
-				this.toolOutput ||= /"(?:tool_calls|function_call|function_call_arguments)"/.test(text);
+				this.toolOutput ||= /"(?:tool_calls|function_call|function_call_arguments|functionCall|executableCode|codeExecutionResult)"/.test(text);
 				this.interrupted = true;
 			};
 			for await (const frame of sseFrames(source, next, partial)) {
@@ -238,11 +252,11 @@ export class ResponseInspection {
 					if (output) yield Buffer.from(output);
 					else if (this.terminal) this.interrupted = true; // Untranslatable terminal, not success.
 				}
-				if (this.terminal && !httpError) return; // never forward events after a terminal frame
+				if (this.terminal && !httpError && !this.gemini) return;
 			}
 			// Keep withholding the buffer, but distinguish EOF between complete frames
 			// from a cut JSON/error fragment, which cannot safely be classified.
-			if (!this.issue && !httpError) {
+			if (!this.terminal && !this.issue && !httpError) {
 				this.missingTerminal = true;
 				this.interrupted = true;
 			}
@@ -265,7 +279,7 @@ export class ResponseInspection {
 		} catch (error) {
 			const partial = Buffer.concat(parts);
 			this.issue = jsonIssue(partial, httpError);
-			this.toolOutput = /"(?:tool_calls|function_call|function_call_arguments)"/.test(partial.toString("utf8"));
+			this.toolOutput = /"(?:tool_calls|function_call|function_call_arguments|functionCall|executableCode|codeExecutionResult)"/.test(partial.toString("utf8"));
 			throw error;
 		}
 		const body = Buffer.concat(parts);

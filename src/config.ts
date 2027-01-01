@@ -162,15 +162,18 @@ export function validateConfigObject(raw: unknown, source = configPath()): Recor
 					source,
 				);
 			}
-			if (item.protocol !== undefined && item.protocol !== "openai-chat" && item.protocol !== "openai-responses") {
+			if (item.protocol !== undefined && item.protocol !== "openai-chat" && item.protocol !== "openai-responses" && item.protocol !== "gemini") {
 				throw new Error(
-					`config ${source}: upstreams[${idx}].protocol 仅支持 "openai-chat" 或 "openai-responses"`,
+					`config ${source}: upstreams[${idx}].protocol 仅支持 "openai-chat"、"openai-responses" 或 "gemini"`,
 				);
 			}
 			if (item.models !== undefined) {
 				if (!Array.isArray(item.models) || item.models.some((m: unknown) => typeof m !== "string")) {
 					throw new Error(`config ${source}: upstreams[${idx}].models 必须是字符串数组`);
 				}
+			}
+			if (item.protocol === "gemini" && item.key_info === true) {
+				throw new Error(`config ${source}: upstreams[${idx}] Gemini 不支持 /key/info`);
 			}
 			if (item.key_info !== undefined && typeof item.key_info !== "boolean") {
 				throw new Error(`config ${source}: upstreams[${idx}].key_info 必须是布尔值`);

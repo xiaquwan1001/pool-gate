@@ -62,6 +62,28 @@ export function inspectRequestPayload(payload: Json) {
 		modalities.text += parts.length;
 		if (parts.join("")) (system ? instructions : text).push(parts.join(""));
 	}
+	// Gemini puts the kind on each part rather than in a type field. Preserve
+	// function arguments/results and thought signatures when checking a hook.
+	function geminiParts(parts: unknown, system = false) {
+		if (!Array.isArray(parts)) { unknown = true; return; }
+		for (const part of parts) {
+			if (!part || typeof part !== "object") { unknown = true; continue; }
+			const media = part.inlineData ?? part.inline_data ?? part.fileData ?? part.file_data;
+			if (media) {
+				const mime = String(media.mimeType ?? media.mime_type ?? "").toLowerCase();
+				modalities[mime.startsWith("image/") ? "image" : mime.startsWith("audio/") ? "audio" : "file"]++;
+			} else if (typeof part.text === "string") content(part.text, system);
+			else if (!part.functionCall && !part.function_call && !part.functionResponse && !part.function_response) unknown = true;
+			const result = part.functionResponse ?? part.function_response;
+			if (result?.parts != null) geminiParts(result.parts);
+			structure.push(JSON.stringify(part));
+		}
+	}
+	if (Array.isArray(payload.contents)) {
+		for (const item of payload.contents) geminiParts(item?.parts);
+		const system = payload.systemInstruction ?? payload.system_instruction;
+		if (system != null) geminiParts(system.parts, true);
+	}
 	if (typeof payload.input === "string") content(payload.input);
 	if (payload.instructions != null) content(payload.instructions, true);
 	for (const items of [payload.messages, payload.input]) {
@@ -147,7 +169,8 @@ export function guardRequest(original: Json, transformed: Json, outbound: Json, 
 	const stages = [[original, "original"], [transformed, "transformed"], [outbound, "outbound"]] as const;
 	if (credentialGuard && stages.some(([p]) => scanCredentials(p, options, known))) return "credential_risk";
 	for (const [p] of stages) {
-		if (("messages" in p && !Array.isArray(p.messages)) ||
+		if ((target.protocol === "gemini" && !Array.isArray(p.contents)) ||
+			("messages" in p && !Array.isArray(p.messages)) ||
 			("input" in p && typeof p.input !== "string" && !Array.isArray(p.input))) return "invalid_request";
 	}
 	const [before, after, sent] = stages.map(([p]) => inspectRequestPayload(p));

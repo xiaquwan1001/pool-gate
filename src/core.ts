@@ -500,7 +500,7 @@ const REQUEST_SCOPED: Pick<FailureClassification, "credential" | "requestScoped"
  * 请求问题（400/404/410/413/422/context-too-large 等）requestScoped，原样返回。
  */
 const CLIENT_NOT_ALLOWED_RE =
-	/permission_error|unsupported (?:client|client type)|client not allowed|不支持脚本|不支持.*中转|中转转发/i;
+	/permission_error|unsupported (?:client|client type)|client not allowed|不支持脚本|不支持.*中转|中转转发|仅支持\s*OpenCode|only supports? OpenCode|OpenCode (?:only|required)/i;
 
 // permission_error is also used for account prerequisites. Only trust explicit
 // evidence in protocol error fields, not the generic code or echoed request.
