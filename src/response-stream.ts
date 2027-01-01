@@ -5,6 +5,9 @@ import { errorText, isContentRefusal, isCredentialRisk, type UpstreamErrorCode }
 
 export const MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 
+/** Only checked SSE data events reach an encoder. Raw forwarding keeps the original frame. */
+export type ResponseEvent = "[DONE]" | { type: string; data: Record<string, any> };
+
 export interface ResponseIssue {
 	code?: UpstreamErrorCode;
 	error: unknown;
@@ -23,7 +26,7 @@ export function requestErrorCode(error: any): UpstreamErrorCode | undefined {
 	return undefined;
 }
 
-export function responseIssue(obj: any, event = "", httpError = false): ResponseIssue | undefined {
+function responseIssue(obj: any, event = "", httpError = false): ResponseIssue | undefined {
 	const type = obj?.type ?? event;
 	const failed = type === "error" || event === "error" || type === "response.failed" || event === "response.failed" ||
 		obj?.status === "failed" || obj?.response?.status === "failed" || obj?.code === "credential_risk";
@@ -161,7 +164,7 @@ export class ResponseInspection {
 		return ok;
 	}
 
-	private inspectFrame(frame: string): void {
+	private inspectFrame(frame: string): ResponseEvent | undefined {
 		let name = "";
 		const lines: string[] = [];
 		for (const line of frame.replace(/^\uFEFF/, "").split(/\r\n|\r|\n/)) {
@@ -172,7 +175,7 @@ export class ResponseInspection {
 		const data = lines.length ? lines.join("\n").trim() : frame.trim();
 		if (data === "[DONE]") {
 			this.terminal ??= "completed";
-			return;
+			return "[DONE]";
 		}
 		let obj: any;
 		try {
@@ -205,10 +208,16 @@ export class ResponseInspection {
 			return;
 		}
 		if (type === "response.incomplete") this.terminal = "incomplete";
-		else if (type === "response.completed" || obj?.done === true) this.terminal = "completed";
+		else if (type === "response.completed") this.terminal = "completed";
+		else if (obj?.done === true) {
+			this.terminal = "completed";
+			return; // Native end marker, not a Responses event.
+		}
+		if (lines.length && obj && typeof type === "string") return { type, data: obj };
 	}
 
-	async *read(source: Readable, sse: boolean, tick: () => void, httpError = false): AsyncGenerator<Buffer> {
+	async *read(source: Readable, sse: boolean, tick: () => void, httpError = false,
+		encode?: (event: ResponseEvent) => string): AsyncGenerator<Buffer> {
 		const next = () => {
 			this.received = true;
 			tick();
@@ -221,9 +230,14 @@ export class ResponseInspection {
 				this.interrupted = true;
 			};
 			for await (const frame of sseFrames(source, next, partial)) {
-				this.inspectFrame(frame);
+				const event = this.inspectFrame(frame);
 				if (this.issue?.code === "credential_risk" || this.interrupted) return;
-				if (!this.issue || httpError) yield Buffer.from(frame);
+				if (httpError || (!this.issue && !encode)) yield Buffer.from(frame);
+				else if (!this.issue && encode) {
+					const output = event ? encode(event) : "";
+					if (output) yield Buffer.from(output);
+					else if (this.terminal) this.interrupted = true; // Untranslatable terminal, not success.
+				}
 				if (this.terminal && !httpError) return; // never forward events after a terminal frame
 			}
 			// Keep withholding the buffer, but distinguish EOF between complete frames

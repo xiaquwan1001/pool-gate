@@ -8,6 +8,7 @@ import { KEYRING_PREFIX, keyringLookup, parseKeyringRef } from "./keyring.ts";
 import {
 	DEFAULT_UPSTREAM,
 	normalizeUpstreams,
+	rejectContentProbe,
 	validModalities,
 	type KeyEntry,
 } from "./upstreams.ts";
@@ -201,9 +202,7 @@ export function validateConfigObject(raw: unknown, source = configPath()): Recor
 			if (item.stream_buffer !== undefined && typeof item.stream_buffer !== "boolean") {
 				throw new Error(`config ${source}: upstreams[${idx}].stream_buffer 必须是布尔值`);
 			}
-			if (item.probe_before_content !== undefined && typeof item.probe_before_content !== "boolean") {
-				throw new Error(`config ${source}: upstreams[${idx}].probe_before_content 必须是布尔值`);
-			}
+			rejectContentProbe(item.probe_before_content, `config ${source}: upstreams[${idx}]`);
 			if (item.inputModalities !== undefined) {
 				if (!validModalities(item.inputModalities)) {
 					throw new Error(`config ${source}: upstreams[${idx}].inputModalities 必须是非空模态数组`);

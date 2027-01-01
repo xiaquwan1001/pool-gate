@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import {
 	applyInfo,
 	failureCooldownMs,
@@ -122,35 +123,19 @@ export interface ReloadResult {
 	refreshKeys: string[];
 }
 
-function stableHeaders(headers?: Record<string, string>): Record<string, string> | undefined {
-	if (!headers) return undefined;
-	const out: Record<string, string> = {};
-	for (const key of Object.keys(headers).sort()) out[key] = headers[key];
-	return out;
+// Compare normalized routes, not a second list of every field that can affect routing.
+// Only these explicit defaults are equivalent to omission after normalization.
+function routeSettings(u: UpstreamConfig) {
+	return {
+		...u,
+		session_header: u.session_header ?? DEFAULT_SESSION_HEADER,
+		concurrency_only_limit: u.concurrency_only_limit ?? false,
+		probe_before_content: u.probe_before_content ?? false,
+	};
 }
 
-function upstreamFingerprint(u: UpstreamConfig): string {
-	return JSON.stringify({
-		name: u.name,
-		url: u.url,
-		weight: u.weight ?? 1,
-		health_check: u.health_check ?? null,
-		protocol: u.protocol ?? "openai-chat",
-		models: u.models ?? [],
-		workspace_policy: u.workspace_policy ?? null,
-		key_info: u.key_info !== false,
-		local_budget: u.local_budget,
-		concurrency_only_limit: u.concurrency_only_limit || null,
-		retry_policy: u.retry_policy ?? "rotate",
-		key_binding: u.key_binding ?? "rotate",
-		session_header: u.key_binding === "session" ? u.session_header ?? DEFAULT_SESSION_HEADER : null,
-		stream_buffer: u.stream_buffer ?? null,
-		probe_before_content: u.probe_before_content ?? null,
-		inputModalities: u.inputModalities ?? null,
-		maxContextTokens: u.maxContextTokens ?? null,
-		maxConversationTurns: u.maxConversationTurns ?? null,
-		headers: stableHeaders(u.headers) ?? null,
-	});
+export function sameUpstream(a: UpstreamConfig, b: UpstreamConfig): boolean {
+	return isDeepStrictEqual(routeSettings(a), routeSettings(b));
 }
 
 function supportsModel(u: UpstreamConfig, model?: string): boolean {
@@ -429,7 +414,7 @@ export class Pool {
 		// 未变更上游复用旧对象：对象身份即配置代际，旧在途探测/请求可据此拒绝写入。
 		const nextUpstreams = normalizedUpstreams.map((u) => {
 			const prev = prevByName.get(u.name);
-			return prev && upstreamFingerprint(prev) === upstreamFingerprint(u) ? prev : u;
+			return prev && sameUpstream(prev, u) ? prev : u;
 		});
 		const nextNames = new Set(nextUpstreams.map((u) => u.name));
 		const addedUpstreams: string[] = [];
@@ -441,7 +426,7 @@ export class Pool {
 			if (!prev) {
 				addedUpstreams.push(u.name);
 				nextHealth.set(u.name, initialUpstreamHealth());
-			} else if (upstreamFingerprint(prev) !== upstreamFingerprint(u)) {
+			} else if (prev !== u) {
 				changedUpstreams.push(u.name);
 				nextHealth.set(u.name, initialUpstreamHealth());
 			} else {

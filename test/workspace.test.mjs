@@ -7,6 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { Pool, createGatewayServer } from "../src/api.ts";
 import { loadConfig, validateConfigObject } from "../src/config.ts";
+import { candidate } from "../src/generation.ts";
 import { normalizeUpstreams } from "../src/upstreams.ts";
 import { requestWorkspace, workspaceAllowed } from "../src/workspace.ts";
 
@@ -116,8 +117,8 @@ async function blocked(response) {
 	assert.doesNotMatch(error.message, /\/code|recording/);
 }
 
-test("blocked work never probes, binds, queues, takes slots or records paths, including transformed requests", async t => {
-	const f = await fixture(t, [{ ...restricted, key_binding: "session", probe_before_content: true }, { name: "other", models: ["different"] }], {
+test("blocked work never forwards, binds, queues, takes slots or records paths, including transformed requests", async t => {
+	const f = await fixture(t, [{ ...restricted, key_binding: "session" }, { name: "other", models: ["different"] }], {
 		transformRequest(body) { return JSON.parse(body).replace ? { model: "m", ...chat("/code/good") } : body; },
 	});
 	await blocked(await f.post(chat("/code/vendor/a"), headers));
@@ -194,13 +195,51 @@ test("queued requests recheck new workspace policy before acquiring a slot", asy
 	assert.deepEqual(f.hits, []);
 });
 
-test("reloading while probing cannot commit the binding or send content under the old policy", async t => {
-	const f = await fixture(t, [{ name: "recording", key_binding: "session", probe_before_content: true }], {
-		respond() { f.cfg.upstreams[0].workspace_policy = policy; f.reload(); },
-	});
+test("retired content probes are rejected before reload, binding or forwarding", async t => {
+	const f = await fixture(t, [{ ...restricted, key_binding: "session" }]);
+	const before = f.pool.cfg;
+	const target = f.cfg.upstreams[0];
+	for (const value of [true, "yes", null]) {
+		target.probe_before_content = value;
+		assert.throws(() => f.reload(), /upstreams\[0\]\.probe_before_content/);
+		assert.throws(() => normalizeUpstreams([target]), /probe_before_content/);
+		assert.equal(f.pool.cfg, before);
+	}
 	await blocked(await f.post(chat("/code/vendor"), headers));
-	assert.equal(f.hits.length, 1);
-	assert.doesNotMatch(JSON.stringify(f.hits), /\/code/);
+	assert.deepEqual(f.hits, []);
 	assert.equal(existsSync(f.bindings), false);
+	target.probe_before_content = false;
+	assert.deepEqual(f.reload().changedUpstreams, []);
+	assert.equal((await f.post(chat("/code/good"), headers)).status, 200);
+	assert.deepEqual(f.hits.map(hit => hit.body), [{ model: "m", ...chat("/code/good") }]);
+	assert.equal(f.pool.state.sessionBindings.size, 1);
+});
+
+test("equivalent normalized routes retain identity; real changes fence old attempts", async t => {
+	const f = await fixture(t, [{ ...restricted, key_binding: "session", headers: { a: "a", b: "b" } }]);
+	const [original] = f.pool.upstreams;
+	const target = f.cfg.upstreams[0];
+	Object.assign(target, { headers: { b: "b", a: "a" }, session_header: "X-Session-Affinity", concurrency_only_limit: false });
+	assert.deepEqual(f.reload().changedUpstreams, []);
+	assert.equal(f.pool.upstreams[0], original);
+	assert.doesNotThrow(() => f.pool.stageGeneration(candidate));
+	const prior = f.pool.cfg.upstreams[0].headers.b;
+	f.pool.cfg.upstreams[0].headers.b = "drift";
+	assert.throws(() => f.pool.stageGeneration(candidate), /incompatible_config/);
+	f.pool.cfg.upstreams[0].headers.b = prior;
+	target.headers.b = "changed";
+	assert.deepEqual(f.reload().changedUpstreams, [original.name]);
+	assert.notEqual(f.pool.upstreams[0], original);
+});
+
+test("a legacy custom route requesting a probe never receives content instead", async t => {
+	const f = await fixture(t, [restricted]);
+	const acquire = f.pool.acquireRoute.bind(f.pool);
+	f.pool.acquireRoute = (exclude, opts) => {
+		const route = acquire(exclude, { ...opts, preflight: undefined });
+		return { ...route, upstream: { ...route.upstream, probe_before_content: true } };
+	};
+	assert.equal((await f.post(chat("/code/good"))).status, 400);
+	assert.deepEqual(f.hits, []);
 	assert.equal(f.pool.keys.get("recording").inflight, 0);
 });

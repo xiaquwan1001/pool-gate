@@ -8,7 +8,6 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { Pool } from "../src/pool.ts";
-import { createResponsesToChatStream } from "../src/responses.ts";
 import { normalizeUpstreams } from "../src/upstreams.ts";
 import { createGatewayServer } from "../src/server.ts";
 import { MAX_BUFFER_BYTES } from "../src/response-stream.ts";
@@ -304,20 +303,43 @@ test("ordinary parameter and authentication errors keep their own policy; succes
 	g.check(4, 1);
 });
 
-test("standalone converter preserves explicit incomplete and suppresses sensitive failed events", async () => {
+test("Responses bridge and native forwarding agree on CR-only SSE frames, BOM and terminal boundary", async t => {
+	const frames = "\uFEFFevent: response.output_text.delta\rdata: {\rdata: \"delta\":\"一段\"}\r\r" +
+		"event: response.completed\rdata: {}\r\r";
+	const g = await fixture(t, res => {
+		start(res);
+		res.end(frames + event({ type: "response.output_text.delta", delta: "after-terminal" }));
+	}, { convert: true });
+	assert.equal((await g.call({ path: responses })).tail, frames);
+	const r = await g.call();
+	assert.equal(r.status, 200);
+	assert.match(r.tail, /一段/);
+	assert.doesNotMatch(r.tail, /after-terminal/);
+	assert.equal(r.tail.split("[DONE]").length, 2);
+	g.check(2);
+});
+
+test("a non-Responses end marker is not a successful Chat conversion", async t => {
+	const g = await fixture(t, res => { start(res); res.end(event({ done: true })); }, bridged);
+	terminal(await g.call(), "stream_interrupted");
+	g.check(1, 1);
+});
+
+test("Chat hooks see translated incomplete events but no sensitive error frames", async t => {
 	const tag = marker();
-	for (const risk of [true, false]) {
-		const stream = createResponsesToChatStream();
-		const chunks = [];
-		stream.on("data", (c) => chunks.push(c));
-		const ended = once(stream, "end");
-		stream.end(risk ? event({ response: { error: { code: "credential_risk", message: tag } } }, "response.failed") + done
+	const seen = [];
+	const g = await fixture(t, (res, n) => {
+		start(res);
+		res.end(n === 1 ? event({ response: { error: { code: "credential_risk", message: tag } } }, "response.failed") + done
 			: event({ response: { incomplete_details: { reason: "max_output_tokens" } } }, "response.incomplete"));
-		await ended;
-		const output = Buffer.concat(chunks).toString();
-		assert.ok(!output.includes(tag));
-		assert.ok(risk ? output.includes('"code":"credential_risk"') && !output.includes("[DONE]") : output.includes('"finish_reason":"length"'));
-	}
+	}, { convert: true, hook(stream) { stream.on("data", chunk => seen.push(chunk)); return stream; } });
+	terminal(await g.call(), "credential_risk");
+	assert.equal(seen.length, 0);
+	const result = await g.call();
+	assert.equal(result.status, 200);
+	assert.match(result.tail, /"finish_reason":"length"/);
+	assert.equal(Buffer.concat(seen).toString(), result.tail);
+	g.check(2);
 });
 
 test("late credential refusal outranks an earlier generic error, even on a cut event without a trailing blank line", async (t) => {

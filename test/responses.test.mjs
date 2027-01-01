@@ -7,9 +7,11 @@ import test from "node:test";
 
 import {
 	chatToResponsesRequest,
-	createResponsesToChatStream,
+	createChatEncoder,
 	responsesToChatResponse,
 } from "../src/responses.ts";
+import { Readable } from "node:stream";
+import { ResponseInspection } from "../src/response-stream.ts";
 import { classifyFailure } from "../src/core.ts";
 import { validateConfigObject } from "../src/config.ts";
 import { Pool } from "../src/pool.ts";
@@ -107,11 +109,14 @@ test("responsesToChatResponse maps text, reasoning, tool calls and usage", () =>
 	assert.equal(incomplete.choices[0].finish_reason, "length");
 });
 
+async function translate(chunks) {
+	const inspection = new ResponseInspection();
+	const encode = createChatEncoder({ model: "gpt-test", includeUsage: true });
+	const stream = inspection.read(Readable.from(chunks), true, () => {}, false, encode);
+	return { inspection, text: Buffer.concat(await Array.fromAsync(stream)).toString() };
+}
+
 test("responses SSE events translate into chat.completion.chunk stream", async () => {
-	const transformer = createResponsesToChatStream({ model: "gpt-test", includeUsage: true });
-	const chunks = [];
-	transformer.on("data", (c) => chunks.push(c.toString("utf8")));
-	const done = new Promise((resolve) => transformer.on("end", resolve));
 	const events = [
 		["response.created", { type: "response.created", response: { id: "resp_s", model: "gpt-test", created_at: 111 } }],
 		["response.reasoning_summary_text.delta", { type: "response.reasoning_summary_text.delta", delta: "why" }],
@@ -131,12 +136,8 @@ test("responses SSE events translate into chat.completion.chunk stream", async (
 			},
 		}],
 	];
-	for (const [ev, payload] of events) {
-		transformer.write(`event: ${ev}\ndata: ${JSON.stringify(payload)}\n\n`);
-	}
-	transformer.end();
-	await done;
-	const text = chunks.join("");
+	const { text } = await translate(events.map(([name, data]) =>
+		Buffer.from(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`)));
 	const dataLines = text.split("\n").filter((l) => l.startsWith("data: ")).map((l) => l.slice(6));
 	assert.equal(dataLines[dataLines.length - 1], "[DONE]");
 	const parsed = dataLines.slice(0, -1).map((l) => JSON.parse(l));
@@ -156,56 +157,26 @@ test("responses SSE events translate into chat.completion.chunk stream", async (
 });
 
 test("Responses SSE preserves multi-byte text across transport chunk boundaries", async () => {
-	const stream = createResponsesToChatStream();
-	const chunks = [];
-	stream.on("data", (chunk) => chunks.push(chunk));
-	const done = new Promise((resolve) => stream.once("end", resolve));
 	const data = Buffer.from('data: {"type":"response.output_text.delta","delta":"你好"}\n\ndata: [DONE]\n\n');
 	const split = data.indexOf("你") + 1;
-	stream.write(data.subarray(0, split));
-	stream.end(data.subarray(split));
-	await done;
-	assert.match(Buffer.concat(chunks).toString(), /你好/);
+	const { text } = await translate([data.subarray(0, split), data.subarray(split)]);
+	assert.match(text, /你好/);
+	assert.match(text, /\[DONE\]/);
 });
 
 test("Responses SSE EOF without a terminal event never invents a completed assistant turn", async () => {
-	const stream = createResponsesToChatStream();
-	const chunks = [];
-	stream.on("data", (chunk) => chunks.push(chunk));
-	const result = new Promise((resolve) => {
-		stream.once("error", resolve);
-		stream.once("end", () => resolve(null));
-	});
-	stream.end('data: {"type":"response.output_text.delta","delta":"partial"}\n\n');
-	assert.match((await result)?.message ?? "", /incomplete_responses_stream/);
-	assert.doesNotMatch(Buffer.concat(chunks).toString(), /"finish_reason":"stop"|\[DONE\]/);
+	const { text, inspection } = await translate([Buffer.from('data: {"type":"response.output_text.delta","delta":"partial"}\n\n')]);
+	assert.equal(inspection.missingTerminal, true);
+	assert.equal(inspection.interrupted, true);
+	assert.doesNotMatch(text, /"finish_reason":"stop"|\[DONE\]/);
 });
 
-test("createResponsesToChatStream emits an SSE error event for response.failed", async () => {
-	const transformer = createResponsesToChatStream({ model: "gpt-test" });
-	const chunks = [];
-	transformer.on("data", (c) => chunks.push(c.toString("utf8")));
-	const done = new Promise((resolve) => transformer.on("end", resolve));
-	transformer.write(
-		`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "r1", model: "gpt-test", created_at: 1 } })}\n\n`,
-	);
-	transformer.write(
-		`event: response.failed\ndata: ${JSON.stringify({
-			type: "response.failed",
-			response: {
-				id: "r1",
-				status: "failed",
-				error: { code: "content_policy_violation", message: "blocked by privacy policy" },
-			},
-		})}\n\n`,
-	);
-	transformer.end();
-	await done;
-	const text = chunks.join("");
-	assert.match(text, /"error"/);
-	assert.match(text, /content_policy_violation/);
-	assert.match(text, /\[DONE\]/);
-	assert.doesNotMatch(text, /"finish_reason":"stop"/, "failed response must not look like a normal completion");
+test("a failed event is settled by the gateway, not encoded as a successful Chat completion", async () => {
+	const { text, inspection } = await translate([Buffer.from(
+		'event: response.failed\ndata: {"response":{"error":{"code":"content_policy_violation"}}}\n\ndata: [DONE]\n\n',
+	)]);
+	assert.equal(inspection.issue.code, "content_refusal");
+	assert.equal(text, "");
 });
 
 test("findJsonBodyError detects Responses status:failed error payloads", () => {

@@ -7,10 +7,7 @@
  *   - 流式响应：Responses SSE 事件 → `chat.completion.chunk` SSE
  */
 
-import { Transform, type TransformCallback } from "node:stream";
-import { StringDecoder } from "node:string_decoder";
-import { responseIssue } from "./response-stream.ts";
-import { poolError } from "./upstream-error.ts";
+import type { ResponseEvent } from "./response-stream.ts";
 
 type AnyObj = Record<string, any>;
 
@@ -257,257 +254,91 @@ function sseChunk(payload: AnyObj): string {
 	return `data: ${JSON.stringify(payload)}\n\n`;
 }
 
-/**
- * Responses SSE → chat.completion.chunk SSE 转换流。
- * 处理文本、reasoning 摘要/正文、function_call 工具调用、usage 与结束事件。
- */
-export function createResponsesToChatStream(opts: {
-	model?: string;
-	includeUsage?: boolean;
-} = {}): Transform {
-	const decoder = new StringDecoder("utf8");
-	let buffer = "";
+/** One encoder per upstream attempt. Framing, errors and EOF belong to ResponseInspection. */
+export function createChatEncoder(opts: { model?: string; includeUsage?: boolean } = {}) {
 	let responseId = "";
 	let model = String(opts.model ?? "");
 	let created = Math.floor(Date.now() / 1000);
 	let started = false;
-	let finished = false;
 	let textSeen = false;
-	let nextToolIndex = 0;
-	const toolIndexByItem = new Map<string, number>();
-	const toolArgsLen = new Map<string, number>();
-
-	const emit = (stream: Transform, obj: AnyObj) => {
-		stream.push(sseChunk(obj));
+	const indices = new Map<string, number>();
+	const argsSeen = new Set<string>();
+	const toolIndex = (id: string): number => {
+		if (!indices.has(id)) indices.set(id, indices.size);
+		return indices.get(id)!;
 	};
-
-	const baseChunk = (delta: AnyObj, finishReason: string | null = null) => ({
+	const base = () => ({
 		id: responseId ? `chatcmpl-${responseId}` : "chatcmpl-responses",
-		object: "chat.completion.chunk",
-		created,
-		model,
-		choices: [{ index: 0, delta, finish_reason: finishReason }],
+		object: "chat.completion.chunk", created, model,
 	});
-
-	const ensureStart = (stream: Transform) => {
-		if (started) return;
+	const chunk = (delta: AnyObj, finish_reason: string | null = null) =>
+		sseChunk({ ...base(), choices: [{ index: 0, delta, finish_reason }] });
+	const start = () => {
+		if (started) return "";
 		started = true;
-		emit(stream, baseChunk({ role: "assistant", content: "" }));
+		return chunk({ role: "assistant", content: "" });
 	};
+	const done = "data: [DONE]\n\n";
 
-	const toolIndex = (itemId: string | undefined, fallbackName?: string): number => {
-		const key = String(itemId ?? fallbackName ?? "");
-		let idx = toolIndexByItem.get(key);
-		if (idx === undefined) {
-			idx = nextToolIndex++;
-			toolIndexByItem.set(key, idx);
-		}
-		return idx;
-	};
-
-	const finalize = (stream: Transform, response: AnyObj | undefined) => {
-		if (finished) return;
-		finished = true;
-		ensureStart(stream);
-		let hasToolCall = false;
-		const output = Array.isArray(response?.output) ? response.output : [];
-		for (const item of output) {
-			if (item?.type === "function_call") hasToolCall = true;
-		}
-		let finishReason = hasToolCall ? "tool_calls" : "stop";
-		if (response?.status === "incomplete") {
-			finishReason = response?.incomplete_details?.reason === "content_filter" ? "content_filter" : "length";
-		}
-		emit(stream, baseChunk({}, finishReason));
-		const usage = mapUsage(response?.usage);
-		if (usage && opts.includeUsage) {
-			emit(stream, {
-				id: responseId ? `chatcmpl-${responseId}` : "chatcmpl-responses",
-				object: "chat.completion.chunk",
-				created,
-				model,
-				choices: [],
-				usage,
-			});
-		}
-		stream.push("data: [DONE]\n\n");
-	};
-
-	const handleEvent = (stream: Transform, eventName: string, dataText: string) => {
-		let data: AnyObj;
-		try {
-			data = JSON.parse(dataText);
-		} catch {
-			return;
-		}
-		if (finished) return;
-		const type = String(data?.type ?? eventName ?? "");
-		const response = data?.response;
-		// Standalone converter users may not have the gateway's upstream inspector.
-		if (responseIssue(data, eventName)?.code === "credential_risk") {
-			emit(stream, poolError("credential_risk", started));
-			finished = true;
-			return;
-		}
-
+	return (event: ResponseEvent): string => {
+		if (event === "[DONE]") return start() + done;
+		const { type, data } = event;
+		const { response, item } = data;
 		if (type === "response.created" || type === "response.in_progress") {
-			if (response) {
-				responseId = String(response.id ?? responseId);
-				if (response.model) model = String(response.model);
-				if (response.created_at) created = Number(response.created_at);
-			}
-			ensureStart(stream);
-			return;
+			responseId = String(response?.id ?? responseId);
+			if (response?.model) model = String(response.model);
+			if (response?.created_at) created = Number(response.created_at);
+			return start();
 		}
-
-		if (type === "response.output_item.added") {
-			const item = data?.item;
-			if (item?.type === "function_call") {
-				ensureStart(stream);
-				const idx = toolIndex(item.id ?? item.call_id, item.name);
-				emit(stream, baseChunk({
-					tool_calls: [{
-						index: idx,
-						id: String(item.call_id ?? item.id ?? `call_${idx}`),
-						type: "function",
-						function: { name: String(item.name ?? ""), arguments: "" },
-					}],
-				}));
-			}
-			return;
+		if (type === "response.output_item.added" && item?.type === "function_call") {
+			const index = toolIndex(String(item.id ?? item.call_id ?? item.name ?? ""));
+			return start() + chunk({ tool_calls: [{
+				index, id: String(item.call_id ?? item.id ?? "call_" + index), type: "function",
+				function: { name: String(item.name ?? ""), arguments: "" },
+			}] });
 		}
-
 		if (type === "response.output_text.delta") {
-			ensureStart(stream);
-			const delta = String(data?.delta ?? "");
-			if (delta) {
-				textSeen = true;
-				emit(stream, baseChunk({ content: delta }));
-			}
-			return;
+			const content = String(data.delta ?? "");
+			if (content) textSeen = true;
+			return start() + (content ? chunk({ content }) : "");
 		}
-
 		if (type === "response.reasoning_summary_text.delta" || type === "response.reasoning_text.delta") {
-			ensureStart(stream);
-			const delta = String(data?.delta ?? "");
-			if (delta) {
-				emit(stream, baseChunk({ reasoning_content: delta }));
-			}
-			return;
+			const reasoning_content = String(data.delta ?? "");
+			return start() + (reasoning_content ? chunk({ reasoning_content }) : "");
 		}
-
 		if (type === "response.function_call_arguments.delta") {
-			ensureStart(stream);
-			const idx = toolIndex(data?.item_id);
-			const delta = String(data?.delta ?? "");
-			toolArgsLen.set(String(data?.item_id ?? ""), (toolArgsLen.get(String(data?.item_id ?? "")) ?? 0) + delta.length);
-			if (delta) {
-				emit(stream, baseChunk({
-					tool_calls: [{ index: idx, function: { arguments: delta } }],
-				}));
-			}
-			return;
+			const id = String(data.item_id ?? "");
+			const index = toolIndex(id);
+			const delta = String(data.delta ?? "");
+			if (delta) argsSeen.add(id);
+			return start() + (delta ? chunk({ tool_calls: [{ index, function: { arguments: delta } }] }) : "");
 		}
-
 		if (type === "response.output_item.done") {
-			const item = data?.item;
-			if (item?.type === "function_call") {
-				const key = String(item.id ?? item.call_id ?? "");
-				if ((toolArgsLen.get(key) ?? 0) === 0 && typeof item.arguments === "string" && item.arguments) {
-					ensureStart(stream);
-					const idx = toolIndex(item.id ?? item.call_id, item.name);
-					emit(stream, baseChunk({
-						tool_calls: [{ index: idx, function: { arguments: item.arguments } }],
-					}));
-				}
-			} else if (item?.type === "message" && !textSeen) {
-				const content = Array.isArray(item.content) ? item.content : [];
-				let text = "";
-				for (const p of content) {
-					if (p?.type === "output_text") text += String(p.text ?? "");
-				}
-				if (text) {
-					ensureStart(stream);
-					textSeen = true;
-					emit(stream, baseChunk({ content: text }));
-				}
+			// Some endpoints only send the final item. Don't repeat previously streamed deltas.
+			if (item?.type === "function_call" && typeof item.arguments === "string" && item.arguments) {
+				const id = String(item.id ?? item.call_id ?? "");
+				if (argsSeen.has(id)) return "";
+				const index = toolIndex(String(item.id ?? item.call_id ?? item.name ?? ""));
+				return start() + chunk({ tool_calls: [{ index, function: { arguments: item.arguments } }] });
 			}
-			return;
+			if (item?.type === "message" && !textSeen && Array.isArray(item.content)) {
+				const content = item.content.map((p: AnyObj) => p?.type === "output_text" ? p.text ?? "" : "").join("");
+				if (!content) return "";
+				textSeen = true;
+				return start() + chunk({ content });
+			}
 		}
-
 		if (type === "response.completed" || type === "response.incomplete") {
-			if (response) {
-				responseId = String(response.id ?? responseId);
-				if (response.model) model = String(response.model);
+			responseId = String(response?.id ?? responseId);
+			if (response?.model) model = String(response.model);
+			const tools = Array.isArray(response?.output) && response.output.some((v: AnyObj) => v?.type === "function_call");
+			let finish = tools ? "tool_calls" : "stop";
+			if (type === "response.incomplete" || response?.status === "incomplete") {
+				finish = response?.incomplete_details?.reason === "content_filter" ? "content_filter" : "length";
 			}
-			// The event itself is authoritative even if response.status was omitted.
-			finalize(stream, type === "response.incomplete" ? { ...response, status: "incomplete" } : response);
-			return;
+			const usage = opts.includeUsage && mapUsage(response?.usage);
+			return start() + chunk({}, finish) + (usage ? sseChunk({ ...base(), choices: [], usage }) : "") + done;
 		}
-
-		if (type === "response.failed") {
-			const err = response?.error ?? data?.error ?? {
-				message: "upstream response failed",
-				type: "upstream_error",
-			};
-			ensureStart(stream);
-			emit(stream, { error: err });
-			finished = true;
-			stream.push("data: [DONE]\n\n");
-			return;
-		}
-
-		if (type === "error" || data?.error) {
-			ensureStart(stream);
-			emit(stream, {
-				error: data?.error ?? { code: data?.code, message: data?.message ?? "upstream responses error", type: "upstream_error" },
-			});
-			finished = true;
-			stream.push("data: [DONE]\n\n");
-		}
+		return "";
 	};
-
-	const dispatchBlock = (stream: Transform, block: string) => {
-		let eventName = "";
-		const dataLines: string[] = [];
-		for (const line of block.split(/\r?\n/)) {
-			if (!line || line.startsWith(":")) continue;
-			if (line.startsWith("event:")) eventName = line.slice(6).trim();
-			else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
-		}
-		if (!dataLines.length) return;
-		const payload = dataLines.join("\n");
-		if (payload === "[DONE]") {
-			if (!finished) {
-				finished = true;
-				ensureStart(stream);
-				stream.push("data: [DONE]\n\n");
-			}
-			return;
-		}
-		handleEvent(stream, eventName, payload);
-	};
-
-	return new Transform({
-		transform(chunk: Buffer | string, _enc: BufferEncoding, cb: TransformCallback) {
-			buffer += Buffer.isBuffer(chunk) ? decoder.write(chunk) : chunk;
-			let sepIndex: number;
-			while ((sepIndex = buffer.search(/\r?\n\r?\n/)) >= 0) {
-				const match = /\r?\n\r?\n/.exec(buffer.slice(sepIndex));
-				const sepLen = match ? match[0].length : 2;
-				const block = buffer.slice(0, sepIndex);
-				buffer = buffer.slice(sepIndex + sepLen);
-				if (block) dispatchBlock(this, block);
-			}
-			cb();
-		},
-		flush(cb: TransformCallback) {
-			const rest = (buffer + decoder.end()).trim();
-			buffer = "";
-			if (rest) dispatchBlock(this, rest);
-			// 只有明确的终止事件才能结束一次 Responses 调用，EOF 本身不代表完成。
-			if (!finished) return cb(new Error("incomplete_responses_stream"));
-			cb();
-		},
-	});
 }
