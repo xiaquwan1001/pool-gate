@@ -17,6 +17,7 @@ import {
 	loadConfig,
 	readJson,
 	sessionKeysPath,
+	sessionUsagePath,
 	signalPath,
 	writeJsonAtomic,
 } from "./config.ts";
@@ -29,8 +30,12 @@ import {
 	type ProbeResult,
 } from "./upstream.ts";
 import {
+	allowsNewSession,
+	geminiLanes,
 	defaultUpstreamName,
 	initialUpstreamHealth,
+	isPirten,
+	sessionLimitsFor,
 	isUpstreamAvailable,
 	markUpstreamFailure,
 	markUpstreamSuccess,
@@ -54,6 +59,7 @@ export interface Route {
 	bound?: boolean;
 	/** 新建会话的待提交绑定：仅在该请求成功后落盘。 */
 	pendingSession?: string;
+	sessionCalls?: number;
 }
 
 export type PinnedBlock =
@@ -69,6 +75,10 @@ export interface RouteOptions {
 	pinned?: Route;
 	/** 同步报告原路由不可用的原因；仅临时冷却可以补等。 */
 	onPinnedBlocked?: (block: PinnedBlock) => void;
+	/** 本次路由命中网关本地会话轮次/调用上限。 */
+	onSessionLimit?: (upstream: UpstreamConfig) => void;
+	/** Lower bound from a trusted local client resuming an older session. */
+	priorTurns?: number;
 	/** 仅 HTTP 调用方选择排队。唤醒只表示重新选路，尚未占槽或建立会话绑定。 */
 	queue?: { signal: AbortSignal; wait: (ready: Promise<boolean>) => void };
 }
@@ -77,6 +87,14 @@ interface SessionBinding {
 	upstream: string;
 	session: string;
 	key: string;
+	at: number;
+}
+
+interface SessionUsage {
+	upstream: string;
+	session: string;
+	calls: number;
+	turns: number;
 	at: number;
 }
 
@@ -161,6 +179,9 @@ class PoolState {
 	activeKeys = new Map<KeyState, string>();
 	waiters = new Map<string, Set<() => void>>();
 	sessionBindings = new Map<string, SessionBinding>();
+	sessionUsage?: Map<string, SessionUsage>;
+	// 繁忙时续聊优先：这些等待者同时保留在 waiters 中用于计数和兼容旧代。
+	priorityWaiters?: Map<string, Set<() => void>>;
 	// 可跨代共享。每个在途尝试一个对象，同一会话并行请求可独立释放。
 	activeSessions?: Map<KeyState, Set<{ session: string }>>;
 	rrCounter = 0;
@@ -222,6 +243,8 @@ export class Pool {
 				probing: undefined,
 				refreshPromise: null,
 				sessionBindings: new Map(),
+				sessionUsage: undefined,
+				priorityWaiters: new Map(),
 				activeSessions: undefined,
 				cache: {},
 			}),
@@ -270,6 +293,72 @@ export class Pool {
 		if (this.state.sessionBindings.has(key)) return;
 		this.state.sessionBindings.set(key, { upstream: upstream.name, session, key: keyName, at: this.now() });
 		this.saveSessionBindings();
+	}
+
+	private loadSessionUsage(): Map<string, SessionUsage> {
+		const out = new Map<string, SessionUsage>();
+		const data: any = readJson(sessionUsagePath(), { version: 1, usage: [] });
+		if (!data || data.version !== 1 || !Array.isArray(data.usage)) return out;
+		for (const row of data.usage.slice(-5000) as any[]) {
+			if (!row || typeof row.upstream !== "string" || typeof row.session !== "string" ||
+				!row.upstream || !row.session) continue;
+			const calls = Number.isSafeInteger(row.calls) && row.calls >= 0 ? row.calls : 0;
+			const turns = Number.isSafeInteger(row.turns) && row.turns >= 0 ? row.turns : 0;
+			if (!calls && !turns) continue;
+			out.set(this.sessionKey(row.upstream, row.session), {
+				upstream: row.upstream, session: row.session, calls, turns,
+				at: Number.isFinite(row.at) ? row.at : 0,
+			});
+		}
+		return out;
+	}
+
+	private ensureSessionUsage(): Map<string, SessionUsage> {
+		return (this.state.sessionUsage ??= this.loadSessionUsage());
+	}
+
+	private saveSessionUsage(): void {
+		const map = this.ensureSessionUsage();
+		while (map.size > 5000) map.delete(map.keys().next().value!);
+		const usage = [...map.values()];
+		try { writeJsonAtomic(sessionUsagePath(), { version: 1, usage }, 0o600); }
+		catch (e: any) { console.error(`[pool-gate] write session usage failed: ${e?.message || e}`); }
+	}
+
+	private sessionLimitReason(upstream: UpstreamConfig, session: string, prior: number): "turns" | "calls" | null {
+		const limits = sessionLimitsFor(upstream);
+		if (!limits) return null;
+		const usage = this.ensureSessionUsage().get(this.sessionKey(upstream.name, session));
+		if (Math.max(prior, usage?.calls ?? 0) >= limits.maxCalls) return "calls";
+		let turns = Math.max(prior, usage?.turns ?? 0);
+		// A parallel request may already own the last remaining turn.
+		for (const [key, attempts] of this.state.activeSessions ?? []) {
+			if (this.state.activeKeys.get(key) !== upstream.name) continue;
+			for (const attempt of attempts) if (attempt.session === session) turns++;
+		}
+		if (turns >= limits.maxTurns) return "turns";
+		return null;
+	}
+
+	private recordSessionUsage(upstream: UpstreamConfig, session: string, field: "calls" | "turns", prior = 0): number | undefined {
+		if (!sessionLimitsFor(upstream)) return;
+		const map = this.ensureSessionUsage();
+		const key = this.sessionKey(upstream.name, session);
+		const usage = map.get(key) ?? { upstream: upstream.name, session, calls: 0, turns: 0, at: 0 };
+		usage.turns = Math.max(prior, usage.turns);
+		usage.calls = Math.max(prior, usage.calls);
+		usage[field] += 1;
+		usage.at = this.now();
+		map.delete(key);
+		map.set(key, usage);
+		this.saveSessionUsage();
+		return usage.calls;
+	}
+
+	completeSessionTurn(route: Route, headers: HeaderBag): void {
+		const session = sessionIdFor(route.upstream, headers);
+		if (!session) return;
+		this.recordSessionUsage(route.upstream, session, "turns");
 	}
 
 	/** 首个请求成功后才提交会话绑定；失败不占用会话绑定。 */
@@ -335,16 +424,24 @@ export class Pool {
 		return counts;
 	}
 
+	private acceptsNew(upstream: UpstreamConfig, key: KeyState): boolean {
+		if (upstream.protocol !== "gemini") return allowsNewSession(upstream);
+		const score = this.cfg.keys.find(item => item.name === key.name)?.pirten_gemini;
+		return key.maxParallel !== 0 && allowsNewSession(upstream, score);
+	}
+
 	private availableSessionKey(
 		upstream: UpstreamConfig,
 		nowMs: number,
 		exclude: Set<string>,
 	): KeyState | null {
 		const candidates: KeyState[] = [];
+		const verified = new Set<string>();
 		for (const k of this.keys.values()) {
 			if (this.state.keyGroup.get(k.name) !== upstream.name) continue;
 			if (exclude.has(k.name)) continue;
-			if (this.policy.blockReason(k, nowMs) !== null) continue;
+			if (this.policy.blockReason(k, nowMs) !== null || !this.acceptsNew(upstream, k)) continue;
+			if (upstream.protocol === "gemini" && this.cfg.keys.find(item => item.name === k.name)?.pirten_gemini?.gpt_tier) verified.add(k.name);
 			candidates.push(k);
 		}
 		if (!candidates.length) return null;
@@ -355,6 +452,7 @@ export class Pool {
 			return (load.get(k.name) ?? 0) / cap;
 		};
 		candidates.sort((a, b) => {
+			if (verified.has(a.name) !== verified.has(b.name)) return verified.has(a.name) ? -1 : 1;
 			const ra = ratio(a);
 			const rb = ratio(b);
 			if (ra !== rb) return ra - rb;
@@ -391,6 +489,24 @@ export class Pool {
 		const eligible = supporting.filter(u => workspaceAllowed(u.workspace_policy, workspace));
 		const bound = this.existingSessionBinding(model, headers, wire);
 		if (!eligible.length || (bound && !eligible.includes(bound.upstream))) return WORKSPACE_ERROR;
+		if (bound && this.keys.get(bound.binding.key)?.maxParallel === 0) {
+			return { status: 403, code: "gemini_circuit_open", message: "Gemini is suspended. Check the account verdicts before resuming." };
+		}
+		if (!bound && !eligible.some(u => allowsNewSession(u) && (u.protocol !== "gemini" ||
+			[...this.keys.values()].some(k => this.state.keyGroup.get(k.name) === u.name && !k.disabled && this.acceptsNew(u, k))))) {
+			const gemini = eligible.every(u => isPirten(u.url) && u.protocol === "gemini");
+			if (gemini && eligible.every(u => [...this.keys.values()].every(k =>
+				this.state.keyGroup.get(k.name) !== u.name || k.disabled || k.maxParallel === 0))) {
+				return { status: 403, code: "gemini_circuit_open", message: "No active Gemini slots. Check the account verdicts." };
+			}
+			return {
+				status: 403,
+				code: gemini ? "gemini_new_session_requires_tier" : "new_session_not_allowed",
+				message: gemini
+					? "Gemini new sessions require a verified GPT S/A account tier; continue an existing bound session or confirm eligibility in gateway config."
+					: "This upstream does not allow new sessions; continue an existing bound session.",
+			};
+		}
 		if (bound) {
 			const k = this.keys.get(bound.binding.key);
 			if (k?.disabled && k.lastError === "account_inactive" && this.state.keyGroup.get(k.name) === bound.upstream.name) {
@@ -418,7 +534,7 @@ export class Pool {
 		const wasDisabled = new Set((this.cfg.disabledKeys ?? []).map((item) => item.name));
 		const prevUpstreams = this.upstreams;
 		const prevHealth = this.upstreamHealth;
-		const normalizedUpstreams = normalizeUpstreams(nextCfg.upstreams, nextCfg.upstream);
+		const normalizedUpstreams = normalizeUpstreams(nextCfg.upstreams, nextCfg.upstream, nextCfg.keys);
 		const prevByName = new Map(prevUpstreams.map((u) => [u.name, u]));
 		// 未变更上游复用旧对象：对象身份即配置代际，旧在途探测/请求可据此拒绝写入。
 		const nextUpstreams = normalizedUpstreams.map((u) => {
@@ -472,7 +588,9 @@ export class Pool {
 			const group = groupFor(item);
 			const prev = oldKeys.get(item.name);
 			const prevGroup = oldGroups.get(item.name);
-			const declared = item.max_parallel ?? null;
+			const endpoint = this.upstreamByName(group);
+			const gemini = endpoint.protocol === "gemini" && (isPirten(endpoint.url) || item.pirten_gemini !== undefined);
+			const declared = gemini ? Math.min(item.max_parallel ?? 2, geminiLanes(item.pirten_gemini)) : item.max_parallel ?? null;
 			if (!prev) {
 				newKeys.set(item.name, makeKeyState(item.name, item.value, false, declared));
 				newGroups.set(item.name, group);
@@ -655,16 +773,23 @@ export class Pool {
 		return !!upstream.concurrency_only_limit && this.groupInflight(upstream.name) >= upstream.concurrency_only_limit;
 	}
 
-	private waitForSlot(upstream: UpstreamConfig, model: string | undefined, wire: RequestWire, signal: AbortSignal): Promise<boolean> {
+	private waitForSlot(upstream: UpstreamConfig, model: string | undefined, wire: RequestWire, signal: AbortSignal, priority = false): Promise<boolean> {
 		const group = upstream.name;
 		const queue = this.state.waiters.get(group) ?? new Set<() => void>();
 		// 每个等待者持有请求体，不能无限累积。
 		if (this.state.stopped || signal.aborted || queue.size >= MAX_QUEUED_PER_GROUP) return Promise.resolve(false);
 		this.state.waiters.set(group, queue);
+		const prioritySet = priority ? (this.state.priorityWaiters ??= new Map()) : undefined;
+		const priorityQueue = prioritySet ? (prioritySet.get(group) ?? new Set<() => void>()) : undefined;
+		if (prioritySet && priorityQueue) prioritySet.set(group, priorityQueue);
 		return new Promise(resolve => {
 			const wake = () => {
 				queue.delete(wake);
 				if (!queue.size) this.state.waiters.delete(group);
+				if (priorityQueue) {
+					priorityQueue.delete(wake);
+					if (!priorityQueue.size) prioritySet?.delete(group);
+				}
 				signal.removeEventListener("abort", wake);
 				// 排队期间可以调并发数，但不能因端点或会话路由被移除而转发到其他组。
 				const current = this.upstreams.find(u => u.name === group);
@@ -673,17 +798,28 @@ export class Pool {
 					supportsModel(current, model, wire));
 			};
 			queue.add(wake);
+			priorityQueue?.add(wake);
 			signal.addEventListener("abort", wake, { once: true });
 		});
 	}
 
-	private wakeNext(group: string, remaining = this.state.waiters.get(group)?.size ?? 0): void {
+	private wakeNext(group: string): void {
 		const queue = this.state.waiters.get(group);
 		if (!queue?.size || this.state.stopped || this.atCapacity(this.upstreamByName(group))) return;
-		// 最后一把 key 耗尽时也要让等待者重选并得到本地拒绝，否则再无释放事件。
-		// 每次释放最多检查原队列一轮，避免仍受单 key 并发限制的会话反复入队空转。
-		queue.values().next().value!();
-		if (queue.size && remaining > 1) queueMicrotask(() => this.wakeNext(group, remaining - 1));
+		// Snapshot one pass: a continuation requeued on a busy key must not
+		// repeatedly jump ahead of a request that could use a different key.
+		const priority = this.state.priorityWaiters?.get(group);
+		const pending = new Set([...(priority ?? []), ...queue]).values();
+		const next = () => {
+			if (this.state.stopped || this.atCapacity(this.upstreamByName(group))) return;
+			for (const wake of pending) {
+				if (!queue.has(wake)) continue;
+				wake();
+				if (queue.size) queueMicrotask(next);
+				break;
+			}
+		};
+		next();
 	}
 
 	private takeKey(k: KeyState, now: number, upstream: UpstreamConfig): KeyState {
@@ -750,19 +886,31 @@ export class Pool {
 		// not fall through to a different candidate on rejection or reload.
 		const wire = opts.wire ?? "openai";
 		const model = typeof opts.model === "string" && opts.model ? opts.model : undefined;
+		const existing = this.existingSessionBinding(model, opts.headers, wire);
+		const continuation = existing?.upstream.protocol === "gemini" &&
+			(isPirten(existing.upstream.url) || existing.upstream.new_session_allowed !== undefined);
+		const prior = Number.isSafeInteger(opts.priorTurns) && opts.priorTurns! > 0 ? opts.priorTurns! : 0;
 		const reserve = (key: KeyState, upstream: UpstreamConfig) => {
 			if (opts.preflight && !opts.preflight(upstream)) return null;
 			if (this.cfg !== cfg || !this.upstreams.includes(upstream) || this.keys.get(key.name) !== key) return null;
+			const session = sessionIdFor(upstream, opts.headers);
+			if (!existing && !this.acceptsNew(upstream, key)) return null;
+			if (session && this.sessionLimitReason(upstream, session, prior)) {
+				opts.onSessionLimit?.(upstream);
+				return null;
+			}
 			if (this.atCapacity(upstream)) {
-				if (opts.queue) opts.queue.wait(this.waitForSlot(upstream, model, wire, opts.queue.signal));
+				if (opts.queue) opts.queue.wait(this.waitForSlot(upstream, model, wire, opts.queue.signal, continuation));
 				else if (opts.pinned) opts.onPinnedBlocked?.({ reason: "parallel" });
 				return null;
 			}
-			return { key: this.takeKey(key, now, upstream), upstream };
+			const taken = this.takeKey(key, now, upstream);
+			const sessionCalls = session ? this.recordSessionUsage(upstream, session, "calls", prior) : undefined;
+			return { key: taken, upstream, ...(sessionCalls === undefined ? {} : { sessionCalls }) };
 		};
 		const waitKeyCapacity = (upstream: UpstreamConfig) => {
 			if (!opts.queue) return false;
-			opts.queue.wait(this.waitForSlot(upstream, model, wire, opts.queue.signal));
+			opts.queue.wait(this.waitForSlot(upstream, model, wire, opts.queue.signal, continuation));
 			return true;
 		};
 		let capacityUpstream: UpstreamConfig | undefined;
@@ -775,7 +923,7 @@ export class Pool {
 			let parallel = false;
 			for (const k of this.keys.values()) {
 				if (this.state.keyGroup.get(k.name) !== upstream.name) continue;
-				if (exclude.has(k.name)) continue;
+				if (exclude.has(k.name) || !this.acceptsNew(upstream, k)) continue;
 				const reason = this.policy.blockReason(k, now);
 				if (reason === null) return;
 				if (reason === "parallel") parallel = true;
@@ -804,7 +952,6 @@ export class Pool {
 			return route;
 		}
 		// 已有会话绑定：严格沿用原上游和原 key；不可用就失败，绝不换号重放。
-		const existing = this.existingSessionBinding(model, opts.headers, wire);
 		if (existing) {
 			if (!workspaceAllowed(existing.upstream.workspace_policy, opts.workspace)) return null;
 			const key = this.keys.get(existing.binding.key);
@@ -839,7 +986,7 @@ export class Pool {
 		const healthy: UpstreamConfig[] = [];
 		const degraded: UpstreamConfig[] = [];
 		for (const u of this.upstreams) {
-			if (!supportsModel(u, model, wire) || !workspaceAllowed(u.workspace_policy, opts.workspace)) continue;
+			if (!allowsNewSession(u) || !supportsModel(u, model, wire) || !workspaceAllowed(u.workspace_policy, opts.workspace)) continue;
 			if (isUpstreamAvailable(this.upstreamHealth.get(u.name), now)) healthy.push(u);
 			else degraded.push(u);
 		}

@@ -14,7 +14,7 @@ import type { HeaderBag, PinnedBlock, Route, RouteOptions } from "./pool.ts";
 import { chatToResponsesRequest, createChatEncoder, responsesToChatResponse } from "./responses.ts";
 import { chatToGeminiRequest, createGeminiChatEncoder, geminiToChatResponse } from "./gemini.ts";
 import { upstreamParts, type UpstreamParts } from "./upstream.ts";
-import { isPirten, rejectContentProbe, supportsWire, type RequestWire, type UpstreamConfig } from "./upstreams.ts";
+import { contextLimitFor, isMeterHeader, isPirten, rejectContentProbe, supportsWire, type RequestWire, type UpstreamConfig } from "./upstreams.ts";
 import type { PoolConfig } from "./core.ts";
 import { guardRequest, inspectRequestPayload, isProtectedUpstream, safeGuardError, type GuardErrorCode, type RequestGuardOptions } from "./request-guard.ts";
 import { createAudit, noteAttempt, noteInput, noteTerminal, type AuditRecord } from "./audit.ts";
@@ -53,6 +53,7 @@ export interface GatewayPool {
 	acquireRoute(exclude?: Set<string>, opts?: RouteOptions): Route | null;
 	routeError?(model?: string, headers?: HeaderBag, workspace?: string | null, wire?: RequestWire): { status: number; code: string; message: string } | null;
 	commitSessionBinding?(route: Route): void;
+	completeSessionTurn?(route: Route, headers: HeaderBag): void;
 	trackSessionAttempt?(route: Route, headers: HeaderBag): (() => void) | undefined;
 	releaseKey(k: KeyState, success?: boolean): void;
 	noteFailure(
@@ -142,11 +143,16 @@ function sendJson(
 	}
 }
 
+// Local accounting hints from Pi, never part of the provider payload.
+function meterValue(raw: string | string[] | undefined): number | undefined {
+	if (typeof raw === "string" && /^\d{1,15}$/.test(raw)) return Number(raw);
+}
+
 function copyHeaders(src: http.IncomingHttpHeaders, skipContentLength: boolean): Record<string, string> {
 	const out: Record<string, string> = {};
 	for (const [k, v] of Object.entries(src)) {
 		const lk = k.toLowerCase();
-		if (HOP_HEADERS.has(lk) || lk === "server" || lk === "date") continue;
+		if (isMeterHeader(lk) || HOP_HEADERS.has(lk) || lk === "server" || lk === "date") continue;
 		if (skipContentLength && lk === "content-length") continue;
 		if (v == null) continue;
 		out[k] = Array.isArray(v) ? v.join(", ") : v;
@@ -398,13 +404,19 @@ async function proxy(
 	const baseHeaders: Record<string, string> = {};
 	for (const [k, v] of Object.entries(req.headers)) {
 		const lk = k.toLowerCase();
-		if (HOP_HEADERS.has(lk) || lk === "authorization" || lk === WORKSPACE_HEADER) continue;
+		if (isMeterHeader(lk) || HOP_HEADERS.has(lk) || lk === "authorization" || lk === WORKSPACE_HEADER) continue;
 		if (v == null) continue;
 		baseHeaders[k] = Array.isArray(v) ? v.join(", ") : v;
 	}
 
+	// Older Pi installations have no meter headers. Count one Chat/Gemini reply
+	// per assistant/model message, never parallel function calls or tool results.
+	const priorTurns = meterValue(req.headers["x-pool-prior-turns"]);
+	const contextTokens = meterValue(req.headers["x-pool-context-tokens"]);
 	const requestJson = parseRequest(body);
 	const original = body === originalBody ? requestJson : parseRequest(originalBody);
+	const history = gemini ? original?.contents : path === "/v1/chat/completions" ? original?.messages : undefined;
+	const priorReplies = priorTurns ?? (Array.isArray(history) ? history.filter(m => m?.role === (gemini ? "model" : "assistant")).length : 0);
 	const clientStreaming = gemini ? gemini[2] === "streamGenerateContent" : requestJson?.stream === true;
 	const requestModel = gemini ? gemini[1] : typeof requestJson?.model === "string" ? requestJson.model : undefined;
 	if (gemini && [original, requestJson].some(p => !Array.isArray(p?.contents) ||
@@ -470,7 +482,7 @@ async function proxy(
 			if (routeError.code === WORKSPACE_ERROR.code) denyWorkspace();
 			else sendJson(res, routeError.status, {
 				error: { message: routeError.message, type: "invalid_request", code: routeError.code },
-			});
+			}, routeError.code.startsWith("gemini_") ? { "x-pool-error": routeError.code } : {});
 			return;
 		}
 		let prepared: UpstreamConfig | undefined;
@@ -489,6 +501,8 @@ async function proxy(
 					if (!requestModel) return reject("invalid_request");
 					sendBody = Buffer.from(JSON.stringify(chatToGeminiRequest(requestJson ?? {}, requestModel)));
 				}
+				const contextLimit = contextLimitFor(target);
+				if (contextTokens !== undefined && contextLimit && contextTokens > contextLimit) return reject("context_limit");
 				if (protectedRoute) {
 					const outbound = parseRequest(sendBody);
 					if (!original || !requestJson || !outbound) return reject("invalid_request");
@@ -496,19 +510,27 @@ async function proxy(
 						.map(k => k.value).filter(value => value?.length >= 8) : [];
 					const problem = guardRequest(original, requestJson, outbound, target, options, !!active.credentialGuard, known);
 					if (problem) return reject(problem);
+					if (priorTurns !== undefined && target.maxConversationTurns && priorTurns >= target.maxConversationTurns) return reject("conversation_limit");
 				}
 			} catch { return reject("invalid_request"); }
 			prepared = target;
 			return true;
 		};
 		let blocked: PinnedBlock | undefined;
+		let sessionLimited = false;
 		let queued: Promise<boolean> | undefined;
 		const route = pool.acquireRoute(excluded, {
-			model: requestModel, wire, headers: req.headers, workspace, pinned, preflight,
+			model: requestModel, wire, headers: req.headers, workspace, pinned, preflight, priorTurns: priorReplies,
 			onPinnedBlocked: block => { blocked = block; },
+			onSessionLimit: () => { sessionLimited = true; },
 			queue: { signal: cancellation.signal, wait: ready => { queued = ready; } },
 		});
 		if (res.headersSent) return;
+		if (!route && sessionLimited) {
+			noteTerminal(res, "conversation_limit");
+			sendJson(res, 400, poolError("conversation_limit"), { "x-pool-error": "conversation_limit" });
+			return;
+		}
 		if (!route && queued) {
 			// 等槽位不计尝试、不占退避预算；唤醒并非预留，每次都重新选路和预检。
 			if (await queued) continue;
@@ -535,6 +557,7 @@ async function proxy(
 			return;
 		}
 		const { key: k, upstream } = route;
+		if (route.sessionCalls !== undefined) res.setHeader("x-pool-session-calls", route.sessionCalls);
 		const requestBackoff = !!upstream.concurrency_only_limit;
 		const markFailure = (reason: string) => {
 			if (!requestBackoff) pool.markUpstreamFailure(upstream, reason);
@@ -693,6 +716,7 @@ async function proxy(
 			}
 			if (status < 500) pool.markUpstreamSuccess(upstream);
 			if (!httpError) {
+				pool.completeSessionTurn?.(route, req.headers);
 				pool.commitSessionBinding?.(route);
 				release(true);
 				if (sse) res.end();
@@ -705,6 +729,21 @@ async function proxy(
 			const kind = requestBackoff && classified === "rpm" ? "concurrency" : classified;
 			const retryAfter = upRes.headers["retry-after"];
 			observe("http", status, kind, issue?.error, false, upstream.name);
+			if (status === 403 && upstream.protocol === "gemini" && route.pendingSession &&
+				/gemini_new_session_requires_tier|GPT\s*(?:S\s*\/\s*A|S\s*或\s*A)\s*(?:档|tier)/i.test(text)) {
+				// A tier downgrade must not disable a key that can still continue sessions.
+				release(false);
+				sendUpstreamError(res, status, upRes.headers, errBody, { "x-pool-error": "gemini_new_session_requires_tier" });
+				return;
+			}
+			if (status === 429 && classified === "rpm" && route.pendingSession && upstream.protocol === "gemini" &&
+				(isPirten(upstream.url) || upstream.new_session_allowed !== undefined)) {
+				// 上游繁忙时新开的 Gemini 会话直接交还 429，让客户端稍后重试，不占用续聊配额。
+				release(false);
+				sendUpstreamError(res, status, upRes.headers, errBody,
+					{ "x-pool-error": "gemini_new_session_busy", ...(!retryAfter ? { "Retry-After": "5" } : {}) });
+				return;
+			}
 			if (isRequestScopedFailure(kind)) {
 				release(false);
 				if (kind === "credential_risk") sendTerminalError(res, "credential_risk", native, false);

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { configPath } from "./paths.ts";
+import { configPath, stateDir } from "./paths.ts";
 import { normalizeWorkspacePolicy, WORKSPACE_HEADER } from "./workspace.ts";
 
 import type { PoolConfig } from "./core.ts";
@@ -10,11 +10,15 @@ import {
 	normalizeUpstreams,
 	rejectContentProbe,
 	validModalities,
+	validateGeminiScore,
 	type KeyEntry,
 } from "./upstreams.ts";
 
 export * from "./paths.ts";
 export { DEFAULT_UPSTREAM };
+export function sessionUsagePath(): string {
+	return process.env.POOL_SIGNAL_SESSION_USAGE || path.join(stateDir(), "session-usage.json");
+}
 export const CONFIG_VERSION = 1;
 export const DEFAULT_LISTEN = "127.0.0.1:4000";
 export const DEFAULT_MODELS = [
@@ -52,7 +56,7 @@ const TOP_LEVEL_FIELDS = new Set([
 	"credentialGuard",
 	"audit",
 ]);
-const KEY_FIELDS = new Set(["name", "value", "upstream", "group", "max_parallel"]);
+const KEY_FIELDS = new Set(["name", "value", "upstream", "group", "max_parallel", "pirten_gemini"]);
 const UPSTREAM_FIELDS = new Set([
 	"name",
 	"url",
@@ -74,6 +78,8 @@ const UPSTREAM_FIELDS = new Set([
 	"inputModalities",
 	"maxContextTokens",
 	"maxConversationTurns",
+	"session_limits",
+	"new_session_allowed",
 ]);
 const HEALTH_CHECK_FIELDS = new Set([
 	"interval_s",
@@ -105,6 +111,7 @@ function validateKeyList(raw: unknown, field: string, source: string): void {
 	raw.forEach((item, idx) => {
 		if (!isPlainObject(item)) return;
 		rejectUnknownFields(item, KEY_FIELDS, `${field}[${idx}]`, source);
+		if (item.pirten_gemini !== undefined) validateGeminiScore(item.pirten_gemini);
 		if (item.max_parallel !== undefined &&
 			(!Number.isSafeInteger(item.max_parallel) || item.max_parallel <= 0)) {
 			throw new Error(`config ${source}: ${field}[${idx}].max_parallel 必须是正整数`);
@@ -214,6 +221,19 @@ export function validateConfigObject(raw: unknown, source = configPath()): Recor
 			for (const field of ["maxContextTokens", "maxConversationTurns"]) {
 				if (item[field] !== undefined && (!Number.isSafeInteger(item[field]) || item[field] <= 0)) throw new Error(`config ${source}: upstreams[${idx}].${field} 必须是正整数`);
 			}
+			if (item.session_limits !== undefined && item.session_limits !== false) {
+				if (item.key_binding !== "session") throw new Error(`config ${source}: upstreams[${idx}].session_limits requires key_binding: session`);
+				if (!isPlainObject(item.session_limits)) throw new Error(`config ${source}: upstreams[${idx}].session_limits 必须是对象或 false`);
+				rejectUnknownFields(item.session_limits, new Set(["maxTurns", "maxCalls"]), `upstreams[${idx}].session_limits`, source);
+				for (const field of ["maxTurns", "maxCalls"]) {
+					if (!Number.isSafeInteger(item.session_limits[field]) || item.session_limits[field] <= 0) {
+						throw new Error(`config ${source}: upstreams[${idx}].session_limits.${field} 必须是正整数`);
+					}
+				}
+			}
+			if (item.new_session_allowed !== undefined && typeof item.new_session_allowed !== "boolean") {
+				throw new Error(`config ${source}: upstreams[${idx}].new_session_allowed 必须是布尔值`);
+			}
 			if (item.headers !== undefined) {
 				if (!isPlainObject(item.headers)) {
 					throw new Error(`config ${source}: upstreams[${idx}].headers 必须是对象`);
@@ -242,6 +262,7 @@ function normalizeEntries(group: unknown, resolveValue: (raw: unknown, upstream?
 		if (value === undefined) continue;
 		const entry: KeyEntry = { name: String(item.name || `key${out.length + 1}`), value };
 		if (upstream) entry.upstream = upstream;
+		if (item.pirten_gemini !== undefined) entry.pirten_gemini = item.pirten_gemini;
 		if (Number.isSafeInteger((item as any).max_parallel) && (item as any).max_parallel > 0) {
 			entry.max_parallel = (item as any).max_parallel;
 		}
@@ -267,7 +288,7 @@ function readConfig(budget?: { group?: string }): PoolConfig {
 	} catch (e: any) {
 		if (e?.code !== "ENOENT") throw new Error(`config 读取失败 ${configPath()}: ${e.message}`);
 	}
-	const upstreams = normalizeUpstreams(raw.upstreams, String(raw.upstream || DEFAULT_UPSTREAM));
+	const upstreams = normalizeUpstreams(raw.upstreams, String(raw.upstream || DEFAULT_UPSTREAM), raw.keys);
 	const defaultUpstream = upstreams.find((u) => u.name === "default") ?? upstreams[0];
 	const resolveValue = (value: unknown, group?: string) => {
 		if (budget) {

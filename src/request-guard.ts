@@ -1,4 +1,4 @@
-import { INPUT_MODALITIES, type InputModality, type UpstreamConfig } from "./upstreams.ts";
+import { contextLimitFor, INPUT_MODALITIES, type InputModality, type UpstreamConfig } from "./upstreams.ts";
 import { poolError, type UpstreamErrorCode } from "./upstream-error.ts";
 
 export type GuardErrorCode = Extract<UpstreamErrorCode, "credential_risk" | "unsupported_modality" | "context_limit" | "conversation_limit"> | "invalid_request";
@@ -207,7 +207,7 @@ export function guardRequest(original: Json, transformed: Json, outbound: Json, 
 	if (before.unknown || after.unknown || sent.unknown || losesContent(before, after) || losesContent(after, sent)) return "unsupported_modality";
 	for (const [payload, stage] of stages) {
 		for (const [limit, meter, code] of [
-			[target.maxContextTokens, options.contextTokenCounter, "context_limit"],
+			[contextLimitFor(target), options.contextTokenCounter, "context_limit"],
 			[target.maxConversationTurns, options.conversationTurnCounter, "conversation_limit"],
 		] as const) {
 			if (limit === undefined || !meter) continue;

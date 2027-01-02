@@ -21,7 +21,7 @@ export function requestErrorCode(error: any): UpstreamErrorCode | undefined {
 	const text = errorText(error);
 	if (isContentRefusal(text)) return "content_refusal";
 	if (code === "context_limit" || code === "context_too_large" || CONTEXT_TOO_LARGE_RE.test(text)) return "context_limit";
-	if (/^(?:This session has reached its limit of \d+ turns\.|conversation (?:turn )?limit (?:reached|exceeded)|maximum (?:number of )?(?:conversation )?turns (?:exceeded|reached)|会话轮次(?:已)?(?:达到上限|超限|超过上限))/i.test(error?.message ?? text)) return "conversation_limit";
+	if (/^(?:This session has reached its limit of \d+ (?:assistant turns|turns|(?:API |model )?(?:calls|requests))\.|(?:conversation|session) (?:(?:turn|call) )?limit (?:reached|exceeded)|maximum (?:number of )?(?:(?:conversation|session) )?(?:turns|calls) (?:exceeded|reached)|会话(?:轮次|调用)(?:次数)?(?:已)?(?:达到上限|超限|超过上限))/i.test(error?.message ?? text)) return "conversation_limit";
 	if (code === "conversation_limit" || code === "unsupported_modality" || code === "request_cancelled" || code === "stream_interrupted") return code;
 	return undefined;
 }

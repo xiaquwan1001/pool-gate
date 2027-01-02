@@ -38,6 +38,11 @@ export function validModalities(value: unknown): value is InputModality[] {
 	return Array.isArray(value) && value.length > 0 && value.every(m => INPUT_MODALITIES.includes(m));
 }
 
+export interface SessionLimits {
+	maxTurns: number;
+	maxCalls: number;
+}
+
 export interface UpstreamConfig {
 	name: string;
 	url: string;
@@ -60,6 +65,10 @@ export interface UpstreamConfig {
 	/** Trusted host-provided limits; the gateway never estimates tokens or turns from user text. */
 	maxContextTokens?: number;
 	maxConversationTurns?: number;
+	/** Gateway-observed per-session assistant turns / upstream calls; official Pirten caps cannot be raised. */
+	session_limits?: SessionLimits | false;
+	/** Operator override to switch a group to continuation-only. */
+	new_session_allowed?: boolean;
 	/** 单请求内失败后轮换（默认），或仅重试原端点和原 key。 */
 	retry_policy?: "rotate" | "same_key";
 	/**
@@ -80,8 +89,37 @@ export interface UpstreamConfig {
 	stream_buffer?: boolean;
 }
 
+/** Verified post-switch verdicts only. Rates are percentages, not request success rates. */
+export interface GeminiScore {
+	gpt_tier?: "S" | "A" | "other";
+	judged?: number;
+	pass_rate?: number;
+	amount_pass_rate?: number;
+	consecutive_losses?: number;
+	hard_violation?: boolean;
+}
+
+export function validateGeminiScore(score: GeminiScore): void {
+	if (!score || typeof score !== "object" || Array.isArray(score)) throw new Error("Invalid pirten_gemini");
+	for (const [key, value] of Object.entries(score)) {
+		const valid = key === "gpt_tier" ? ["S", "A", "other"].includes(value)
+			: key === "judged" || key === "consecutive_losses" ? Number.isSafeInteger(value) && value >= 0
+			: key === "pass_rate" || key === "amount_pass_rate" ? Number.isFinite(value) && value >= 0 && value <= 100
+			: key === "hard_violation" && typeof value === "boolean";
+		if (!valid) throw new Error("Invalid pirten_gemini score field");
+	}
+}
+
+export function geminiLanes(score: GeminiScore = {}): 0 | 1 | 2 {
+	const judged = score.judged ?? 0;
+	if (score.hard_violation || (score.consecutive_losses ?? 0) >= 2 ||
+		(judged >= 5 && ((score.pass_rate ?? 100) < 85 || (score.amount_pass_rate ?? 100) < 85))) return 0;
+	return judged >= 3 && (score.pass_rate ?? 0) >= 90 ? 2 : 1;
+}
+
 export interface KeyEntry {
 	name: string;
+	pirten_gemini?: GeminiScore;
 	value: string;
 	upstream?: string;
 	group?: string;
@@ -113,8 +151,31 @@ function normalizeHealthCheck(raw: unknown): HealthCheckConfig | undefined {
 	return { interval_s, timeout_s };
 }
 
+const METER_HEADERS = new Set(["x-pool-context-tokens", "x-pool-prior-turns", "x-pool-session-calls"]);
+export function isMeterHeader(name?: string): boolean {
+	return typeof name === "string" && METER_HEADERS.has(name.trim().toLowerCase());
+}
+
 export function isPirten(url: string): boolean {
 	return URL.parse(url)?.origin === "https://api.pirten.com";
+}
+
+/** 官方 Pirten 的会话上限按端点协议取默认值；仅显式字段写入配置对象，便于热升级旧配置。 */
+export function contextLimitFor(u: UpstreamConfig): number | undefined {
+	if (!isPirten(u.url)) return u.maxContextTokens;
+	return Math.min(u.maxContextTokens ?? Infinity, u.protocol === "gemini" ? 1_000_000 : 400_000);
+}
+
+export function sessionLimitsFor(u: UpstreamConfig): SessionLimits | undefined {
+	const override = u.session_limits || undefined;
+	if (!isPirten(u.url)) return override;
+	return { maxTurns: Math.min(override?.maxTurns ?? Infinity, u.protocol === "gemini" ? 140 : 130,
+		u.maxConversationTurns ?? Infinity), maxCalls: Math.min(override?.maxCalls ?? Infinity, 140) };
+}
+
+/** Unknown tiers are checked by the upstream, never inferred from GPT parallelism. */
+export function allowsNewSession(u: UpstreamConfig, score?: GeminiScore): boolean {
+	return u.new_session_allowed !== false && (u.protocol !== "gemini" || score?.gpt_tier !== "other");
 }
 
 /** 缺省不写入配置对象，便于热升级已运行的 Pirten 端点。 */
@@ -139,7 +200,7 @@ function normalizeUrl(raw: unknown): string {
  * 归一化 `upstreams` 配置；缺省时退回旧 `upstream` 单字段（等价单元素 `default` 组）。
  * 无效/缺失 url 的条目被跳过；重名条目追加序号保证唯一。weight 缺省 1，限制到 1..1000。
  */
-export function normalizeUpstreams(rawUpstreams: unknown, legacyUpstream?: string): UpstreamConfig[] {
+export function normalizeUpstreams(rawUpstreams: unknown, legacyUpstream?: string, keys: readonly KeyEntry[] = []): UpstreamConfig[] {
 	const out: UpstreamConfig[] = [];
 	const seen = new Set<string>();
 	const add = (raw: any, idx: number, fallbackName: string) => {
@@ -170,7 +231,9 @@ export function normalizeUpstreams(rawUpstreams: unknown, legacyUpstream?: strin
 		// 只匹配官方源，不根据可任意命名的组名或 key_info 本身猜测限流策略。
 		let concurrency_only_limit = raw?.concurrency_only_limit;
 		if (concurrency_only_limit === undefined && key_info === false && isPirten(url)) {
-			concurrency_only_limit = 32;
+			// Conservative group ceiling: do not assume multiple keys mean distinct accounts.
+			concurrency_only_limit = protocol !== "gemini" ? 32 : keys.some(k =>
+				(k?.upstream ?? k?.group ?? "default") === name && (k?.max_parallel ?? 2) >= 2 && geminiLanes(k?.pirten_gemini) === 2) ? 2 : 1;
 		}
 		if (concurrency_only_limit !== undefined && concurrency_only_limit !== false &&
 			(!Number.isSafeInteger(concurrency_only_limit) || concurrency_only_limit <= 0)) {
@@ -182,6 +245,23 @@ export function normalizeUpstreams(rawUpstreams: unknown, legacyUpstream?: strin
 		for (const limit of [maxContextTokens, maxConversationTurns]) {
 			if (limit !== undefined && (!Number.isSafeInteger(limit) || limit <= 0)) throw new Error("Invalid request limit");
 		}
+		const rawSessionLimits = raw?.session_limits;
+		let session_limits: SessionLimits | false | undefined;
+		if (rawSessionLimits === false) session_limits = false;
+		else if (rawSessionLimits !== undefined) {
+			if (!rawSessionLimits || typeof rawSessionLimits !== "object" || Array.isArray(rawSessionLimits) ||
+				Object.keys(rawSessionLimits).some(k => k !== "maxTurns" && k !== "maxCalls") ||
+				!Number.isSafeInteger(rawSessionLimits.maxTurns) || rawSessionLimits.maxTurns <= 0 ||
+				!Number.isSafeInteger(rawSessionLimits.maxCalls) || rawSessionLimits.maxCalls <= 0) {
+				throw new Error("Invalid session_limits");
+			}
+			session_limits = { maxTurns: rawSessionLimits.maxTurns, maxCalls: rawSessionLimits.maxCalls };
+		}
+		if (session_limits && raw.key_binding !== "session") throw new Error("session_limits requires key_binding: session");
+		if (isMeterHeader(raw?.session_header)) throw new Error("Reserved local meter header");
+		if (raw?.new_session_allowed !== undefined && typeof raw.new_session_allowed !== "boolean") {
+			throw new Error("Invalid new_session_allowed");
+		}
 		const key_binding = raw?.key_binding === "session" ? "session" : undefined;
 		const session_header = typeof raw?.session_header === "string" && raw.session_header.trim()
 			? raw.session_header.trim().toLowerCase()
@@ -191,6 +271,7 @@ export function normalizeUpstreams(rawUpstreams: unknown, legacyUpstream?: strin
 		if (raw?.headers && typeof raw.headers === "object" && !Array.isArray(raw.headers)) {
 			const pairs: Record<string, string> = {};
 			for (const [k, v] of Object.entries(raw.headers)) {
+				if (isMeterHeader(k)) throw new Error("Reserved local meter header");
 				if (k.toLowerCase() === WORKSPACE_HEADER) throw new Error("Reserved workspace header");
 				if (typeof v === "string") pairs[k] = v;
 			}
@@ -216,6 +297,8 @@ export function normalizeUpstreams(rawUpstreams: unknown, legacyUpstream?: strin
 			...(inputModalities ? { inputModalities: [...inputModalities] } : {}),
 			...(maxContextTokens !== undefined ? { maxContextTokens } : {}),
 			...(maxConversationTurns !== undefined ? { maxConversationTurns } : {}),
+			...(session_limits !== undefined ? { session_limits } : {}),
+			...(raw?.new_session_allowed !== undefined ? { new_session_allowed: raw.new_session_allowed } : {}),
 			...(headers ? { headers } : {}),
 		});
 	};

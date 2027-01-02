@@ -343,6 +343,7 @@ export function rpmBlocked(k: KeyState, nowMs: number): boolean {
 
 export function blockReason(k: KeyState, nowMs: number): string | null {
 	if (k.disabled) return "disabled";
+	if (k.maxParallel === 0) return "circuit_open";
 	if (k.exhaustedUntil > nowMs) return "exhausted";
 	if (budgetExhaustedUntil(k, nowMs) > nowMs) return "budget";
 	if (k.cooldownUntil > nowMs) return "cooldown";
@@ -790,6 +791,7 @@ export function computeSignal(
 			let available = 0;
 			let groupInflight = 0;
 			let keyDegraded = false;
+			let stopped = 0;
 			for (const k of states) {
 				const group = contextLookup(context.keyGroups, k.name) ?? fallbackGroup;
 				if (group !== u.name) continue;
@@ -798,11 +800,13 @@ export function computeSignal(
 				enabled += 1;
 				const reason = blockReason(k, nowMs);
 				if (reason === null) available += 1;
+				if (reason === "circuit_open") stopped++;
 				if (reason === "cooldown" && k.lastError === "upstream") keyDegraded = true;
 			}
 			let status: string;
 			if (!healthy) status = "unavailable";
 			else if (enabled === 0) status = "no_keys";
+			else if (stopped === enabled) status = "circuit_open";
 			else if (available === 0) status = "exhausted";
 			else if (available < enabled) status = "degraded";
 			else status = "healthy";
@@ -815,7 +819,7 @@ export function computeSignal(
 				enabled_keys: enabled,
 				inflight: concurrency?.inflight ?? groupInflight,
 				...(u.concurrency_only_limit ? {
-					concurrency_limit: u.concurrency_only_limit, queued: concurrency?.queued ?? 0,
+					concurrency_limit: stopped && stopped === enabled ? 0 : u.concurrency_only_limit, queued: concurrency?.queued ?? 0,
 				} : {}),
 				fail_count: health?.failCount ?? 0,
 				unavailable_until:
