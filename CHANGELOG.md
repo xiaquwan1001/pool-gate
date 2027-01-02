@@ -141,7 +141,6 @@
 - 新增 `src/upstream.ts` `probeUpstreamHealth(url, timeout)`：直连端点基础 URL 发 GET（不带 key、不走系统代理），任何 <500 的 HTTP 响应视为可达，5xx/网络错误/超时视为失败；成功走 `markUpstreamSuccess` 清零恢复，失败走 `markUpstreamFailure` 指数退避。
 - `Pool` 新增 `probeUpstreamsOnce()` 与 `PoolOptions.probeUpstream` 可注入探测函数；`reload()` 清空探测节流状态，`startBackground()` 启动/`stop()` 清理探测定时器。
 - `normalizeHealthCheck` 对 `health_check: {}` 补默认值（此前返回 undefined 不启用）；新增主动探测单测与默认探测 HTTP 语义测试。
-- 过时调研文档移入 `docs/archive/`（`research-gateway-landscape.md`，P0–P3 已在 0.3.0 落地），补 `docs/archive/README.md`。
 
 ## 0.3.0 — 2026-12-27
 
