@@ -14,7 +14,7 @@ import type { HeaderBag, PinnedBlock, Route, RouteOptions } from "./pool.ts";
 import { chatToResponsesRequest, createChatEncoder, responsesToChatResponse } from "./responses.ts";
 import { chatToGeminiRequest, createGeminiChatEncoder, geminiToChatResponse } from "./gemini.ts";
 import { upstreamParts, type UpstreamParts } from "./upstream.ts";
-import { contextLimitFor, conversationLimitFor, isMeterHeader, isPirten, rejectContentProbe, supportsWire, type RequestWire, type UpstreamConfig } from "./upstreams.ts";
+import { contextLimitFor, conversationLimitFor, isMeterHeader, isPirten, rejectContentProbe, supportsWire, usesRequestBackoff, type RequestWire, type UpstreamConfig } from "./upstreams.ts";
 import type { PoolConfig } from "./core.ts";
 import { guardRequest, inspectRequestPayload, isProtectedUpstream, safeGuardError, type GuardErrorCode, type RequestGuardOptions } from "./request-guard.ts";
 import { createAudit, noteAttempt, noteInput, noteTerminal, type AuditRecord } from "./audit.ts";
@@ -52,10 +52,11 @@ export interface GatewayPool {
 	acquireKey(exclude?: Set<string>): KeyState | null;
 	acquireRoute(exclude?: Set<string>, opts?: RouteOptions): Route | null;
 	routeError?(model?: string, headers?: HeaderBag, workspace?: string | null, wire?: RequestWire): { status: number; code: string; message: string } | null;
-	commitSessionBinding?(route: Route): void;
+	commitSessionBinding?(route: Route, headers?: HeaderBag): void;
 	completeSessionTurn?(route: Route, headers: HeaderBag): void;
 	trackSessionAttempt?(route: Route, headers: HeaderBag): (() => void) | undefined;
 	releaseKey(k: KeyState, success?: boolean): void;
+	noteStreamInterruption?(k: KeyState): void;
 	noteFailure(
 		k: KeyState,
 		kind: string,
@@ -560,7 +561,7 @@ async function proxy(
 		}
 		const { key: k, upstream } = route;
 		if (route.sessionCalls !== undefined) res.setHeader("x-pool-session-calls", route.sessionCalls);
-		const requestBackoff = !!upstream.concurrency_only_limit;
+		const requestBackoff = usesRequestBackoff(upstream);
 		const markFailure = (reason: string) => {
 			if (!requestBackoff) pool.markUpstreamFailure(upstream, reason);
 		};
@@ -662,12 +663,14 @@ async function proxy(
 			}
 			const result = await consumeResponse(upRes, {
 				...ctx, key: k, upstream, status, upstreamHeaders: upRes.headers, body,
-			}, cfg, sse, bridge, requestJson, options.transformResponse, () => pool.commitSessionBinding?.(route));
+			}, cfg, sse, bridge, requestJson, options.transformResponse, () => pool.commitSessionBinding?.(route, req.headers));
 			if (clientGone || res.destroyed) {
 				release(false);
 				return;
 			}
 			const issue = result.issue;
+			if (issue?.code === "stream_interrupted" || (sse && !httpError && !issue && result.failure &&
+				result.failure !== "unsupported_response_encoding")) pool.noteStreamInterruption?.(k);
 			if (issue?.code || result.failure) {
 				observe(httpError ? "http" : sse ? "sse" : "json", status, issue?.code ?? result.failure!, issue?.error, result.toolOutput, upstream.name);
 			}
@@ -718,7 +721,7 @@ async function proxy(
 			if (status < 500) pool.markUpstreamSuccess(upstream);
 			if (!httpError) {
 				pool.completeSessionTurn?.(route, req.headers);
-				pool.commitSessionBinding?.(route);
+				pool.commitSessionBinding?.(route, req.headers);
 				release(true);
 				if (sse) res.end();
 				else writeBufferedResponse(res, upRes, result.body!, !!bridge);
@@ -739,8 +742,10 @@ async function proxy(
 			}
 			if (status === 429 && classified === "rpm" && route.pendingSession && upstream.protocol === "gemini" &&
 				(isPirten(upstream.url) || upstream.new_session_allowed !== undefined)) {
-				// 上游繁忙时新开的 Gemini 会话直接交还 429，让客户端稍后重试，不占用续聊配额。
-				release(false);
+				// 同样记下新会话收到的限流，不重放也不推断并发容量。
+				if (isPirten(upstream.url)) {
+					if (settle()) await pool.noteFailure(k, kind, { upstream, retryAfter });
+				} else release(false);
 				sendUpstreamError(res, status, upRes.headers, errBody,
 					{ "x-pool-error": "gemini_new_session_busy", ...(!retryAfter ? { "Retry-After": "5" } : {}) });
 				return;

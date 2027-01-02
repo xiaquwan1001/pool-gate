@@ -8,7 +8,7 @@ import test from "node:test";
 import { loadConfig, validateConfigObject } from "../src/config.ts";
 import { Pool } from "../src/pool.ts";
 import { createGatewayServer } from "../src/server.ts";
-import { allowsNewSession, contextLimitFor, geminiLanes, normalizeUpstreams, sessionLimitsFor } from "../src/upstreams.ts";
+import { allowsNewSession, contextLimitFor, normalizeUpstreams, sessionLimitsFor } from "../src/upstreams.ts";
 
 const json = (res, status = 200, body = { ok: true }, headers = {}) => {
 	res.writeHead(status, { "content-type": "application/json", ...headers });
@@ -32,10 +32,10 @@ test("official Pirten session limits and Gemini new-session gate are conservativ
 	assert.equal(allowsNewSession(gpt), true);
 	assert.equal(contextLimitFor(gpt), 250000);
 	assert.equal(contextLimitFor(gem), 1000000);
-	assert.equal(gem.concurrency_only_limit, 1);
+	assert.equal(gem.concurrency_only_limit, undefined);
 	const [promoted] = normalizeUpstreams([{ name: "gem", url: gem.url, protocol: "gemini" }], undefined,
 		[{ upstream: "gem", pirten_gemini: { judged: 3, pass_rate: 90 } }]);
-	assert.equal(promoted.concurrency_only_limit, 2);
+	assert.equal(promoted.concurrency_only_limit, undefined);
 	assert.equal(allowsNewSession(gem, { gpt_tier: "other" }), false);
 	assert.equal(allowsNewSession(gem, { gpt_tier: "S" }), true);
 	assert.equal(allowsNewSession(gem, { gpt_tier: "A" }), true);
@@ -105,15 +105,7 @@ async function fixture(t, { serve, upstream = {}, max_attempts = 1, keys = 1, li
 	return { pool, call, hits, config, reload: () => { save(); return pool.reload(); }, paths };
 }
 
-test("Gemini verdicts: promotion, either rate, streak and hard violation; no GPT coupling", () => {
-	for (const [judged, pass_rate, amount_pass_rate, expected] of [[0, 100, 100, 1], [2, 100, 100, 1],
-		[3, 89, 100, 1], [3, 90, 5, 2], [4, 20, 50, 1], [5, 85, 85, 1], [5, 90, 85, 2],
-		[5, 84.99, 99, 0], [5, 100, 84.99, 0]]) {
-		assert.equal(geminiLanes({ judged, pass_rate, amount_pass_rate }), expected);
-	}
-	for (const stop of [{ consecutive_losses: 2 }, { hard_violation: true }]) {
-		assert.equal(geminiLanes({ ...stop, judged: 3, pass_rate: 100 }), 0);
-	}
+test("legacy Gemini score configuration is still validated", () => {
 	for (const bad of [{ pass_rate: 101 }, { judged: -1 }, { gpt_tier: true }, { hard_violation: 1 }, { wrong: 1 }]) {
 		assert.throws(() => validateConfigObject({ keys: [{ pirten_gemini: bad }] }), /pirten_gemini/);
 	}
@@ -155,25 +147,25 @@ test("parallel request cannot spend the last remaining turn twice", async t => {
 	assert.equal(hits.length, 1);
 });
 
-test("per-key downgrade only blocks new sessions, circuit stops both and recovers on verdict update", async t => {
+test("per-key downgrade only blocks new sessions; verdicts do not determine concurrency", async t => {
 	const { call, hits, config, reload, pool } = await fixture(t, { upstream: { protocol: "gemini" }, limit: 2, serve: (_, res) => json(res) });
 	const ask = id => call(id, { gemini: true });
 	config.keys[0].pirten_gemini = { gpt_tier: "S" };
 	reload();
-	assert.equal(pool.keys.get("k0").maxParallel, 1);
+	assert.equal(pool.keys.get("k0").maxParallel, null);
 	assert.equal((await ask("old")).status, 200);
 	config.keys[0].pirten_gemini = { gpt_tier: "other", judged: 3, pass_rate: 90 };
 	reload();
-	assert.equal(pool.keys.get("k0").maxParallel, 2);
+	assert.equal(pool.keys.get("k0").maxParallel, null);
 	assert.equal((await ask("new")).status, 403);
 	assert.equal((await ask("old")).status, 200);
 	config.keys[0].pirten_gemini.hard_violation = true;
 	reload();
-	assert.equal(pool.keys.get("k0").maxParallel, 0);
-	assert.equal(pool.computeSignal().signal.upstream.groups.p.concurrency_limit, 0);
-	assert.equal((await ask("old")).status, 403);
+	assert.equal(pool.keys.get("k0").maxParallel, null);
+	assert.equal(pool.computeSignal().signal.upstream.groups.p.concurrency_limit, 2); // explicit local queue
+	assert.equal((await ask("old")).status, 200);
 	assert.equal((await ask("new")).status, 403);
-	assert.equal(hits.length, 2);
+	assert.equal(hits.length, 3);
 	config.keys[0].pirten_gemini = { gpt_tier: "A" };
 	reload();
 	assert.equal((await ask("old")).status, 200);

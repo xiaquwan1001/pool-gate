@@ -17,10 +17,10 @@ const json = (res, status = 200, message = "busy", headers = {}) => {
 	res.end(JSON.stringify(status === 200 ? { ok: true } : { error: { message } }));
 };
 
-test("Pirten preset is origin-specific, overridable and stable across config normalization", () => {
+test("Pirten admission is upstream-managed and stable across config normalization", () => {
 	const base = { name: "p", url: "https://api.pirten.com/v1/", key_info: false };
 	const [preset] = normalizeUpstreams([base]);
-	assert.equal(preset.concurrency_only_limit, 32);
+	assert.equal(preset.concurrency_only_limit, undefined);
 	assert.equal(preset.retry_policy, "same_key");
 	assert.equal(usesLocalBudget(preset), true);
 	assert.equal(usesLocalBudget({ ...preset, local_budget: false }), false);
@@ -33,7 +33,9 @@ test("Pirten preset is origin-specific, overridable and stable across config nor
 	assert.deepEqual(normalizeUpstreams([preset]), [preset]);
 	for (const limit of [false, 8]) {
 		const [u] = normalizeUpstreams([{ ...base, concurrency_only_limit: limit }]);
-		assert.equal(normalizeUpstreams([u])[0].concurrency_only_limit, limit);
+		assert.equal(normalizeUpstreams([u])[0].concurrency_only_limit, undefined);
+		const [local] = normalizeUpstreams([{ ...base, url: "https://local.example", concurrency_only_limit: limit }]);
+		assert.equal(normalizeUpstreams([local])[0].concurrency_only_limit, limit);
 	}
 	for (const url of ["https://api.pirten.com.example.org", "https://api.llm.ustc.edu.cn", "http://test.local"]) {
 		const [u] = normalizeUpstreams([{ ...base, name: "pirten", url }]);
@@ -43,6 +45,9 @@ test("Pirten preset is origin-specific, overridable and stable across config nor
 		assert.equal(usesLocalBudget(normalizeUpstreams([{ ...u, local_budget: true }])[0]), true);
 	}
 	for (const bad of [0, -1, 0.5, true, "32", null]) {
+		const invalid = [{ ...base, activity_window_s: bad }];
+		assert.throws(() => validateConfigObject({ upstreams: invalid }), /activity_window_s/);
+		assert.throws(() => normalizeUpstreams(invalid), /activity_window_s/);
 		const upstreams = [{ ...base, concurrency_only_limit: bad }];
 		assert.throws(() => validateConfigObject({ upstreams }), /concurrency_only_limit/);
 		assert.throws(() => normalizeUpstreams(upstreams), /concurrency_only_limit/);
@@ -50,7 +55,7 @@ test("Pirten preset is origin-specific, overridable and stable across config nor
 });
 
 /** Use only loopback, fake credentials, and a private signal/session directory. */
-async function fixture(t, serve, { limit = 1, keys = 1, attempts = 1, keyConfig = [] } = {}) {
+async function fixture(t, serve, { limit = 1, keys = 1, attempts = 1, keyConfig = [], activity_window_s } = {}) {
 	const dir = mkdtempSync(join(tmpdir(), "pool-concurrency-"));
 	const paths = { POOL_SIGNAL_STATE_DIR: dir, POOL_SIGNAL_CONFIG: join(dir, "cfg.json"),
 		POOL_SIGNAL_SESSION_KEYS: join(dir, "bindings.json"), POOL_SIGNAL_CACHE: join(dir, "cache.json") };
@@ -69,7 +74,7 @@ async function fixture(t, serve, { limit = 1, keys = 1, attempts = 1, keyConfig 
 	await once(mock, "listening");
 	const config = {
 		upstreams: [{ name: "p", url: `http://127.0.0.1:${mock.address().port}`, key_info: false,
-			key_binding: "session", concurrency_only_limit: limit, models: ["test"] }],
+			key_binding: "session", activity_window_s, concurrency_only_limit: limit, models: ["test"] }],
 		keys: Array.from({ length: keys }, (_, i) => ({ name: `k${i}`, value: `fake${i}`, ...(keyConfig[i] || {}) })),
 		max_attempts: attempts, timeout_s: 5,
 	};
@@ -159,6 +164,35 @@ test("signal distinguishes attempts, distinct active sessions and committed bind
 	assert.equal((await extra).status, 429);
 	assert.deepEqual(stats(), [0, 0, 2]);
 	assert.equal(pool.computeSignal().keys[0].exhausted_until, null);
+});
+
+test("rate limits and truncated streams remain visible after recovery; HTTP failures are not stream interruptions", async t => {
+	const { call, pool } = await fixture(t, (res, id) => {
+		if (id === "busy") return json(res, 429, "Too many concurrent tasks");
+		if (id === "unavailable") return json(res, 503);
+		if (id === "cut") {
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			return res.end('data: {"type":"response.created"}\n\n');
+		}
+		json(res);
+	}, { activity_window_s: 600 });
+	const row = () => pool.computeSignal().keys[0];
+	assert.equal((await call("busy")).status, 429);
+	const rate = row().last_rate_limit_at;
+	assert.ok(rate > 0);
+	assert.equal(row().exhausted_until, null);
+	assert.equal((await call("unavailable")).status, 503);
+	assert.equal(row().last_stream_interruption_at, null);
+	await call("cut").catch(() => {}); // Already committed SSE can close without a response body.
+	const cut = row().last_stream_interruption_at;
+	assert.ok(cut >= rate);
+	assert.equal((await call("next")).status, 200);
+	assert.equal(row().last_rate_limit_at, rate);
+	assert.equal(row().last_stream_interruption_at, cut);
+	assert.equal(row().state, "ok");
+	const expired = pool.computeSignal(Date.now() + 600_000).keys[0];
+	assert.equal(expired.last_rate_limit_at, null);
+	assert.equal(expired.last_stream_interruption_at, null);
 });
 
 test("queued cancellation is removed without sending or consuming the next free slot", async t => {

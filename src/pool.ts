@@ -1,6 +1,9 @@
+import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
 	applyInfo,
+	cstNextMidnightMs,
+	recentActivity,
 	failureCooldownMs,
 	isDailyFreeQuota,
 	isRollingAllowance,
@@ -31,8 +34,9 @@ import {
 } from "./upstream.ts";
 import {
 	allowsNewSession,
-	geminiLanes,
+	activityWindowSeconds,
 	defaultUpstreamName,
+	usesRequestBackoff,
 	initialUpstreamHealth,
 	isPirten,
 	sessionLimitsFor,
@@ -49,6 +53,11 @@ import {
 } from "./upstreams.ts";
 
 const MAX_QUEUED_PER_GROUP = 256;
+const MAX_SESSION_BINDINGS = 5000;
+
+function affinityId(sessionKey: string): string {
+	return createHash("sha256").update(sessionKey).digest("hex");
+}
 export const DEFAULT_SESSION_HEADER = "x-session-affinity";
 export type HeaderBag = Record<string, string | string[] | undefined>;
 
@@ -179,6 +188,8 @@ class PoolState {
 	activeKeys = new Map<KeyState, string>();
 	waiters = new Map<string, Set<() => void>>();
 	sessionBindings = new Map<string, SessionBinding>();
+	// 仅续聊查找；不保留空闲会话 ID，不计入负载。
+	idleAffinity = new Map<string, string>();
 	sessionUsage?: Map<string, SessionUsage>;
 	// 繁忙时续聊优先：这些等待者同时保留在 waiters 中用于计数和兼容旧代。
 	priorityWaiters?: Map<string, Set<() => void>>;
@@ -243,6 +254,7 @@ export class Pool {
 				probing: undefined,
 				refreshPromise: null,
 				sessionBindings: new Map(),
+				idleAffinity: new Map(),
 				sessionUsage: undefined,
 				priorityWaiters: new Map(),
 				activeSessions: undefined,
@@ -263,7 +275,13 @@ export class Pool {
 		const out = new Map<string, SessionBinding>();
 		const data: any = readJson(sessionKeysPath(), { version: 1, bindings: [] });
 		if (!data || data.version !== 1 || !Array.isArray(data.bindings)) return out;
-		for (const row of data.bindings.slice(0, 5000) as any[]) {
+		if (Array.isArray(data.idleAffinity)) {
+			for (const row of data.idleAffinity.slice(-MAX_SESSION_BINDINGS)) {
+				if (Array.isArray(row) && typeof row[0] === "string" && /^[a-f0-9]{64}$/.test(row[0]) &&
+					typeof row[1] === "string" && row[1]) this.state.idleAffinity.set(row[0], row[1]);
+			}
+		}
+		for (const row of data.bindings.slice(-MAX_SESSION_BINDINGS) as any[]) {
 			if (!row || typeof row.upstream !== "string" || typeof row.session !== "string" ||
 				typeof row.key !== "string" || !row.upstream || !row.session || !row.key) continue;
 			const binding: SessionBinding = {
@@ -277,12 +295,38 @@ export class Pool {
 		return out;
 	}
 
+	private bindingFor(upstream: string, session: string): SessionBinding | undefined {
+		const id = this.sessionKey(upstream, session);
+		const current = this.state.sessionBindings.get(id);
+		if (current || !this.state.idleAffinity.size) return current;
+		const key = this.state.idleAffinity.get(affinityId(id));
+		return key ? { upstream, session, key, at: 0 } : undefined;
+	}
+
+	/** 已绑定的长流仍有归属。仅在网关写快照时收回空闲绑定，CLI/只读探针不写文件。 */
+	private releaseIdleBindings(now: number): void {
+		let changed = false;
+		for (const u of this.upstreams) {
+			if (!activityWindowSeconds(u)) continue;
+			const active = this.sessionBindingsByKey(u.name, now);
+			for (const [id, b] of this.state.sessionBindings) {
+				if (b.upstream !== u.name || active.get(b.key)?.has(b.session)) continue;
+				this.state.sessionBindings.delete(id);
+				this.state.idleAffinity.set(affinityId(id), b.key);
+				changed = true;
+			}
+		}
+		if (changed) this.saveSessionBindings();
+	}
+
 	private saveSessionBindings(): void {
 		const bindings = [...this.state.sessionBindings.values()]
 			.sort((a, b) => a.at - b.at)
-			.slice(-5000);
+			.slice(-MAX_SESSION_BINDINGS);
+		const idle = this.state.idleAffinity;
+		while (idle.size > MAX_SESSION_BINDINGS - bindings.length) idle.delete(idle.keys().next().value!);
 		try {
-			writeJsonAtomic(sessionKeysPath(), { version: 1, bindings }, 0o600);
+			writeJsonAtomic(sessionKeysPath(), { version: 1, bindings, idleAffinity: [...idle] }, 0o600);
 		} catch (e: any) {
 			console.error(`[pool-gate] write session binding failed: ${e?.message || e}`);
 		}
@@ -290,8 +334,12 @@ export class Pool {
 
 	private recordSessionBinding(upstream: UpstreamConfig, session: string, keyName: string): void {
 		const key = this.sessionKey(upstream.name, session);
-		if (this.state.sessionBindings.has(key)) return;
-		this.state.sessionBindings.set(key, { upstream: upstream.name, session, key: keyName, at: this.now() });
+		const prior = this.bindingFor(upstream.name, session);
+		const at = this.now();
+		if (prior && (prior.key !== keyName || prior.at === at)) return;
+		if (prior && prior.at > 0 && !activityWindowSeconds(upstream)) return;
+		if (this.state.idleAffinity.size) this.state.idleAffinity.delete(affinityId(key));
+		this.state.sessionBindings.set(key, { upstream: upstream.name, session, key: keyName, at });
 		this.saveSessionBindings();
 	}
 
@@ -362,9 +410,10 @@ export class Pool {
 	}
 
 	/** 首个请求成功后才提交会话绑定；失败不占用会话绑定。 */
-	commitSessionBinding(route: Route): void {
-		const session = route.pendingSession;
+	commitSessionBinding(route: Route, headers?: HeaderBag): void {
+		const session = route.pendingSession ?? sessionIdFor(route.upstream, headers);
 		if (!session || route.upstream.key_binding !== "session") return;
+		if (!route.pendingSession && !this.bindingFor(route.upstream.name, session)) return;
 		if (!this.isCurrentUpstream(route.upstream)) return;
 		if (this.keys.get(route.key.name) !== route.key) return;
 		this.recordSessionBinding(route.upstream, session, route.key.name);
@@ -379,19 +428,42 @@ export class Pool {
 			if (upstream.key_binding !== "session" || !supportsModel(upstream, model, wire)) continue;
 			const session = sessionIdFor(upstream, headers);
 			if (!session) continue;
-			const binding = this.state.sessionBindings.get(this.sessionKey(upstream.name, session));
+			const binding = this.bindingFor(upstream.name, session);
 			if (binding) return { upstream, binding };
 		}
 		return undefined;
 	}
 
-	/** 复用新会话分摊口径；已提交的历史绑定不是实时并发。 */
-	sessionBindingCounts(upstream: string): Map<string, number> {
-		const load = new Map<string, number>();
+	/** 历史归属只防止续聊换号；空闲会话不占分摊权重，跨零点的在途请求例外。 */
+	sessionBindingsByKey(upstream: string, now = this.now()): Map<string, Set<string>> {
+		const groups = new Map<string, Set<string>>();
+		const u = this.upstreams.find(u => u.name === upstream);
+		if (!u) return groups;
+		const windowS = activityWindowSeconds(u);
+		const start = cstNextMidnightMs(now) - 86_400_000;
+		const add = (key: string, session: string) => {
+			let sessions = groups.get(key);
+			if (!sessions) groups.set(key, sessions = new Set());
+			sessions.add(session);
+		};
 		for (const b of this.state.sessionBindings.values()) {
-			if (b.upstream === upstream) load.set(b.key, (load.get(b.key) ?? 0) + 1);
+			if (b.upstream !== upstream) continue;
+			if (windowS && (b.at < start || !recentActivity(b.at, now, windowS))) continue;
+			add(b.key, b.session);
 		}
-		return load;
+		if (!windowS) return groups;
+		for (const [key, attempts] of this.state.activeSessions ?? []) {
+			if (this.state.activeKeys.get(key) !== upstream) continue;
+			for (const { session } of attempts) {
+				const b = this.bindingFor(upstream, session);
+				if (b?.key === key.name) add(key.name, session);
+			}
+		}
+		return groups;
+	}
+
+	sessionBindingCounts(upstream: string, now = this.now()): Map<string, number> {
+		return new Map(Array.from(this.sessionBindingsByKey(upstream, now), ([k, ids]) => [k, ids.size]));
 	}
 
 	trackSessionAttempt(route: Route, headers: HeaderBag): (() => void) | undefined {
@@ -407,11 +479,11 @@ export class Pool {
 		};
 	}
 
-	private sessionCounts() {
+	private sessionCounts(now: number) {
 		const counts = new Map<string, { active_sessions: number | null; bound_sessions: number }>();
 		for (const u of this.upstreams) {
 			if (u.key_binding !== "session") continue;
-			const bound = this.sessionBindingCounts(u.name);
+			const bound = this.sessionBindingCounts(u.name, now);
 			for (const key of this.keys.values()) {
 				if (this.state.keyGroup.get(key.name) !== u.name) continue;
 				const attempts = this.state.activeSessions?.get(key);
@@ -432,6 +504,7 @@ export class Pool {
 
 	private availableSessionKey(
 		upstream: UpstreamConfig,
+		session: string,
 		nowMs: number,
 		exclude: Set<string>,
 	): KeyState | null {
@@ -445,7 +518,19 @@ export class Pool {
 			candidates.push(k);
 		}
 		if (!candidates.length) return null;
-		const load = this.sessionBindingCounts(upstream.name);
+		// 同一会话的并行首请求只能跟随正在使用的账号。失败仍不落盘绑定。
+		for (const [key, attempts] of this.state.activeSessions ?? []) {
+			if (this.state.activeKeys.get(key) !== upstream.name) continue;
+			for (const attempt of attempts) {
+				if (attempt.session === session) return candidates.includes(key) ? key : null;
+			}
+		}
+		const load = this.sessionBindingCounts(upstream.name, nowMs);
+		if (isPirten(upstream.url)) {
+			// 首请求还未绑定，先看在途，平手再按近期会话分摊。不从成功/失败反推容量。
+			return candidates.sort((a, b) => a.inflight - b.inflight ||
+				(load.get(a.name) ?? 0) - (load.get(b.name) ?? 0) || a.lastUsed - b.lastUsed)[0];
+		}
 		// 新会话按「已有会话数 / 单 key 并发上限」分摊；无上限的 key 保持按会话数平摊。
 		const ratio = (k: KeyState) => {
 			const cap = k.maxParallel != null && k.maxParallel > 0 ? k.maxParallel : 1;
@@ -583,14 +668,13 @@ export class Pool {
 		const groupFor = (item: { upstream?: string; group?: string }) =>
 			this.upstreamByName(item.upstream ?? item.group ?? def).name;
 		const changedSet = new Set(changedUpstreams);
+		const keyLimit = (group: string, limit?: number) => isPirten(this.upstreamByName(group).url) ? null : limit ?? null;
 
 		for (const item of nextCfg.keys || []) {
 			const group = groupFor(item);
 			const prev = oldKeys.get(item.name);
 			const prevGroup = oldGroups.get(item.name);
-			const endpoint = this.upstreamByName(group);
-			const gemini = endpoint.protocol === "gemini" && (isPirten(endpoint.url) || item.pirten_gemini !== undefined);
-			const declared = gemini ? Math.min(item.max_parallel ?? 2, geminiLanes(item.pirten_gemini)) : item.max_parallel ?? null;
+			const declared = keyLimit(group, item.max_parallel);
 			if (!prev) {
 				newKeys.set(item.name, makeKeyState(item.name, item.value, false, declared));
 				newGroups.set(item.name, group);
@@ -626,7 +710,7 @@ export class Pool {
 			const group = groupFor(item);
 			const prev = oldKeys.get(item.name);
 			const prevGroup = oldGroups.get(item.name);
-			const declared = item.max_parallel ?? null;
+			const declared = keyLimit(group, item.max_parallel);
 			if (!prev) {
 				newKeys.set(item.name, makeKeyState(item.name, item.value, true, declared));
 				newGroups.set(item.name, group);
@@ -655,7 +739,7 @@ export class Pool {
 		this.keys = newKeys;
 		this.state.keyGroup = newGroups;
 		for (const key of newKeys.values()) {
-			if (!this.upstreamForKey(key).concurrency_only_limit) continue;
+			if (!usesRequestBackoff(this.upstreamForKey(key))) continue;
 			key.rpmLimit = null;
 			key.maxParallel = key.configuredMaxParallel ?? null;
 			key.rpmTimes = [];
@@ -727,7 +811,7 @@ export class Pool {
 			try {
 				const norm = normalizeInfo(res.info, k.name, this.state.cache, now);
 				this.state.cache = norm.cacheEntry;
-				if (this.upstreamForKey(k).concurrency_only_limit) norm.rpm = norm.parallel = null;
+				if (usesRequestBackoff(this.upstreamForKey(k))) norm.rpm = norm.parallel = null;
 				applyInfo(k, norm, now);
 				this.saveCache();
 			} catch (e: any) {
@@ -825,7 +909,7 @@ export class Pool {
 	private takeKey(k: KeyState, now: number, upstream: UpstreamConfig): KeyState {
 		this.state.activeKeys.set(k, upstream.name);
 		k.inflight += 1;
-		if (!upstream.concurrency_only_limit) k.rpmTimes = trimRpmTimes([...k.rpmTimes, now], now);
+		if (!usesRequestBackoff(upstream)) k.rpmTimes = trimRpmTimes([...k.rpmTimes, now], now);
 		k.lastUsed = now;
 		return k;
 	}
@@ -967,8 +1051,8 @@ export class Pool {
 		}
 		const pickForUpstream = (upstream: UpstreamConfig): KeyState | null => {
 			if (upstream.key_binding === "session") {
-				if (!sessionIdFor(upstream, opts.headers)) return null;
-				return this.availableSessionKey(upstream, now, exclude);
+				const session = sessionIdFor(upstream, opts.headers);
+				return session ? this.availableSessionKey(upstream, session, now, exclude) : null;
 			}
 			return this.pickKeyForUpstream(upstream, now, exclude);
 		};
@@ -1059,7 +1143,7 @@ export class Pool {
 	releaseKey(k: KeyState, success = false): void {
 		// 并发成功不能解除同一把 key 上尚未到期的付费、鉴权或额度拒绝。
 		const hold = Math.max(k.cooldownUntil, k.exhaustedUntil) > this.now();
-		if (success && !k.disabled && !(hold && this.upstreamForKey(k).concurrency_only_limit)) {
+		if (success && !k.disabled && !(hold && usesRequestBackoff(this.upstreamForKey(k)))) {
 			k.cooldownUntil = 0;
 			k.failCount = 0;
 			k.lastStatus = "ok";
@@ -1076,13 +1160,18 @@ export class Pool {
 		this.writeSignal();
 	}
 
+	noteStreamInterruption(k: KeyState): void {
+		k.lastStreamInterruptionAt = this.now();
+	}
+
 	async noteFailure(
 		k: KeyState,
 		kind: string,
 		opts: { retryAfter?: string | null; body?: string; upstream?: UpstreamConfig } = {},
 	): Promise<void> {
+		if (kind === "rpm" || kind === "concurrency") k.lastRateLimitAt = this.now();
 		if ((kind === "upstream" || kind === "rpm" || kind === "concurrency") &&
-			(opts.upstream?.concurrency_only_limit || this.upstreamForKey(k).concurrency_only_limit)) {
+			((opts.upstream && usesRequestBackoff(opts.upstream)) || usesRequestBackoff(this.upstreamForKey(k)))) {
 			// 瞬时故障的重试计数归单次请求，不改同组其他请求的准入状态。
 			return this.finishAttempt(k);
 		}
@@ -1170,14 +1259,15 @@ export class Pool {
 				(!existing || u.name === existing.upstream.name)),
 			upstreamHealth: this.upstreamHealth,
 			keyGroups: this.state.keyGroup,
-			sessions: this.sessionCounts(),
-			concurrency: new Map(this.upstreams.filter(u => u.concurrency_only_limit).map(u => [u.name, {
+			sessions: this.sessionCounts(now),
+			concurrency: new Map(this.upstreams.filter(usesRequestBackoff).map(u => [u.name, {
 				inflight: this.groupInflight(u.name), queued: this.state.waiters.get(u.name)?.size ?? 0,
 			}])),
 		});
 	}
 
 	writeSignal(nowMs?: number): Record<string, any> {
+		this.releaseIdleBindings(nowMs ?? this.now());
 		const payload = this.computeSignal(nowMs);
 		try {
 			writeJsonAtomic(signalPath(), payload, 0o644);

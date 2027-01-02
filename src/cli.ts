@@ -6,8 +6,8 @@ import { DEFAULT_UPSTREAM, loadConfig, loadBudgetConfig, saveConfig, listenerAdd
 import { cmdReload } from "./control.ts";
 import { createLiveGateway } from "./reload.ts";
 import { Pool } from "./pool.ts";
-import { usesLocalBudget, type UpstreamConfig } from "./upstreams.ts";
-import { SCHEMA, isoFromMs, parseIsoMs, budgetExhaustedUntil, type Bucket, type KeyState } from "./core.ts";
+import { activityWindowSeconds, usesLocalBudget, type UpstreamConfig } from "./upstreams.ts";
+import { SCHEMA, isoFromMs, parseIsoMs, recentActivity, budgetExhaustedUntil, type Bucket, type KeyState } from "./core.ts";
 import {
 	DEFAULT_KEYRING_SERVICE,
 	keyringClear,
@@ -39,8 +39,8 @@ function hasFlag(args: string[], name: string): boolean {
 const USAGE = `用法：pool-gate [命令] [选项]
 
 命令：
-  budget [--group 组名] [--json]
-                               按组查看额度或本地并发与绑定（默认命令）
+  budget [--group 组名] [--json] [--sessions]
+                               按组查看额度或本地并发与绑定；--sessions 仅列本机近期绑定 ID
   serve [--host H] [--port P]
                                启动网关（默认 127.0.0.1:4000）
   reload [--rollback]          检查并切换已安装的数据面代码，或切回上一代；不重读配置
@@ -66,20 +66,32 @@ function recentSignal(snapshot: any, now: number): boolean {
 	return age >= 0 && age <= 90_000;
 }
 
-/** 只接续近期网关明确记录、且仍在有效期内的预算拒绝；不从估算或旧窗口推断。 */
+function observationMs(value: unknown, now: number, windowS?: number): number | undefined {
+	if (!windowS || typeof value !== "number") return;
+	const at = Math.round(value * 1000);
+	return recentActivity(at, now, windowS) ? at : undefined;
+}
+
+/** 只接续近期网关明确记录、且仍在有效期内的拒绝与观测；不恢复并发占用或临时冷却。 */
 export function restoreBudgetHolds(pool: Pool, snapshot: any, now: number, scope: "local" | "remote" | "all" = "all"): void {
 	if (!recentSignal(snapshot, now)) return;
 	for (const row of snapshot.keys) {
 		const k = pool.keys.get(row?.name);
-		if (!k || k.disabled || !Number.isFinite(row.exhausted_until)) continue;
+		if (!k || k.disabled) continue;
 		const upstream = pool.upstreamForKey(k);
 		const local = usesLocalBudget(upstream);
 		if (scope !== "all" && local !== (scope === "local")) continue;
 		if ((row.upstream != null || local) && row.upstream !== upstream.name) continue;
+		const windowS = activityWindowSeconds(upstream);
+		if (windowS) {
+			k.lastRateLimitAt = observationMs(row.last_rate_limit_at, now, windowS);
+			k.lastStreamInterruptionAt = observationMs(row.last_stream_interruption_at, now, windowS);
+		}
+		if (!Number.isFinite(row.exhausted_until)) continue;
 		const until = row.exhausted_until * 1000;
 		if (until <= now || !Number.isFinite(new Date(until).getTime())) continue;
 		k.exhaustedUntil = Math.max(k.exhaustedUntil, until);
-		if (row.quota_reason === "daily_free_quota") k.quotaReason = row.quota_reason;
+		if (row.quota_reason === "daily_free_quota" || row.quota_reason === "rolling_allowance") k.quotaReason = row.quota_reason;
 		const day = row.buckets?.["24h"];
 		const reset = parseIsoMs(day?.reset);
 		if (day?.user_reported && reset && reset > now && reset <= until && Number.isFinite(day.spend) &&
@@ -312,26 +324,41 @@ function printLocalBudget(rows: LocalBudgetRow[], width: number) {
 	const label = !sample ? "本地状态不可用" : sample.source === "live" ? "本地实时" :
 		`本地快照 ${sample.sampled_at?.slice(11, 19)} CST`;
 	const summary = sample ? `${exhausted}/${enabled.length} 把已耗尽` : "额度未确认";
-	const capacity = `组并发 ${group_inflight ?? "?"}/${concurrency_limit ?? "-"}`;
+	const windowS = rows[0].activity_window_s;
+	const capped = rows.some(r => r.max_parallel != null);
+	const capacity = concurrency_limit ? `组并发 ${group_inflight ?? "?"}/${concurrency_limit}` : `组在途 ${group_inflight ?? "?"}`;
 	console.log(`[${upstream} · ${label}] ${summary}，${capacity}${concurrency_limit ? `，排队 ${queued ?? "?"}` : ""}`);
-	console.log(`${"key".padEnd(width)} 额度状态  在途/上限  活跃会话  已绑会话  原因 / reset`);
+	console.log(`${"key".padEnd(width)} 额度状态  ${capped ? "在途/上限" : "在途     "}  在途会话  ${windowS ? "活跃绑定" : "已绑会话"}  近期异常 / 额度恢复`);
 	for (const r of rows) {
 		const state = r.quota_state === "unknown" ? (r.source === "unavailable" ? "状态未知" : "未见耗尽") : quotaLabels[r.quota_state] + "  ";
-		const load = `${r.inflight ?? "?"}/${r.max_parallel ?? "-"}`;
+		const load = capped ? `${r.inflight ?? "?"}/${r.max_parallel ?? "-"}` : String(r.inflight ?? "?");
 		const active = String(r.active_sessions ?? (r.bound_sessions == null ? "-" : "?")).padEnd(8);
 		const bound = String(r.bound_sessions ?? "-").padEnd(8);
-		const reason = r.quota_reason === "daily_free_quota" ? "今日免费额度耗尽" : "预算耗尽";
-		const hold = r.exhausted_until ? `${reason}，预计至 ${r.exhausted_until.slice(5, 16).replace("T", " ")} CST` : "-";
-		console.log(`${r.name.padEnd(width)} ${state}  ${load.padEnd(9)}  ${active}  ${bound}  ${hold}`);
+		const reason = r.quota_reason === "daily_free_quota" ? "今日免费额度耗尽" :
+			r.quota_reason === "rolling_allowance" ? "滚动额度不足" : "预算耗尽";
+		const hold = r.exhausted_until ? `${reason}，预计至 ${r.exhausted_until.slice(5, 16).replace("T", " ")} CST` : null;
+		const notes = [r.last_rate_limit_at && `限流 ${r.last_rate_limit_at.slice(11, 19)}`,
+			r.last_stream_interruption_at && `断流 ${r.last_stream_interruption_at.slice(11, 19)}`, hold];
+		console.log(`${r.name.padEnd(width)} ${state}  ${load.padEnd(9)}  ${active}  ${bound}  ${notes.filter(Boolean).join("；") || "-"}`);
+		if (r.local_session_ids?.length) console.log(`  本机近期绑定：${JSON.stringify(r.local_session_ids)}`);
 	}
-	console.log("活跃会话按在途请求去重；已绑会话含历史绑定。本地不查询余额，? 表示未知，- 表示未设置或不适用。");
+	if (windowS) {
+		const span = windowS % 60 === 0 ? `${windowS / 60} 分钟` : `${windowS} 秒`;
+		console.log(`活跃绑定：今天最近 ${span} 内有活动或仍在途。异常显示最近 ${span} 内的最后发生时间（北京时间）。`);
+	}
+	console.log("在途会话按会话 ID 去重。本地不查询余额，? 表示未知，- 表示无记录或不适用。");
 }
 
-function localBudgetRow(k: KeyState, upstream: UpstreamConfig, now: number, signal: LocalSignal, bindings?: Map<string, number>) {
+function localBudgetRow(k: KeyState, upstream: UpstreamConfig, now: number, signal: LocalSignal, bindings?: Map<string, Set<string>>, showSessions = false) {
 	const { snapshot, source } = signal;
 	const row = snapshot?.keys.find((r: any) => r?.name === k.name && r.upstream === upstream.name);
 	const group = row && snapshot.signal?.upstream?.groups?.[upstream.name];
 	const base = budgetRow(k, upstream, now);
+	const windowS = activityWindowSeconds(upstream);
+	// 旧网关的 bound_sessions 是历史总数，不能当成活跃负载。
+	const currentCounts = !windowS || (source === "live" && group?.activity_window_s === windowS);
+	const bound = currentCounts ? counter(row?.bound_sessions) : null;
+	const persisted = bindings?.get(k.name);
 	return {
 		...base,
 		...(row?.disabled === true ? { disabled: true, quota_state: "disabled" as const } : {}),
@@ -341,10 +368,14 @@ function localBudgetRow(k: KeyState, upstream: UpstreamConfig, now: number, sign
 		inflight: counter(row?.inflight),
 		max_parallel: k.maxParallel,
 		active_sessions: bindings ? counter(row?.active_sessions) : null,
-		bound_sessions: bindings ? counter(row?.bound_sessions) ?? bindings.get(k.name) ?? 0 : null,
+		bound_sessions: bindings ? bound ?? persisted?.size ?? 0 : null,
+		...(showSessions && windowS && bindings ? { local_session_ids: [...(persisted ?? [])] } : {}),
+		activity_window_s: windowS ?? null,
+		last_rate_limit_at: isoFromMs(k.lastRateLimitAt ?? null),
+		last_stream_interruption_at: isoFromMs(k.lastStreamInterruptionAt ?? null),
 		group_inflight: counter(group?.inflight),
 		concurrency_limit: upstream.concurrency_only_limit || null,
-		queued: counter(group?.queued),
+		queued: upstream.concurrency_only_limit ? counter(group?.queued) : null,
 	};
 }
 
@@ -381,11 +412,11 @@ async function cmdBudget(args: string[]): Promise<number> {
 	const signal = local.length ? await localSignal(pool) : null;
 	const now = Date.now();
 	if (signal) restoreBudgetHolds(pool, signal.snapshot, now, "local");
-	const bindings = new Map(local.filter(u => u.key_binding === "session").map(u => [u.name, pool.sessionBindingCounts(u.name)]));
+	const bindings = new Map(local.filter(u => u.key_binding === "session").map(u => [u.name, pool.sessionBindingsByKey(u.name, now)]));
 	const rows = [...pool.keys.values()].map(k => {
 		const upstream = pool.upstreamForKey(k);
 		return signal && usesLocalBudget(upstream)
-			? localBudgetRow(k, upstream, now, signal, bindings.get(upstream.name))
+			? localBudgetRow(k, upstream, now, signal, bindings.get(upstream.name), hasFlag(args, "--sessions"))
 			: budgetRow(k, upstream, now);
 	});
 	if (hasFlag(args, "--json")) {

@@ -68,6 +68,7 @@ const UPSTREAM_FIELDS = new Set([
 	"workspace_policy",
 	"key_info",
 	"local_budget",
+	"activity_window_s",
 	"concurrency_only_limit",
 	"retry_policy",
 	"key_binding",
@@ -187,6 +188,9 @@ export function validateConfigObject(raw: unknown, source = configPath()): Recor
 			}
 			if (item.local_budget !== undefined && (typeof item.local_budget !== "boolean" || (item.local_budget && item.key_info !== false))) {
 				throw new Error(`config ${source}: upstreams[${idx}].local_budget 必须为布尔值，启用时需要 key_info: false`);
+			}
+			if (item.activity_window_s !== undefined && (!Number.isSafeInteger(item.activity_window_s) || item.activity_window_s <= 0)) {
+				throw new Error(`config ${source}: upstreams[${idx}].activity_window_s 必须是正整数`);
 			}
 			const cap = item.concurrency_only_limit;
 			if (cap !== undefined && cap !== false && (!Number.isSafeInteger(cap) || cap <= 0)) {

@@ -7,6 +7,7 @@
 
 import { httpErrorText, isContentRefusal, isCredentialRisk } from "./upstream-error.ts";
 import {
+	activityWindowSeconds,
 	defaultUpstreamName,
 	isUpstreamAvailable,
 	type KeyEntry,
@@ -84,6 +85,9 @@ export interface KeyState {
 	exhaustedUntil: number;
 	/** 仅保留明确的额度拒绝类型，与 exhaustedUntil 同时过期。 */
 	quotaReason?: "daily_free_quota" | "rolling_allowance";
+	/** 仅用于观测，不参与冷却、熔断或容量估算。 */
+	lastRateLimitAt?: number;
+	lastStreamInterruptionAt?: number;
 	failCount: number;
 	rpmTimes: number[];
 	inflight: number;
@@ -454,6 +458,11 @@ export function cstNextMidnightMs(nowMs: number): number {
 	return nextLocal - offset;
 }
 
+/** 只保留当前窗口内的观测，快照时间不能来自未来。 */
+export function recentActivity(at: number | undefined, now: number, windowS: number): at is number {
+	return at !== undefined && at > 0 && at <= now && now - at < windowS * 1000;
+}
+
 /**
  * budget 失败后该 key 的 exhaustedUntil 计算（纯函数）：
  * 滚动额度只按 Retry-After 或本地 5 分钟复查间隔处理，不推断审核完成时间。
@@ -778,6 +787,7 @@ export function computeSignal(
 		retry = { meaningful: true, after_s: 0, until: null, until_in_s: null, reason: "none" };
 	}
 
+	const observations = new Map<string, { last_rate_limit_at: number | null; last_stream_interruption_at: number | null }>();
 	let upstreamGroups: Record<string, any> = {};
 	let degradedGroups: string[] = degradedUpstream ? ["default"] : [];
 	if (context && Array.isArray(context.upstreams) && context.upstreams.length) {
@@ -789,6 +799,7 @@ export function computeSignal(
 			const healthy = isUpstreamAvailable(health, nowMs);
 			let enabled = 0;
 			let available = 0;
+			const windowS = activityWindowSeconds(u);
 			let groupInflight = 0;
 			let keyDegraded = false;
 			let stopped = 0;
@@ -796,6 +807,10 @@ export function computeSignal(
 				const group = contextLookup(context.keyGroups, k.name) ?? fallbackGroup;
 				if (group !== u.name) continue;
 				groupInflight += k.inflight;
+				if (windowS) observations.set(k.name, {
+					last_rate_limit_at: recentActivity(k.lastRateLimitAt, nowMs, windowS) ? k.lastRateLimitAt / 1000 : null,
+					last_stream_interruption_at: recentActivity(k.lastStreamInterruptionAt, nowMs, windowS) ? k.lastStreamInterruptionAt / 1000 : null,
+				});
 				if (k.disabled) continue;
 				enabled += 1;
 				const reason = blockReason(k, nowMs);
@@ -818,6 +833,7 @@ export function computeSignal(
 				available_keys: available,
 				enabled_keys: enabled,
 				inflight: concurrency?.inflight ?? groupInflight,
+				...(windowS ? { activity_window_s: windowS } : {}),
 				...(u.concurrency_only_limit ? {
 					concurrency_limit: stopped && stopped === enabled ? 0 : u.concurrency_only_limit, queued: concurrency?.queued ?? 0,
 				} : {}),
@@ -874,6 +890,7 @@ export function computeSignal(
 			...(k.exhaustedUntil > nowMs && k.quotaReason ? { quota_reason: k.quotaReason } : {}),
 			inflight: k.inflight,
 			...(context?.sessions?.has(k.name) ? { max_parallel: k.maxParallel, ...context.sessions.get(k.name) } : {}),
+			...observations.get(k.name),
 			last_error: k.lastError || null,
 			info_error: k.infoError || null,
 			buckets: Object.fromEntries(

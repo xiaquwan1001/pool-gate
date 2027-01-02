@@ -52,6 +52,7 @@ pool-gate reload             # 检查已安装的数据面代码，成功后只�
 pool-gate reload --rollback  # 切回本进程上一次成功切换前的代码，不改配置和磁盘文件
 pool-gate budget [--group 组名] [--json]   # 按上游组查看额度或本地并发
 pool-gate budget --group pirten           # 只看 Pirten，不查其他上游或解析其凭据
+pool-gate budget --group pirten --sessions # 另列本机近期绑定的会话 ID
 pool-gate keys list|add <name> [--upstream <组名>] [--plaintext]|enable <name>|disable <name>|rm <name>
 pool-gate signal [--json]    # 输出 pool-signal/1 契约信号
 pool-gate -h | --help        # 显示帮助
@@ -65,7 +66,7 @@ pool-gate -h | --help        # 显示帮助
 
 **首次从旧版升级需要一次维护重启。** 旧进程的 SIGHUP 只读配置，无法把新代码装进内存。先暂停新请求、等旧流和重试完成，再启动带此功能的版本；不要用重启代替日常热切换。
 
-之后，在服务使用的**同一安装目录**完成可信更新，再运行 `pool-gate reload`（或使用[新版 systemd 模板](docs/systemd.md#代码升级与回滚)的 `systemctl --user reload`）。不会监听文件改动。候选通过兼容性、`/healthz` 和 `/pool/status` 检查才接新请求。PID、端口和 keep-alive 连接不变；已进入的 SSE、排队和重试沿用原代码，不因切换重放。新旧代共用额度、会话绑定和并发槽位，Pirten GPT 组仍共享 32 路，Gemini 另计。
+之后，在服务使用的**同一安装目录**完成可信更新，再运行 `pool-gate reload`（或使用[新版 systemd 模板](docs/systemd.md#代码升级与回滚)的 `systemctl --user reload`）。不会监听文件改动。候选通过兼容性、`/healthz` 和 `/pool/status` 检查才接新请求。PID、端口和 keep-alive 连接不变；已进入的 SSE、排队和重试沿用原代码，不因切换重放。新旧代共用额度、会话绑定和在途状态。升级到支持空闲绑定回收的版本需一次维护重启（共享状态 ABI 变更）。
 
 - `unchanged` 表示代码相同；`rejected` 表示拒绝切换，旧代继续服务。只支持兼容的数据面更新，CLI、监听器、加载器或共享状态契约变化需要维护重启。
 - `pool-gate reload --rollback` 只回退上一代代码一次。配置、额度和会话状态不倒退；磁盘上的包仍需另行修正，否则下次启动会读到它。`SIGHUP` 仍只重读配置。
@@ -124,9 +125,11 @@ pool-gate -h | --help        # 显示帮助
   - `workspace_policy`: 可选，按工作目录限定该端点的候选资格，见[工作仓选路](#工作仓选路)。
   - `key_info`: 默认 `true`；上游没有 `/key/info` 额度接口时设 `false`，跳过额度拉取。
   - `local_budget`: 设为 `true` 时须配合 `key_info: false`，改用[本地额度与并发视图](#本地额度与并发视图)。官方 Pirten 源且 `key_info: false` 时默认开启，无需改现有配置；可设 `false` 关闭。其他端点默认不开启。
-  - `concurrency_only_limit`: 正整数，整组（所有 key 和模型合计）的在途请求上限。`https://api.pirten.com` 且 `key_info: false` 时，GPT 组默认 **32**，Gemini 组按[独立评分](#pirten-会话与-gemini-分档)默认 **1** 或 **2**，可显式改值或用 `false` 关闭预设。其他上游默认不启用。该模式强制单请求 `same_key`，不统计 RPM，不因非预算类 429、5xx、断流或连接错误冷却整把 key 或熔断端点。仅当前请求按上游 `Retry-After`（缺失时 2/4/8/16/30 秒）有限退避；鉴权、付费、预算和禁止重放的错误照常处理。配置了 `keys[].max_parallel` 时保留并按单 key 上限准入/排队。
+  - 官方 Pirten（`https://api.pirten.com`）的 GPT 和 Gemini 都由上游动态决定并发。旧的 `keys[].max_parallel`、`concurrency_only_limit` 即使配置也不参与准入、分摊或展示，可以删除。网关不从评分或请求成败推算容量，不做本地并发排队。保留单请求 `same_key` 和有限退避；普通限流、5xx、断流只影响该请求，不冷却整把 key 或熔断端点。鉴权、付费、预算和禁止重放的错误仍按原规则处理。
+  - `activity_window_s`：活跃绑定、最近限流与断流的观察窗口（正整数秒），官方 Pirten 默认 30 分钟，其他上游仅显式配置时启用。
+  - `concurrency_only_limit`：其他上游可设正整数来限制整组在途请求（默认不限制）。该模式也使用 `same_key` 和请求内退避，忽略 `/key/info` 的 RPM 与并发，但保留显式 `keys[].max_parallel`。
   - `retry_policy`: 默认 `"rotate"`（轮换 key 和端点）；`"same_key"` 将**本次请求**固定到首次选中的该端点和 key。502 等 5xx、连接错误、响应提交前的断流及短时 RPM 限流退避后原样重传。若同一把 key 上的并发失败延长了冷却，重试会等到冷却结束再检查，不占并发槽、不消耗 RPM 或尝试次数。每个请求的退避和补等累计最多 60 秒；若剩余时间不足以等满冷却或 `Retry-After`，直接返回最后的错误，不提前重发，也不改写成全池 429。原 key 或端点变更、停用、额度耗尽、本地 RPM 窗口或并发已满时停止；鉴权、付费、请求级拒绝不重放。新请求独立选路。
-  - `key_binding` / `session_header`: 默认 `key_binding: "rotate"`（按剩余额度逐请求选 key）。设为 `"session"` 后，网关按 `session_header`（默认 `x-session-affinity`）里的会话 id **把同一个 Pi 会话固定到一把 key**：同一会话内的后续轮次、工具续答、切换模型（同上游组）都沿用原 key；新会话按「已有绑定数 / `max_parallel`」分摊到可用 key（未设上限的 key 按绑定数平摊）。**只有首次请求成功后才落盘绑定**到 `~/.local/state/pool-signal/session-keys.json`（`POOL_SIGNAL_SESSION_KEYS` 可覆盖），网关重启/热重载后同一 session id 仍用原 key；首次请求失败不会占用绑定，但该次请求内仍固定原 key、不跨账号重放（上游明确拒绝时把错误交还调用方）。下一次请求（例如调用方重试）作为未绑定会话按可用 key 重新选路，成功后绑定到实际成功的 key。已绑定的 key 不可用（额度耗尽、冷却、限流、并发满、停用）时返回 429/原错误，绝不自动切到另一账号；绑定路由的单请求重试也不换号。上游启用此模式时，缺少或非法会话头的请求直接 400 `session_header_required`，不会落到上游。注意：会话 id 必须由客户端发送——Pi 可在 `models.json` 的 provider `compat` 开启 `sendSessionAffinityHeaders: true`（`sessionAffinityFormat: "openai"`）让 Pi 自动带 `x-session-affinity`；`session_handoff` / `subagent` 会开新的 Pi 会话（新 session id），因此按新会话独立绑定，不继承旧会话的 key。
+  - `key_binding` / `session_header`: 默认 `key_binding: "rotate"`（按剩余额度逐请求选 key）。设为 `"session"` 后，网关按 `session_header`（默认 `x-session-affinity`）里的会话 id **把同一个 Pi 会话固定到一把 key**：同一会话内的后续轮次、工具续答、切换模型（同上游组）都沿用原 key；Pirten 新会话优先选在途少、活跃绑定少、最久未用的 key；其他上游按绑定数与显式并发上限的比值分摊。**只有首次请求成功后才落盘绑定**到 `~/.local/state/pool-signal/session-keys.json`（`POOL_SIGNAL_SESSION_KEYS` 可覆盖），网关重启/热重载后同一 session id 仍用原 key；首次请求失败不会占用绑定，但该次请求内仍固定原 key、不跨账号重放（上游明确拒绝时把错误交还调用方）。下一次请求（例如调用方重试）作为未绑定会话按可用 key 重新选路，成功后绑定到实际成功的 key。已绑定的 key 不可用（额度耗尽、冷却、限流、并发满、停用）时返回 429/原错误，绝不自动切到另一账号；绑定路由的单请求重试也不换号。上游启用此模式时，缺少或非法会话头的请求直接 400 `session_header_required`，不会落到上游。注意：会话 id 必须由客户端发送——Pi 可在 `models.json` 的 provider `compat` 开启 `sendSessionAffinityHeaders: true`（`sessionAffinityFormat: "openai"`）让 Pi 自动带 `x-session-affinity`；`session_handoff` / `subagent` 会开新的 Pi 会话（新 session id），因此按新会话独立绑定，不继承旧会话的 key。
   - `headers`: 转发到该上游时附加/覆盖的请求头（例如 `X-Project`）；默认透传客户端的 `User-Agent`。
   - **迁移**：`probe_before_content` 内容探测已退役。未配置或显式 `false` 不受影响；`true` 在启动或重载时拒绝，不会静默改成直发。依赖预探测的用户请保留 0.9.3。确认允许直接发送后移除此项；如需限制单次请求不换账号，同时选用 `retry_policy: "same_key"`。`health_check` 只测可达性，不验证账号或额度。
 Pirten Gemini 配置示例（先 `pool-gate keys add pirten-gemini --upstream pirten-gemini` 录入**该分组**的 key）：
@@ -151,7 +154,7 @@ Pi 直接复用与 GPT 相同的本地 `custom.ustc-pool` provider（`~/.pi/agen
 
 - 旧 `upstream` 字段继续兼容，等价于单元素 `default` 组；`upstreams` 存在时优先使用后者。
 - key 的 `upstream` 或 `group` 字段指定它归属的端点组（两者等价，`upstream` 优先）；未指定时落到默认上游（名为 `default` 的条目，否则第一个）。
-- key 的 `max_parallel`（正整数，可选）显式限制单把 key 的在途请求数，优先于 `/key/info`，并在仅并发模式保留。达上限的 key 不再接收新会话；`concurrency_only_limit` 组内绑定会话与新会话会排队等待自己的 key/任一可用 key 释放。
+- 非 Pirten key 的 `max_parallel`（正整数，可选）显式限制单把 key 的在途请求数，优先于 `/key/info`，并在仅并发模式保留。达上限的 key 不再接收新会话；`concurrency_only_limit` 组内绑定会话与新会话会排队等待自己的 key/任一可用 key 释放。
 - `value` 支持 `$ENV` / `${ENV}` 引用；配置加载时展开。
 - `keys` 命令修改后向网关 pid 发 `SIGHUP` 热重载；手动编辑文件后发 `kill -HUP $(...)` 即可。热重载是细粒度的：网关对比新旧配置，只重建发生变化的 upstream/key，只刷新受影响 key 的额度，未变更上游的健康状态、探测节流与未变更 key 的冷却/额度/inflight/运行期停用状态全部保留，不重启进程、不打断其他上游的在途请求。未变更上游复用原对象（配置代际身份），旧代上游的在途探测/请求结果不会写入已替换或已移除的新配置。
 - `max_attempts` 默认 6（含首次请求的总尝试次数；`same_key` 即使只有一把 key 也能重试）。
@@ -181,9 +184,11 @@ Pi 直接复用与 GPT 相同的本地 `custom.ustc-pool` provider（`~/.pi/agen
 `pool-gate budget --group pirten` 只读本机网关；不带 `--group` 时，常规上游仍查各自的额度窗口。只筛选本地组时不解析 keyring 或环境变量中的 key，不调用 Pirten 的 API 或计费网页。组名不同请替换成配置里的 `name`。
 
 - **额度状态**：上游明确拒绝每日免费额度时显示“已耗尽”、原因和预计恢复时间（北京时间次日零点）。普通并发满不算日免耗尽。“未见耗尽”只表示没有有效的拒绝记录，不代表还有余额，也不推算累计计费。
-- **在途/上限**：这把 key 当前占用的请求槽数与 `max_parallel`（未设为 `-`）。组并发与排队另列。**活跃会话**按在途请求的会话 ID 去重，包括正在进行的首请求，不含排队、退避。**已绑会话**是已提交的绑定总数，含历史会话，不是并发。会话列需要 `key_binding: "session"`，不输出会话 ID。
-- 优先取回环 `/pool/status`，失败时标注本地快照及采样时间。只使用最近 90 秒且不早于配置修改的同组同名信号；缺失的实时数据为 `?`，不会显示成零。旧网关或离线时可从本地绑定文件统计已绑数。
-- `--json` 沿用每把 key 一项的数组。未确认额度仍为 `quota_state: "unknown"`；每日免费额度耗尽时 `quota_reason: "daily_free_quota"`，`exhausted_until` 为带时区的时间。本地组另有 `source`（`live` / `snapshot` / `unavailable`）、`sampled_at`、`inflight`、`max_parallel`、`active_sessions`、`bound_sessions`、`group_inflight`、`concurrency_limit`、`queued`，未知或不适用为 `null`。
+- **在途**是当前请求数，**在途会话**按会话 ID 去重（含首请求，不含排队和退避）。**活跃绑定**只算北京时间今天内最近一个观察窗口成功提交过的会话，以及仍在途的已绑定会话；跨零点或超时后自动释放负载。成功续聊刷新时间，失败首请求不绑定。回收后只保留有界的会话散列到 key 名的映射，供续聊找回原账号，不用于分摊。活跃绑定与空闲索引共用原有的 5000 条持久化上限。
+- **近期异常**分列最后一次普通限流和断流时间；后来成功不抹掉观察记录，到期自动消失。每日免费额度耗尽、滚动额度不足按各自有效期展示，不算作普通限流。
+- 默认不输出会话 ID。仅 `--sessions` 从本机私有绑定文件列出近期提交的 ID（JSON 为 `local_session_ids`），不写入公共信号；刚开始的请求或跨日长流可能尚未反映在该文件里。
+- 优先取回环 `/pool/status`，失败时标注本地快照及采样时间。只使用最近 90 秒且不早于配置修改的同组同名信号；缺失的实时数据为 `?`，不会显示成零。旧网关或离线时按本机绑定文件和当前时间重新统计，不拿历史总数替代活跃数。
+- `--json` 沿用每把 key 一项的数组。未确认额度仍为 `quota_state: "unknown"`；每日免费额度耗尽时 `quota_reason: "daily_free_quota"`，`exhausted_until` 为带时区的时间。本地组另有 `source`（`live` / `snapshot` / `unavailable`）、`sampled_at`、`inflight`、`max_parallel`、`active_sessions`、`bound_sessions`、`group_inflight`、`concurrency_limit`、`queued`、`activity_window_s`、`last_rate_limit_at`、`last_stream_interruption_at`，未知或不适用为 `null`。
 
 ## Pirten 会话与 Gemini 分档
 
@@ -195,8 +200,8 @@ Pi 直接复用与 GPT 相同的本地 `custom.ustc-pool` provider（`~/.pi/agen
 - 两组分别配置 `key_binding: "session"` 和会话头。网关按上游组与会话 ID 计数，首次出站、失败、内部重试各占一次调用，正常完成计一轮；排队、本地预检拒绝和并行工具不另计。官方源自动启用；旧配置不能放宽表中上限。`session_limits: {"maxTurns":100,"maxCalls":100}` 可收紧或在其它绑定端点启用。到限本地返回 400 `conversation_limit`。计数文件只含最近 5000 个会话的组、ID、次数和时间，不存正文；旧会话用本地历史回复数作下界，不能补齐过去的重试，真实额度以上游为准。
 - [网关上限](src/upstreams.ts)与客户端的交接提醒独立。Pi 的 `contextWindow` 描述输入窗口，`maxTokens` 是输出限制。
 - Pi Auto 给回环网关发送 `x-pool-context-tokens`（SDK 估算）、`x-pool-prior-turns`（历史有效回复数）。网关不向上游透传，向客户端返回 `x-pool-session-calls` 供提前收尾。没有提示头时仅从 Chat / 原生 Gemini 的历史角色计算轮数下界，不猜 token；本机提示不是身份认证。
-- **仅 GPT S/A 档可新开 Gemini**，降档可续聊并保留记录。默认没有评分接口，未知档位由上游核验，不从 GPT 并发或请求成败推断。可对每把 Gemini key 单独配置 `pirten_gemini`，按实际档位填 `gpt_tier`（`S`、`A` 或 `other`），其他档只续已绑定会话。组级 `new_session_allowed: false` 可暂停全部新开。繁忙优先唤醒已绑定会话；新开普通 429 不在网关自动重试，保留 Retry-After，缺省 5 秒。预算拒绝仍按原规则处理。
-- 只用切换后的 **Gemini 独立判卷** 更新同一对象：`judged`（已判场数）、`pass_rate` 与 `amount_pass_rate`（0–100 百分数）、`consecutive_losses`（连败）、`hard_violation`（布尔）。起步每把 1 路；已判 ≥3 且场次通过率 ≥90% 升 2 路。连败 ≥2、已判 ≥5 且任一通过率 <85%、硬违规，任一命中优先熔断为 0 路（含续聊）。多把 key 不假定为独立账号，默认整组也限 1 路，有已达标账号时 2 路；显式 `max_parallel` 只能收紧。已核实的数据变化后 SIGHUP；不改 GPT 组或绑定。没有配置评分时不自动升档或推算熔断。
+- **仅 GPT S/A 档可新开 Gemini**，降档可续聊并保留记录。默认没有评分接口，未知档位由上游核验，不从 GPT 并发或请求成败推断。可对每把 Gemini key 单独配置 `pirten_gemini`，按实际档位填 `gpt_tier`（`S`、`A` 或 `other`），其他档只续已绑定会话。组级 `new_session_allowed: false` 可暂停全部新开。新开普通 429 不在网关自动重试，保留 Retry-After，缺省 5 秒。预算拒绝仍按原规则处理。
+- `pirten_gemini` 中的历史判卷数据只兼容读取，不再据此计算并发或本地熔断。
 
 ## 工作仓选路
 
@@ -246,7 +251,7 @@ Pi 直接复用与 GPT 相同的本地 `custom.ustc-pool` provider（`~/.pi/agen
 | `GET /healthz` | `{"ok":true,"service":"pool-gate"}` |
 | `GET /pool/status` / `GET /pool/signal` | 当前 `pool-signal/1` 信号 |
 
-仅并发模式下，组内满载的首次请求和重试都排队，释放槽位后按顺序重新检查路由（Pirten Gemini 续聊优先）；排队不占槽、不计重试次数或 60 秒退避预算，客户端断开即出队。每组最多排队 256 个请求，队满时新请求返回 503，已有失败的重试保留最后错误。`/pool/status` 的 `signal.upstream.groups[组名]` 中可看 `inflight`、`concurrency_limit` 和 `queued`。
+仅并发模式下，组内满载的首次请求和重试都排队，释放槽位后按顺序重新检查路由；排队不占槽、不计重试次数或 60 秒退避预算，客户端断开即出队。每组最多排队 256 个请求，队满时新请求返回 503，已有失败的重试保留最后错误。`/pool/status` 的 `signal.upstream.groups[组名]` 中可看 `inflight`、`concurrency_limit` 和 `queued`。
 
 无可选路由时返回 `429` + `Retry-After` + `x-pool-state`，JSON 错误 `type: "pool_unavailable"`。状态与等待时间只统计支持所请求模型的上游，`/pool/status` 仍是全池视图。
 

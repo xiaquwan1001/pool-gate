@@ -199,7 +199,7 @@ test("CLI: rejects bad candidates without losing budget, active code or rollback
 	assert.equal(g.hits.length, 2);
 	const entry = g.src("generation.ts");
 	const original = read(entry);
-	writeFileSync(entry, original.replace("GENERATION_ABI = 1", "GENERATION_ABI = 2"));
+	writeFileSync(entry, original.replace(/GENERATION_ABI = \d+/, "GENERATION_ABI = -1"));
 	assert.match(await g.reload([], 1), /abi_restart_required/);
 	writeFileSync(entry, original.replace("previous.cfg, {}, previous", "previous.cfg, {}"));
 	assert.match(await g.reload([], 1), /incompatible_generation/);

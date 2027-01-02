@@ -5,7 +5,7 @@ import { Pool, sameUpstream } from "./pool.ts";
 import { incidentRecorder } from "./incidents.ts";
 import { createGatewayHandler } from "./server.ts";
 
-export const GENERATION_ABI = 1;
+export const GENERATION_ABI = 2;
 
 export function generation(pool: Pool) {
 	return { pool, ...createGatewayHandler(pool, { onIncident: incidentRecorder().record }) };

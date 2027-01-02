@@ -58,7 +58,9 @@ export interface UpstreamConfig {
 	key_info?: boolean;
 	/** 不提供 /key/info 的上游可用本地拒绝和并发状态展示预算。 */
 	local_budget?: boolean;
-	/** 仅按端点并发调度，瞬时错误只在本次请求内退避；false 关闭端点预设。 */
+	/** 本地活跃绑定和短时故障的有效期（秒），不是并发上限。 */
+	activity_window_s?: number;
+	/** 非 Pirten 端点可显式启用组并发队列。 */
 	concurrency_only_limit?: number | false;
 	/** Input modalities this endpoint has explicitly verified. Missing means legacy/unrestricted. */
 	inputModalities?: InputModality[];
@@ -110,20 +112,13 @@ export function validateGeminiScore(score: GeminiScore): void {
 	}
 }
 
-export function geminiLanes(score: GeminiScore = {}): 0 | 1 | 2 {
-	const judged = score.judged ?? 0;
-	if (score.hard_violation || (score.consecutive_losses ?? 0) >= 2 ||
-		(judged >= 5 && ((score.pass_rate ?? 100) < 85 || (score.amount_pass_rate ?? 100) < 85))) return 0;
-	return judged >= 3 && (score.pass_rate ?? 0) >= 90 ? 2 : 1;
-}
-
 export interface KeyEntry {
 	name: string;
 	pirten_gemini?: GeminiScore;
 	value: string;
 	upstream?: string;
 	group?: string;
-	/** 配置显式声明的单 key 并发上限（正整数）；优先于 /key/info，仅并发模式也保留。 */
+	/** 非 Pirten 端点可显式限制单 key 并发（正整数），优先于 /key/info。 */
 	max_parallel?: number;
 }
 
@@ -186,7 +181,15 @@ export function allowsNewSession(u: UpstreamConfig, score?: GeminiScore): boolea
 	return u.new_session_allowed !== false && (u.protocol !== "gemini" || score?.gpt_tier !== "other");
 }
 
-/** 缺省不写入配置对象，便于热升级已运行的 Pirten 端点。 */
+/** 仅官网决定 Pirten 并发；旧配置的组上限、单 key 上限都不作为容量。 */
+export function usesRequestBackoff(u: UpstreamConfig): boolean {
+	return !!u.concurrency_only_limit || isPirten(u.url);
+}
+
+export function activityWindowSeconds(u: UpstreamConfig): number | undefined {
+	return u.activity_window_s ?? (isPirten(u.url) ? 30 * 60 : undefined);
+}
+
 export function usesLocalBudget(u: UpstreamConfig): boolean {
 	return u.key_info === false && (u.local_budget ?? isPirten(u.url));
 }
@@ -208,7 +211,7 @@ function normalizeUrl(raw: unknown): string {
  * 归一化 `upstreams` 配置；缺省时退回旧 `upstream` 单字段（等价单元素 `default` 组）。
  * 无效/缺失 url 的条目被跳过；重名条目追加序号保证唯一。weight 缺省 1，限制到 1..1000。
  */
-export function normalizeUpstreams(rawUpstreams: unknown, legacyUpstream?: string, keys: readonly KeyEntry[] = []): UpstreamConfig[] {
+export function normalizeUpstreams(rawUpstreams: unknown, legacyUpstream?: string, _keys: readonly KeyEntry[] = []): UpstreamConfig[] {
 	const out: UpstreamConfig[] = [];
 	const seen = new Set<string>();
 	const add = (raw: any, idx: number, fallbackName: string) => {
@@ -236,13 +239,12 @@ export function normalizeUpstreams(rawUpstreams: unknown, legacyUpstream?: strin
 		if (local_budget !== undefined && (typeof local_budget !== "boolean" || (local_budget && key_info !== false))) {
 			throw new Error("Invalid local_budget: requires key_info: false");
 		}
-		// 只匹配官方源，不根据可任意命名的组名或 key_info 本身猜测限流策略。
-		let concurrency_only_limit = raw?.concurrency_only_limit;
-		if (concurrency_only_limit === undefined && key_info === false && isPirten(url)) {
-			// Conservative group ceiling: do not assume multiple keys mean distinct accounts.
-			concurrency_only_limit = protocol !== "gemini" ? 32 : keys.some(k =>
-				(k?.upstream ?? k?.group ?? "default") === name && (k?.max_parallel ?? 2) >= 2 && geminiLanes(k?.pirten_gemini) === 2) ? 2 : 1;
+		const pirten = isPirten(url);
+		const activity_window_s = raw?.activity_window_s;
+		if (activity_window_s !== undefined && (!Number.isSafeInteger(activity_window_s) || activity_window_s <= 0)) {
+			throw new Error("Invalid activity_window_s");
 		}
+		const concurrency_only_limit = raw?.concurrency_only_limit;
 		if (concurrency_only_limit !== undefined && concurrency_only_limit !== false &&
 			(!Number.isSafeInteger(concurrency_only_limit) || concurrency_only_limit <= 0)) {
 			throw new Error("Invalid concurrency_only_limit");
@@ -295,8 +297,9 @@ export function normalizeUpstreams(rawUpstreams: unknown, legacyUpstream?: strin
 			...(workspace_policy ? { workspace_policy } : {}),
 			...(key_info === false ? { key_info: false } : {}),
 			...(local_budget !== undefined ? { local_budget } : {}),
-			...(concurrency_only_limit !== undefined ? { concurrency_only_limit } : {}),
-			...(concurrency_only_limit || raw?.retry_policy === "same_key" ? { retry_policy: "same_key" } : {}),
+			...(activity_window_s !== undefined ? { activity_window_s } : {}),
+			...(!pirten && concurrency_only_limit !== undefined ? { concurrency_only_limit } : {}),
+			...(pirten || concurrency_only_limit || raw?.retry_policy === "same_key" ? { retry_policy: "same_key" } : {}),
 			...(key_binding ? { key_binding } : {}),
 			...(key_binding === "session" && session_header ? { session_header } : {}),
 			...(stream_buffer !== undefined ? { stream_buffer } : {}),

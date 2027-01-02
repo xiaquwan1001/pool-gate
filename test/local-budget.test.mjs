@@ -13,7 +13,7 @@ import { cstNextMidnightMs, isoFromMs, SCHEMA } from "../src/core.ts";
 const run = promisify(execFile);
 const bin = fileURLToPath(new URL("../bin/pool-gate.mjs", import.meta.url));
 
-async function fixture(t) {
+async function fixture(t, overrides = {}) {
 	const dir = mkdtempSync(join(tmpdir(), "pool-local-budget-"));
 	const env = { HOME: dir, PATH: dir, POOL_SIGNAL_CONFIG: join(dir, "config.json"), POOL_SIGNAL_STATE_DIR: dir };
 	const save = (path, value) => writeFileSync(path, JSON.stringify(value), { mode: 0o600 });
@@ -35,7 +35,7 @@ async function fixture(t) {
 		upstreams: [
 			{ name: "default", url: `http://${listen}/remote` },
 			{ name: "p", url: `http://${listen}/local`, key_info: false, local_budget: true,
-				key_binding: "session", concurrency_only_limit: 4 },
+				key_binding: "session", concurrency_only_limit: 4, ...overrides },
 		],
 		keys: [
 			{ name: "r", value: "fake-remote" },
@@ -96,6 +96,37 @@ test("budget --group reads only loopback counts; mixed view keeps remote windows
 	assert.match(mixed, /4\.00\/80\.0/);
 	assert.match(mixed, /\[p · 本地实时\]/);
 	assert.deepEqual(f.calls.slice(2), [["/remote/key/info", true], ["/pool/status", false]]);
+});
+
+test("official budget shows recent observations and opt-in local bindings, not old caps or total counts", async t => {
+	const f = await fixture(t, { url: "https://api.pirten.com/v1", activity_window_s: 300 });
+	const { snapshot } = f;
+	const { ts } = snapshot;
+	f.bindings([
+		{ upstream: "p", key: "one", session: "active-id", at: Date.now() },
+		{ upstream: "p", key: "one", session: "private-old", at: (ts - 400) * 1000 },
+		{ upstream: "another", key: "one", session: "private-other", at: Date.now() },
+	]);
+	Object.assign(snapshot.keys[0], { last_rate_limit_at: ts - 12, last_stream_interruption_at: ts - 5 });
+	Object.assign(snapshot.keys[1], { last_rate_limit_at: ts + 600, last_stream_interruption_at: ts - 301 });
+	f.live(snapshot);
+	const [one, two] = await f.json();
+	assert.equal(one.max_parallel, null);
+	assert.equal(one.concurrency_limit, null);
+	assert.equal(one.queued, null);
+	assert.equal(one.bound_sessions, 1);
+	assert.equal(one.local_session_ids, undefined);
+	assert.equal(one.last_rate_limit_at, isoFromMs((ts - 12) * 1000));
+	assert.equal(one.last_stream_interruption_at, isoFromMs((ts - 5) * 1000));
+	assert.equal(two.last_rate_limit_at, null);
+	assert.equal(two.last_stream_interruption_at, null);
+	const text = await f.budget("--group=p");
+	assert.doesNotMatch(text, /上限|排队|active-id|已绑会话|2\/3/);
+	assert.match(text, /活跃绑定/);
+	assert.match(text, /one.*限流 .*断流 /);
+	const [details] = JSON.parse(await f.budget("--group=p", "--sessions", "--json"));
+	assert.deepEqual(details.local_session_ids, ["active-id"]);
+	assert.deepEqual(f.calls, Array(3).fill(["/pool/status", false]));
 });
 
 test("older gateway snapshot: count unique persisted bindings, not active sessions or concurrent rejections", async t => {
