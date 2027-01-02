@@ -29,6 +29,19 @@ test("strict capability config, unknown metering never inferred from messages", 
 	}
 });
 
+test("Pirten host meters respect official ceilings even with stale or missing explicit limits", () => {
+	const payload = chat("work");
+	const gpt = { url: "https://api.pirten.com/v1", protocol: "openai-responses" };
+	for (const target of [gpt, { ...gpt, maxContextTokens: 400000, maxConversationTurns: 130 }]) {
+		const check = (tokens, turns) => guard(payload, payload, payload, target, {
+			contextTokenCounter: () => tokens, conversationTurnCounter: () => turns,
+		});
+		assert.equal(check(250000, 100), undefined);
+		assert.equal(check(250001, 100), "context_limit");
+		assert.equal(check(250000, 101), "conversation_limit");
+	}
+});
+
 test("structured loss and unsupported content are checked across all three stages", () => {
 	const plain = chat("image_url input_audio");
 	const mixed = chat([{ type: "text", text: plain.messages[0].content }, image]);

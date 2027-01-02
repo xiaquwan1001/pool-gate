@@ -1,5 +1,9 @@
 # Changelog
 
+## 未发布
+
+- Pirten 会话按组限制输入、助手轮次和模型调用（含重试）：GPT 250K / 100 / 100，Gemini 1M / 140 / 140。旧配置只能收紧，不能放宽。Gemini 独立按判卷分档和熔断，繁忙优先续聊。
+
 ## 0.10.1 — 2027-01-02
 
 - `protocol: "gemini"` 新增 Chat Completions 桥：Pi / Pi Hub 可把 `gemini-4-neon-high` 放进现有 `custom.ustc-pool` provider，与其他池模型一样经 `/v1/chat/completions` 调用；网关翻译请求、非流式响应与 SSE，工具调用和 `thoughtSignature` 通过 `reasoning_details` 往返保留。原生 `/v1beta` 透传继续保留。

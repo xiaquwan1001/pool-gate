@@ -163,14 +163,22 @@ export function isPirten(url: string): boolean {
 /** 官方 Pirten 的会话上限按端点协议取默认值；仅显式字段写入配置对象，便于热升级旧配置。 */
 export function contextLimitFor(u: UpstreamConfig): number | undefined {
 	if (!isPirten(u.url)) return u.maxContextTokens;
-	return Math.min(u.maxContextTokens ?? Infinity, u.protocol === "gemini" ? 1_000_000 : 400_000);
+	return Math.min(u.maxContextTokens ?? Infinity, u.protocol === "gemini" ? 1_000_000 : 250_000);
 }
 
 export function sessionLimitsFor(u: UpstreamConfig): SessionLimits | undefined {
 	const override = u.session_limits || undefined;
 	if (!isPirten(u.url)) return override;
-	return { maxTurns: Math.min(override?.maxTurns ?? Infinity, u.protocol === "gemini" ? 140 : 130,
-		u.maxConversationTurns ?? Infinity), maxCalls: Math.min(override?.maxCalls ?? Infinity, 140) };
+	const cap = u.protocol === "gemini" ? 140 : 100;
+	return {
+		maxTurns: Math.min(cap, override?.maxTurns ?? Infinity, u.maxConversationTurns ?? Infinity),
+		maxCalls: Math.min(cap, override?.maxCalls ?? Infinity),
+	};
+}
+
+/** Use the same official ceiling for host meters and the session ledger. */
+export function conversationLimitFor(u: UpstreamConfig): number | undefined {
+	return isPirten(u.url) ? sessionLimitsFor(u)?.maxTurns : u.maxConversationTurns;
 }
 
 /** Unknown tiers are checked by the upstream, never inferred from GPT parallelism. */

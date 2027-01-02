@@ -189,10 +189,11 @@ Pi 直接复用与 GPT 相同的本地 `custom.ustc-pool` provider（`~/.pi/agen
 
 | 会话组 | 输入窗口（Pi 的 `contextWindow` 和网关的 `maxContextTokens`） | 助手回复（`maxConversationTurns`） | 模型调用 |
 |---|---:|---:|---:|
-| GPT（Astra / Sol） | 400000 | 130 | 140 |
+| GPT（Astra / Sol） | 250000 | 100 | 100 |
 | Gemini | 1000000 | 140 | 140 |
 
-- 两组分别配置 `key_binding: "session"` 和会话头。网关按上游组与会话 ID 计数，首次出站、失败、内部重试各占一次调用，正常完成计一轮；排队、本地预检拒绝和并行工具不另计。官方源自动启用；`session_limits: {"maxTurns":130,"maxCalls":140}` 可收紧或在其它绑定端点启用。到限本地返回 400 `conversation_limit`。计数文件只含最近 5000 个会话的组、ID、次数和时间，不存正文；旧会话用本地历史回复数作下界，不能补齐过去的重试，真实额度以上游为准。
+- 两组分别配置 `key_binding: "session"` 和会话头。网关按上游组与会话 ID 计数，首次出站、失败、内部重试各占一次调用，正常完成计一轮；排队、本地预检拒绝和并行工具不另计。官方源自动启用；旧配置不能放宽表中上限。`session_limits: {"maxTurns":100,"maxCalls":100}` 可收紧或在其它绑定端点启用。到限本地返回 400 `conversation_limit`。计数文件只含最近 5000 个会话的组、ID、次数和时间，不存正文；旧会话用本地历史回复数作下界，不能补齐过去的重试，真实额度以上游为准。
+- Pi Auto 默认在任一项达到 85% 时提醒交接：GPT 212,500 tokens、85 轮或 85 次调用；Gemini 850,000 tokens、119 轮或 119 次调用。升级时同步更新 Pi 模型的 `contextWindow`，不要修改输出参数 `maxTokens`。
 - Pi Auto 给回环网关发送 `x-pool-context-tokens`（SDK 估算）、`x-pool-prior-turns`（历史有效回复数）。网关不向上游透传，向客户端返回 `x-pool-session-calls` 供提前收尾。没有提示头时仅从 Chat / 原生 Gemini 的历史角色计算轮数下界，不猜 token；本机提示不是身份认证。
 - **仅 GPT S/A 档可新开 Gemini**，降档可续聊并保留记录。默认没有评分接口，未知档位由上游核验，不从 GPT 并发或请求成败推断。可对每把 Gemini key 单独配置 `pirten_gemini`，按实际档位填 `gpt_tier`（`S`、`A` 或 `other`），其他档只续已绑定会话。组级 `new_session_allowed: false` 可暂停全部新开。繁忙优先唤醒已绑定会话；新开普通 429 不在网关自动重试，保留 Retry-After，缺省 5 秒。预算拒绝仍按原规则处理。
 - 只用切换后的 **Gemini 独立判卷** 更新同一对象：`judged`（已判场数）、`pass_rate` 与 `amount_pass_rate`（0–100 百分数）、`consecutive_losses`（连败）、`hard_violation`（布尔）。起步每把 1 路；已判 ≥3 且场次通过率 ≥90% 升 2 路。连败 ≥2、已判 ≥5 且任一通过率 <85%、硬违规，任一命中优先熔断为 0 路（含续聊）。多把 key 不假定为独立账号，默认整组也限 1 路，有已达标账号时 2 路；显式 `max_parallel` 只能收紧。已核实的数据变化后 SIGHUP；不改 GPT 组或绑定。没有配置评分时不自动升档或推算熔断。

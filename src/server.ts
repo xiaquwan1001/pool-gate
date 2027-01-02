@@ -14,7 +14,7 @@ import type { HeaderBag, PinnedBlock, Route, RouteOptions } from "./pool.ts";
 import { chatToResponsesRequest, createChatEncoder, responsesToChatResponse } from "./responses.ts";
 import { chatToGeminiRequest, createGeminiChatEncoder, geminiToChatResponse } from "./gemini.ts";
 import { upstreamParts, type UpstreamParts } from "./upstream.ts";
-import { contextLimitFor, isMeterHeader, isPirten, rejectContentProbe, supportsWire, type RequestWire, type UpstreamConfig } from "./upstreams.ts";
+import { contextLimitFor, conversationLimitFor, isMeterHeader, isPirten, rejectContentProbe, supportsWire, type RequestWire, type UpstreamConfig } from "./upstreams.ts";
 import type { PoolConfig } from "./core.ts";
 import { guardRequest, inspectRequestPayload, isProtectedUpstream, safeGuardError, type GuardErrorCode, type RequestGuardOptions } from "./request-guard.ts";
 import { createAudit, noteAttempt, noteInput, noteTerminal, type AuditRecord } from "./audit.ts";
@@ -492,7 +492,8 @@ async function proxy(
 			if (!workspaceAllowed(target.workspace_policy, workspace)) return denyWorkspace();
 			const convertResponses = target.protocol === "openai-responses" && path === "/v1/chat/completions";
 			const convertGemini = target.protocol === "gemini" && path === "/v1/chat/completions";
-			const protectedRoute = isProtectedUpstream(target, active.credentialGuard);
+			const protectedRoute = isProtectedUpstream(target, active.credentialGuard) ||
+				(isPirten(target.url) && !!(options.contextTokenCounter || options.conversationTurnCounter));
 			try {
 				rejectContentProbe(target.probe_before_content);
 				if (convertResponses) {
@@ -510,8 +511,9 @@ async function proxy(
 						.map(k => k.value).filter(value => value?.length >= 8) : [];
 					const problem = guardRequest(original, requestJson, outbound, target, options, !!active.credentialGuard, known);
 					if (problem) return reject(problem);
-					if (priorTurns !== undefined && target.maxConversationTurns && priorTurns >= target.maxConversationTurns) return reject("conversation_limit");
 				}
+				const turnLimit = conversationLimitFor(target);
+				if (priorTurns !== undefined && turnLimit && priorTurns >= turnLimit) return reject("conversation_limit");
 			} catch { return reject("invalid_request"); }
 			prepared = target;
 			return true;

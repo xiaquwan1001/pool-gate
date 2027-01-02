@@ -21,10 +21,16 @@ test("official Pirten session limits and Gemini new-session gate are conservativ
 		{ name: "gem", url: "https://api.pirten.com/v1beta", protocol: "gemini", models: ["gem"] },
 		{ name: "local", url: "http://127.0.0.1:1", protocol: "gemini", models: ["local"] },
 	]);
-	assert.deepEqual(sessionLimitsFor(gpt), { maxTurns: 130, maxCalls: 140 });
+	assert.deepEqual(sessionLimitsFor(gpt), { maxTurns: 100, maxCalls: 100 });
+	const stale = { ...gpt, maxContextTokens: 400000, maxConversationTurns: 130, session_limits: { maxTurns: 130, maxCalls: 140 } };
+	assert.deepEqual(sessionLimitsFor(stale), { maxTurns: 100, maxCalls: 100 });
+	assert.deepEqual(sessionLimitsFor({ ...stale, session_limits: false }), { maxTurns: 100, maxCalls: 100 });
+	assert.equal(contextLimitFor(stale), 250000);
+	assert.equal(contextLimitFor({ ...gpt, maxContextTokens: 120000 }), 120000);
+	assert.deepEqual(sessionLimitsFor({ ...gpt, maxConversationTurns: 70 }), { maxTurns: 70, maxCalls: 100 });
 	assert.deepEqual(sessionLimitsFor(gem), { maxTurns: 140, maxCalls: 140 });
 	assert.equal(allowsNewSession(gpt), true);
-	assert.equal(contextLimitFor(gpt), 400000);
+	assert.equal(contextLimitFor(gpt), 250000);
 	assert.equal(contextLimitFor(gem), 1000000);
 	assert.equal(gem.concurrency_only_limit, 1);
 	const [promoted] = normalizeUpstreams([{ name: "gem", url: gem.url, protocol: "gemini" }], undefined,
@@ -37,7 +43,7 @@ test("official Pirten session limits and Gemini new-session gate are conservativ
 	assert.equal(allowsNewSession({ ...gem, new_session_allowed: true }), true);
 	assert.equal(sessionLimitsFor({ ...local }), undefined);
 	const [custom] = normalizeUpstreams([{ ...gpt, session_limits: { maxTurns: 2, maxCalls: 3 } }]);
-	assert.deepEqual(custom.session_limits, { maxTurns: 2, maxCalls: 3 });
+	assert.deepEqual(sessionLimitsFor(custom), { maxTurns: 2, maxCalls: 3 });
 	for (const bad of [{ maxTurns: 0, maxCalls: 1 }, { maxTurns: 1 }, { maxTurns: 1, maxCalls: 1, extra: 1 }]) {
 		assert.throws(() => validateConfigObject({ upstreams: [{ ...gpt, session_limits: bad }] }), /session_limits/);
 		assert.throws(() => normalizeUpstreams([{ ...gpt, session_limits: bad }]), /session_limits/);
@@ -114,16 +120,16 @@ test("Gemini verdicts: promotion, either rate, streak and hard violation; no GPT
 });
 
 test("local Pi meter is private; checks resumed sessions before consuming calls", async t => {
-	const { call, hits } = await fixture(t, { upstream: { maxContextTokens: 400000, maxConversationTurns: 130,
-		session_limits: { maxTurns: 130, maxCalls: 140 } }, serve(req, res) {
+	const { call, hits } = await fixture(t, { upstream: { maxContextTokens: 250000, maxConversationTurns: 100,
+		session_limits: { maxTurns: 100, maxCalls: 100 } }, serve(req, res) {
 		assert.equal(req.headers["x-pool-context-tokens"], undefined);
 		assert.equal(req.headers["x-pool-prior-turns"], undefined);
 		json(res, 200, {}, { "x-pool-session-calls": "999" });
 	} });
 	const ask = (tokens, turns) => call("resume", { headers: { "x-pool-context-tokens": tokens, "x-pool-prior-turns": turns } });
-	assert.equal((await ask(400001, 5)).headers.get("x-pool-error"), "context_limit");
-	assert.equal((await ask(400000, 130)).headers.get("x-pool-error"), "conversation_limit");
-	assert.equal((await ask(400000, 129)).headers.get("x-pool-session-calls"), "130");
+	assert.equal((await ask(250001, 5)).headers.get("x-pool-error"), "context_limit");
+	assert.equal((await ask(250000, 100)).headers.get("x-pool-error"), "conversation_limit");
+	assert.equal((await ask(250000, 99)).headers.get("x-pool-session-calls"), "100");
 	assert.equal((await call("resume")).status, 400);
 	assert.equal(hits.length, 1);
 });
