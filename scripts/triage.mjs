@@ -12,13 +12,12 @@ const cwd = path.resolve(import.meta.dirname, "..");
 const board = "pool-gate-triage";
 const lock = "pool-gate-review";
 const prefix = "pool-gate:incident:v1:";
-const acceptance = "报告分类、证据、置信度、误判代价、建议动作和最小离线回归；证据不足明确标未知。";
+const acceptance = "在任务板说明网关分类是否合理、依据和仍不确定的地方。";
 const title = r => `[pool-gate] ${r.phase} ${r.status || "transport"} ${r.reason}${r.upstream ? ` @${r.upstream}` : ""} · ${r.id}`;
 const spec = r => [
-	"依据脱敏指纹和仓内源码做离线只读复核，结论回填任务板。",
+	"仅用脱敏指纹和仓内源码离线只读复核，不读取会话、日志、凭据或运行配置。",
 	`协议错误词表命中：${r.hints.join(" / ") || "无"}。响应已提交=${r.committed}，观察到工具输出=${r.tool}。`,
-	`在项目根运行 node scripts/triage.mjs --show ${r.id} 查看累计次数与时间。`,
-	"对照网关判定，区分账号准入、请求限制、额度、并发、链路和协议。数据范围不含会话、日志、凭据和运行配置。",
+	`累计次数与时间：node scripts/triage.mjs --show ${r.id}`,
 ].join("\n");
 
 function taskboard(...args) {

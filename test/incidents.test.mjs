@@ -108,6 +108,12 @@ test("triage: one draft per type, busy deferral, explicit one-at-a-time dispatch
 	assert.deepEqual(sync(rows, { run }), { created: 2, dispatched: 0 });
 	assert.deepEqual(sync(rows, { run, model }), { created: 0, dispatched: 0 });
 	assert.ok(tasks.every(t => t.state === "new"));
+	// Changing the brief must not implicitly authorize an earlier or edited task.
+	const original = tasks.map(t => t.acceptance);
+	for (const task of tasks) task.acceptance = "edited";
+	assert.deepEqual(sync(rows, opts), { created: 0, dispatched: 0 });
+	assert.ok(tasks.every(t => t.state === "new" && t.acceptance === "edited"));
+	tasks.forEach((t, i) => { t.acceptance = original[i]; });
 	assert.equal(sync(rows, opts).dispatched, 1);
 	assert.equal(sync(rows, opts).dispatched, 0);
 	tasks[0].state = "failed";
