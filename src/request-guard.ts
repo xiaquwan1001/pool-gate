@@ -15,7 +15,7 @@ export interface RequestGuardOptions {
 export function safeGuardError(code: GuardErrorCode) {
 	if (code === "invalid_request") return { error: { type: code, code, message: "Unable to inspect this request safely." } };
 	if (code === "credential_risk") return { error: { type: "invalid_request", code,
-		message: "Request blocked before forwarding because it may contain credentials. Review the input and history." } };
+		message: "Request blocked before forwarding because it may contain credentials." } };
 	return poolError(code);
 }
 

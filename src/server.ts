@@ -8,7 +8,7 @@ import { Readable } from "node:stream";
 import { createBrotliDecompress, createUnzip } from "node:zlib";
 
 import { failureCooldownMs, HOP_HEADERS, isRequestScopedFailure, isRollingAllowance, parseRetryAfterSeconds, type KeyState } from "./core.ts";
-import { classifyTerminal, poolError, type UpstreamErrorCode } from "./upstream-error.ts";
+import { poolError, type UpstreamErrorCode } from "./upstream-error.ts";
 import { bufferedFrames, jsonIssue, MAX_BUFFER_BYTES, ResponseInspection, type ResponseIssue } from "./response-stream.ts";
 import type { HeaderBag, PinnedBlock, Route, RouteOptions } from "./pool.ts";
 import { chatToResponsesRequest, createChatEncoder, responsesToChatResponse } from "./responses.ts";
@@ -672,8 +672,7 @@ async function proxy(
 				observe(httpError ? "http" : sse ? "sse" : "json", status, issue?.code ?? result.failure!, issue?.error, result.toolOutput, upstream.name);
 			}
 			if (issue?.code) {
-				const cause = classifyTerminal(issue.code, attempts, res.headersSent);
-				noteTerminal(res, cause.classification);
+				noteTerminal(res, issue.code);
 				release(false);
 				console.log(`[pool-gate] upstream=${upstream.name} key=${k.name} status=${status} action=refuse reason=${issue.code}`);
 				if (httpError && result.body && (issue.code === "content_refusal" || issue.code === "context_limit")) {
@@ -681,7 +680,7 @@ async function proxy(
 				} else if (issue.code === "content_refusal") {
 					sendContentRefusal(res, issue, sse, native || !!gemini);
 				} else {
-					sendTerminalError(res, cause.classification, native, cause.partial_output);
+					sendTerminalError(res, issue.code, native, res.headersSent);
 				}
 				return;
 			}

@@ -120,7 +120,7 @@ test("triage: one draft per type, busy deferral, explicit one-at-a-time dispatch
 	assert.throws(() => sync(rows, opts));
 });
 
-test("triage: a reviewer on the incident's own upstream is not dispatched", t => {
+test("triage: a healthy explicit reviewer can examine past errors from its own upstream", t => {
 	const { dir, record, flush } = fixture(t);
 	mkdirSync(dir, { mode: 0o700 });
 	record(summarize("http", 429, "budget", { code: "rate_limit_error", message: "Your rolling allowance is too low." }, false, false, "pirten"));
@@ -148,10 +148,20 @@ test("triage: a reviewer on the incident's own upstream is not dispatched", t =>
 		Object.assign(task, { state: "doing", attempt: 1 });
 		return { dispatched: [task] };
 	}
-	const opts = { run, model: "custom.ustc-pool/gpt-6.3-astra", canDispatch: () => true, modelGroups: new Set(["pirten"]) };
-	assert.deepEqual(sync(rows, opts), { created: 1, dispatched: 0 });
+	const model = "custom.ustc-pool/gpt-6.3-astra";
+	const prev = process.env.POOL_SIGNAL_CONFIG;
+	process.env.POOL_SIGNAL_CONFIG = join(dir, "config.json");
+	t.after(() => {
+		if (prev === undefined) delete process.env.POOL_SIGNAL_CONFIG;
+		else process.env.POOL_SIGNAL_CONFIG = prev;
+	});
+	writeFileSync(process.env.POOL_SIGNAL_CONFIG, JSON.stringify({ upstreams: [{ name: "pirten", models: ["gpt-6.3-astra"] }] }));
+	assert.deepEqual(sync(rows, { run, model }), { created: 1, dispatched: 0 });
 	assert.equal(tasks[0].state, "new");
-	assert.deepEqual(sync(rows, { ...opts, modelGroups: new Set(["default"]) }), { created: 0, dispatched: 1 });
+	assert.deepEqual(sync(rows, { run, model, canDispatch: () => true }), { created: 0, dispatched: 1 });
 	assert.equal(tasks[0].state, "doing");
-	assert.deepEqual(created, ["custom.ustc-pool/gpt-6.3-astra"]);
+	assert.deepEqual(created, [model]);
+	assert.match(tasks[0].title, /@pirten/);
+	assert.match(tasks[0].spec, /rolling.*allowance/);
+	assert.doesNotMatch(tasks[0].spec, /不得使用该上游|次工具调用/);
 });

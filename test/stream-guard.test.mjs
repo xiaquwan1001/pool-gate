@@ -443,8 +443,8 @@ test("session turn exhaustion is terminal for flat/nested HTTP 400 and failed SS
 	for (const stream of [false, false, true]) {
 		const r = await g.call({ stream });
 		terminal(r, "conversation_limit");
-		assert.match(r.tail, /Start a new session/);
-		assert.doesNotMatch(r.tail, /100 turns|Completed turns/);
+		assert.match(r.tail, /conversation limit/i);
+		assert.doesNotMatch(r.tail, /Start a new session|100 turns|Completed turns/);
 	}
 	g.check(3);
 });

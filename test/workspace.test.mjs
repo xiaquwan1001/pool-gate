@@ -114,7 +114,7 @@ async function blocked(response) {
 	assert.equal(response.headers.get("retry-after"), null);
 	const { error } = await response.json();
 	assert.equal(error.code, "workspace_restricted");
-	assert.doesNotMatch(error.message, /\/code|recording/);
+	assert.doesNotMatch(error.message, /\/code|recording|start a new session/i);
 }
 
 test("blocked work never forwards, binds, queues, takes slots or records paths, including transformed requests", async t => {

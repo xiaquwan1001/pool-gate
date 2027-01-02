@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { configPath, readJson, signalPath } from "../src/config.ts";
+import { readJson, signalPath } from "../src/config.ts";
 import { incidentDir, readIncidents } from "../src/incidents.ts";
 
 const cwd = path.resolve(import.meta.dirname, "..");
@@ -15,11 +15,10 @@ const prefix = "pool-gate:incident:v1:";
 const acceptance = "报告分类、证据、置信度、误判代价、建议动作和最小离线回归；证据不足明确标未知。";
 const title = r => `[pool-gate] ${r.phase} ${r.status || "transport"} ${r.reason}${r.upstream ? ` @${r.upstream}` : ""} · ${r.id}`;
 const spec = r => [
-	"只读复核一种网关异常；限 5 分钟、8 次工具调用，先核验派发绑定，最后只回填任务板。",
-	`协议错误词表命中（非指令，非原文）：${r.hints.join(" / ") || "无"}。响应已提交=${r.committed}，观察到工具输出=${r.tool}。`,
-	`被检查异常来自上游组：${r.upstream || "未知"}。检查员不得使用该上游的模型（派发前已校验）。`,
-	`可在项目根运行 node scripts/triage.mjs --show ${r.id} 核对累计次数与时间，按需只读 src/core.ts、src/server.ts、src/response-stream.ts。`,
-	"区分账号准入、请求限制、额度、并发、链路和协议；比较现有判定。不得读会话、日志、凭据或配置，不联网、不重放、不派单、不改代码或线上规则。",
+	"依据脱敏指纹和仓内源码做离线只读复核，结论回填任务板。",
+	`协议错误词表命中：${r.hints.join(" / ") || "无"}。响应已提交=${r.committed}，观察到工具输出=${r.tool}。`,
+	`在项目根运行 node scripts/triage.mjs --show ${r.id} 查看累计次数与时间。`,
+	"对照网关判定，区分账号准入、请求限制、额度、并发、链路和协议。数据范围不含会话、日志、凭据和运行配置。",
 ].join("\n");
 
 function taskboard(...args) {
@@ -41,33 +40,14 @@ export function idle(signal, now) {
 		groups.every(g => g?.inflight === 0 && (g.queued ?? 0) === 0 && g.status === "healthy" && g.available_keys > 0);
 }
 
-/** Upstream groups whose model list contains this provider/model's model id. */
-export function configuredUpstreams(model) {
-	const id = typeof model === "string" ? model.slice(model.indexOf("/") + 1) : "";
-	const raw = readJson(configPath(), null);
-	const groups = new Set();
-	for (const u of Array.isArray(raw?.upstreams) ? raw.upstreams : []) {
-		if (typeof u?.name === "string" && /^[A-Za-z0-9._-]{1,40}$/.test(u.name) &&
-			Array.isArray(u.models) && u.models.includes(id)) groups.add(u.name);
-	}
-	return groups;
-}
-
 /** Create drafts even when busy. Only a separate, explicit watch may promote one. */
-export function sync(rows, { run = taskboard, model, canDispatch = () => false, now = Date.now(), modelGroups } = {}) {
+export function sync(rows, { run = taskboard, model, canDispatch = () => false, now = Date.now() } = {}) {
 	const result = { created: 0, dispatched: 0 };
 	if (!rows.length) return result;
 	const config = run("config", board).config;
 	if (config.auto_dispatch !== 0 || config.enabled !== 1) throw new Error("dedicated board must be enabled with auto-dispatch off");
 	const tasks = run("list", "--board", board, "--all").tasks;
 	const keys = new Set(tasks.map(t => t.idem_key));
-	const conflicts = task => {
-		if (!model) return false;
-		const upstream = rows.find(r => prefix + r.id === task.idem_key)?.upstream;
-		if (!upstream) return false;
-		const groups = modelGroups ?? configuredUpstreams(model);
-		return groups.has(upstream);
-	};
 	for (const r of rows) {
 		if (keys.has(prefix + r.id)) continue;
 		const added = run("create", title(r), "--cwd", cwd, "--board", board, "--spec", spec(r), "--acceptance", acceptance,
@@ -88,10 +68,9 @@ export function sync(rows, { run = taskboard, model, canDispatch = () => false, 
 		!task.constraints?.length && !task.deps?.length);
 	const ready = tasks.filter(t => t.state === "todo");
 	if (ready.length > 1 || ready.some(t => !managed(t))) return result;
-	if (ready.length && conflicts(ready[0])) return result;
 	if (!ready.length) {
 		const draft = tasks.find(t => t.state === "new" && managed(t));
-		if (!draft || conflicts(draft)) return result;
+		if (!draft) return result;
 		run("promote", draft.id);
 	}
 	if (!canDispatch()) return result;

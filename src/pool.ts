@@ -490,21 +490,21 @@ export class Pool {
 		const bound = this.existingSessionBinding(model, headers, wire);
 		if (!eligible.length || (bound && !eligible.includes(bound.upstream))) return WORKSPACE_ERROR;
 		if (bound && this.keys.get(bound.binding.key)?.maxParallel === 0) {
-			return { status: 403, code: "gemini_circuit_open", message: "Gemini is suspended. Check the account verdicts before resuming." };
+			return { status: 403, code: "gemini_circuit_open", message: "The bound Gemini account has no active slots." };
 		}
 		if (!bound && !eligible.some(u => allowsNewSession(u) && (u.protocol !== "gemini" ||
 			[...this.keys.values()].some(k => this.state.keyGroup.get(k.name) === u.name && !k.disabled && this.acceptsNew(u, k))))) {
 			const gemini = eligible.every(u => isPirten(u.url) && u.protocol === "gemini");
 			if (gemini && eligible.every(u => [...this.keys.values()].every(k =>
 				this.state.keyGroup.get(k.name) !== u.name || k.disabled || k.maxParallel === 0))) {
-				return { status: 403, code: "gemini_circuit_open", message: "No active Gemini slots. Check the account verdicts." };
+				return { status: 403, code: "gemini_circuit_open", message: "No active Gemini slots." };
 			}
 			return {
 				status: 403,
 				code: gemini ? "gemini_new_session_requires_tier" : "new_session_not_allowed",
 				message: gemini
-					? "Gemini new sessions require a verified GPT S/A account tier; continue an existing bound session or confirm eligibility in gateway config."
-					: "This upstream does not allow new sessions; continue an existing bound session.",
+					? "New Gemini sessions require GPT tier S or A."
+					: "This upstream does not allow new sessions.",
 			};
 		}
 		if (bound) {
@@ -512,7 +512,7 @@ export class Pool {
 			if (k?.disabled && k.lastError === "account_inactive" && this.state.keyGroup.get(k.name) === bound.upstream.name) {
 				// A previously successful session cannot change account. Do not advertise
 				// a short Retry-After for an operator action.
-				return { status: 403, code: "account_inactive", message: "The bound account needs attention. Restore access or start a new session." };
+				return { status: 403, code: "account_inactive", message: "The bound account is inactive." };
 			}
 		}
 		const routable = eligible.some((u) => u.key_binding !== "session" || !!sessionIdFor(u, headers));

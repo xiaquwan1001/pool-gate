@@ -4,7 +4,7 @@ export const WORKSPACE_HEADER = "x-pool-workspace";
 export const WORKSPACE_ERROR = {
 	status: 400,
 	code: "workspace_restricted",
-	message: "Workspace policy excludes this route. Check the workspace and start a new session with an approved model.",
+	message: "Workspace policy excludes this route.",
 } as const;
 
 export interface WorkspacePolicy {

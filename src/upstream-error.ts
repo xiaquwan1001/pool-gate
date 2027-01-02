@@ -8,28 +8,16 @@ export type UpstreamErrorCode =
 	| "request_cancelled"
 	| "upstream_unavailable";
 
-const recovery = {
-	credential_risk: "review_request", unsupported_modality: "choose_compatible_upstream", context_limit: "reduce_context",
-	conversation_limit: "reduce_history", content_refusal: "stop", stream_interrupted: "stop",
-	request_cancelled: "stop", upstream_unavailable: "stop",
-} as const;
-
-/** Only the retry controller may authorize infrastructure retries before commit. */
-export function classifyTerminal(classification: UpstreamErrorCode, attempt: number, partial_output: boolean) {
-	return { classification, attempt, partial_output, recovery: recovery[classification], retryable: false,
-		request_scoped: !["upstream_unavailable", "stream_interrupted"].includes(classification) };
-}
-
 /** Fixed safe envelope; never interpolate untrusted upstream fields. */
 export function poolError(code: UpstreamErrorCode, partialOutput = false) {
 	const messages: Record<UpstreamErrorCode, string> = {
-		credential_risk: "Request blocked because it may contain credentials. Review the input and history.",
+		credential_risk: "Request blocked because it may contain credentials.",
 		unsupported_modality: "Request blocked because the selected upstream does not support all input modalities.",
 		context_limit: "Request blocked because the selected upstream context limit would be exceeded.",
-		conversation_limit: "Request blocked because the selected upstream conversation limit would be exceeded. Start a new session to continue.",
+		conversation_limit: "The selected upstream conversation limit has been reached.",
 		content_refusal: "The upstream refused this request.",
 		// Pi 1.12 retries some transport phrasings even after partial tool output.
-		stream_interrupted: "Stream interrupted. Check partial output and side effects before continuing.",
+		stream_interrupted: "Stream interrupted.",
 		request_cancelled: "The request was cancelled before completion.",
 		upstream_unavailable: "The upstream is temporarily unavailable.",
 	};

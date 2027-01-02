@@ -213,7 +213,7 @@ Pi 直接复用与 GPT 相同的本地 `custom.ustc-pool` provider（`~/.pi/agen
 
 - `allow`、`deny` 至少一项，每项为非空 POSIX 绝对目录数组。包含根目录本身和子目录，`/work/app` 不匹配 `/work/app-old`。拒绝优先。只设 `deny` 时，其余**已知**工作目录都可用；未配置策略的端点不受限。修改后用 SIGHUP 重读配置。
 - 每个请求独立判断。网关从 Chat / Responses 的 system、developer 消息或 `instructions` 读取 Pi 的 `<cwd>` 段，不采信用户消息、工具输出或 `metadata`。其他客户端可发 `X-Pool-Workspace: <encodeURIComponent(cwd)>`。该头仅供网关使用，始终从转发头中移除；原正文（含已有的工作目录）不改写。缺失、无效或多处声明冲突时，排除所有设了策略的端点。审计、信号、会话绑定和错误不记目录。
-- 先按请求模型和目录过滤，再轮询、排队和选 key。新会话只有在其他已配置且允许该目录的上游支持**原模型**时才可走该组。所有支持该模型的上游均被排除，或原会话绑定被排除时，本地返回 HTTP 400，`x-pool-error` 和 `error.code` 为 `workspace_restricted`；不改模型、不换账号重放。请核实目录和项目授权，再显式选择合规的模型新开会话。策略不会撤回已发出的内容。
+- 先按请求模型和目录过滤，再轮询、排队和选 key。新会话只有在其他已配置且允许该目录的上游支持**原模型**时才可走该组。所有支持该模型的上游均被排除，或原会话绑定被排除时，本地返回 HTTP 400，`x-pool-error` 和 `error.code` 为 `workspace_restricted`；不改模型、不换账号重放。策略不会撤回已发出的内容。
 - 这是可信本机客户端的误投保护，不是身份认证、许可扫描或脱敏。只按声明路径做词法规范化，不读磁盘、不解析软链；独立 worktree、路径别名需分别配置。从父目录启动后跨仓读文件不会改变工作目录；请在正确的仓内开会话。凭据检查仍需单独启用。
 
 ## 请求保护（显式启用）
@@ -229,9 +229,9 @@ Pi 直接复用与 GPT 相同的本地 `custom.ustc-pool` provider（`~/.pi/agen
 
 内置 Pool 选中目标后同步预检，允许才占用。每次尝试核对原始 JSON、transformRequest 结果和实际出站 JSON。受保护路由无法检查、含不支持的结构化媒体、转换会丢失内容时拒绝，不删图代发。凭据判据检查正文的已知值和高置信结构，不检查网关认证头，也不能证明安全。编程接口可注入同步 credentialDetector(value, { location }) 补充检测；可信计量由 contextTokenCounter(payload, stage) 和 conversationTurnCounter(payload, stage) 提供（stage 为 original/transformed/outbound）。CLI 不内置分词器；另见[本机计量提示与会话计数](#pirten-会话与-gemini-分档)。旧第三方 GatewayPool 应在占用前实现 acquireRoute 的同步 preflight 回调，未实现时仅能在占用后、发送前复检。
 
-上游在 HTTP 或 SSE 错误字段明确返回 `This session has reached its limit of … turns.` 时，按 `conversation_limit` 结束请求，不重试、不惩罚 key。请核对已完成的工作，在新会话继续。工具调用数不是会话轮数。
+上游在 HTTP 或 SSE 错误字段明确返回 `This session has reached its limit of … turns.` 时，按 `conversation_limit` 结束请求，不重试、不惩罚 key。该错误只报告上游限额，不指示客户端修改历史或另开会话。工具调用数不是会话轮数。
 
-本地拒绝 HTTP 400 + x-pool-error 和 error.code，网关到上游为零次。明确的上游凭据拦截（包括 HTTP、2xx 内嵌错误及 SSE 错误）优先于自定义重试，终因为 `credential_risk`，不轮换、不惩罚池、不回显原错误或 `Retry-After`。客户端应先复核输入、工具参数和结果，排除风险并核实副作用后再决定是否发起新请求，不应原样重发。已提交后使用协议错误或中断，不补写头。其它 pool-error v1 终因包括 unsupported_modality、context_limit、conversation_limit、content_refusal、stream_interrupted、request_cancelled、upstream_unavailable。不要把断流当作已完成或可安全重放；客户端 SDK 的重试独立于本服务。
+本地拒绝 HTTP 400 + x-pool-error 和 error.code，网关到上游为零次。明确的上游凭据拦截（包括 HTTP、2xx 内嵌错误及 SSE 错误）优先于自定义重试，终因为 `credential_risk`，不轮换、不惩罚池、不回显原错误或 `Retry-After`。已提交后使用协议错误或中断，不补写头。其它 pool-error v1 终因包括 unsupported_modality、context_limit、conversation_limit、content_refusal、stream_interrupted、request_cancelled、upstream_unavailable。不要把断流当作已完成或可安全重放；客户端 SDK 的重试独立于本服务。
 
 可选顶层 audit: true 或 { enabled: true, maxEntries: 256, ttlMs: 86400000 }。只在服务进程内存中保存内置 POST 反代的一条结算记录，默认关闭，最多 256 条、24 小时，读写时淘汰。通过 gateway.auditSnapshot() 取副本，无 HTTP 接口。模型只记配置列表序号，未知模型和未计量用量为 null；不保存请求正文、身份、工具参数或错误原文。
 
