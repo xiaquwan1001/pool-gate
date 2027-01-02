@@ -119,7 +119,7 @@ pool-gate -h | --help        # 显示帮助
 
 - `upstreams[]`：`name` 唯一端点/组名，`url` 为 HTTP(S) 基础地址（IPv6 示例：`http://[::1]:8080/proxy/v1`），`weight` 缺省 1（加权轮询比例），可选 `health_check`（`interval_s` 默认 30s、`timeout_s` 默认 5s）：配置后网关每轮按间隔主动 GET 端点基础 URL，任何 <500 响应视为可达，5xx/网络错误/超时视为不可用并按指数退避，探测成功自动恢复（不带 key、不经过系统代理）。
 - 可选上游能力字段：
-  - `protocol`: `"openai-chat"`（默认，转发 `/v1/chat/completions`）、`"openai-responses"`（上游只开放 `/v1/responses` 时，网关把 Chat 请求翻译为 Responses 请求，将响应和 SSE 事件翻译回 Chat 格式）或 `"gemini"`（原生 Gemini `/v1beta/models/<id>:generateContent` / `:streamGenerateContent` 透传，不做 Chat 翻译）。Gemini 组只与其他 Gemini 原生请求互通，自动关闭 `/key/info`（显式 `key_info: true` 会被拒绝）；出站使用该 key 替换 `x-goog-api-key`，移除入站 Cookie、`x-api-key`、`Authorization`，且不转发客户端查询串中的 key。官方 Pirten Gemini 在本地只接受 `User-Agent: opencode/...`，配置的 `headers.User-Agent` 不会覆盖它；OpenCode 会话绑定可用 `session_header: "x-opencode-session-id"`。OpenCode 的 `apiKey` 填任意非空占位即可，真实钥只由网关注入。
+  - `protocol`: `"openai-chat"`（默认，转发 `/v1/chat/completions`）、`"openai-responses"`（上游只开放 `/v1/responses` 时，网关把 Chat 请求翻译为 Responses 请求，将响应和 SSE 事件翻译回 Chat 格式）或 `"gemini"`（上游只提供 Gemini `/v1beta/models/<id>:generateContent` / `:streamGenerateContent` 时，网关把 Chat 请求翻译为 Gemini，响应和 SSE 转回 Chat 格式，`thoughtSignature` 经 `reasoning_details` 往返保留；同时保留原生 `/v1beta` 透传）。Gemini 组自动关闭 `/key/info`（显式 `key_info: true` 会被拒绝）；出站使用该 key 替换 `x-goog-api-key`，移除入站 Cookie、`x-api-key`、`Authorization`，且不转发客户端查询串中的 key。对 `https://api.pirten.com` 的 Gemini 上游，出站 `User-Agent` 缺省或不是 `opencode/` 指纹时由网关补成 OpenCode 兼容值（配置 `headers.User-Agent` 可显式覆盖），所以 Pi / Pi Hub 可直接经本地网关调用，不需要安装 OpenCode；会话绑定用 `session_header: "x-session-affinity"`，与 Pi 的 `sendSessionAffinityHeaders: true` 一致。
   - `models`: 该上游支持的模型 id 白名单；请求里的 `model` 只会路由到包含它的上游（缺省/空数组接受任意模型，旧行为）。
   - `workspace_policy`: 可选，按工作目录限定该端点的候选资格，见[工作仓选路](#工作仓选路)。
   - `key_info`: 默认 `true`；上游没有 `/key/info` 额度接口时设 `false`，跳过额度拉取。
@@ -129,25 +129,23 @@ pool-gate -h | --help        # 显示帮助
   - `key_binding` / `session_header`: 默认 `key_binding: "rotate"`（按剩余额度逐请求选 key）。设为 `"session"` 后，网关按 `session_header`（默认 `x-session-affinity`）里的会话 id **把同一个 Pi 会话固定到一把 key**：同一会话内的后续轮次、工具续答、切换模型（同上游组）都沿用原 key；新会话按「已有绑定数 / `max_parallel`」分摊到可用 key（未设上限的 key 按绑定数平摊）。**只有首次请求成功后才落盘绑定**到 `~/.local/state/pool-signal/session-keys.json`（`POOL_SIGNAL_SESSION_KEYS` 可覆盖），网关重启/热重载后同一 session id 仍用原 key；首次请求失败不会占用绑定，但该次请求内仍固定原 key、不跨账号重放（上游明确拒绝时把错误交还调用方）。下一次请求（例如调用方重试）作为未绑定会话按可用 key 重新选路，成功后绑定到实际成功的 key。已绑定的 key 不可用（额度耗尽、冷却、限流、并发满、停用）时返回 429/原错误，绝不自动切到另一账号；绑定路由的单请求重试也不换号。上游启用此模式时，缺少或非法会话头的请求直接 400 `session_header_required`，不会落到上游。注意：会话 id 必须由客户端发送——Pi 可在 `models.json` 的 provider `compat` 开启 `sendSessionAffinityHeaders: true`（`sessionAffinityFormat: "openai"`）让 Pi 自动带 `x-session-affinity`；`session_handoff` / `subagent` 会开新的 Pi 会话（新 session id），因此按新会话独立绑定，不继承旧会话的 key。
   - `headers`: 转发到该上游时附加/覆盖的请求头（例如 `X-Project`）；默认透传客户端的 `User-Agent`。
   - **迁移**：`probe_before_content` 内容探测已退役。未配置或显式 `false` 不受影响；`true` 在启动或重载时拒绝，不会静默改成直发。依赖预探测的用户请保留 0.9.3。确认允许直接发送后移除此项；如需限制单次请求不换账号，同时选用 `retry_policy: "same_key"`。`health_check` 只测可达性，不验证账号或额度。
-Pirten Gemini + OpenCode 配置示例（先 `pool-gate keys add pirten-gemini --upstream pirten-gemini` 录入**该分组**的 key）：
+Pirten Gemini 配置示例（先 `pool-gate keys add pirten-gemini --upstream pirten-gemini` 录入**该分组**的 key）：
 
 ```json
 {
-  "upstreams": [{ "name": "pirten-gemini", "url": "https://api.pirten.com/v1beta", "protocol": "gemini", "models": ["gemini-4-neon-high"], "key_binding": "session", "session_header": "x-opencode-session-id" }],
+  "upstreams": [{ "name": "pirten-gemini", "url": "https://api.pirten.com/v1beta", "protocol": "gemini", "models": ["gemini-4-neon-high"], "key_binding": "session", "session_header": "x-session-affinity" }],
   "keys": [{ "name": "pirten-gemini", "value": "keyring:pool-gate/pirten-gemini", "upstream": "pirten-gemini" }]
 }
 ```
 
-`~/.config/opencode/opencode.json` 的 provider：
+Pi 直接复用与 GPT 相同的本地 `custom.ustc-pool` provider（`~/.pi/agent/models.json` 的 `models` 数组加入，无需另起 agent 或安装 OpenCode）：
 
 ```json
 {
-  "$schema": "https://opencode.ai/config.json",
-  "provider": { "pirten-gemini": {
-    "npm": "@ai-sdk/google", "name": "Pirten Gemini (pool-gate)",
-    "options": { "baseURL": "http://127.0.0.1:4000/v1beta", "apiKey": "pool-gate-local" },
-    "models": { "gemini-4-neon-high": { "name": "Gemini 4 Neon High", "tool_call": true } }
-  } }
+  "id": "gemini-4-neon-high", "name": "gemini-4-neon-high (pool)",
+  "input": ["text"], "reasoning": true,
+  "contextWindow": 250000, "maxTokens": 65536,
+  "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
 }
 ```
 
@@ -227,7 +225,7 @@ Pirten Gemini + OpenCode 配置示例（先 `pool-gate keys add pirten-gemini --
 
 | 方法与路径 | 行为 |
 | --- | --- |
-| `POST /v1/*` | 透传到同协议上游 `/v1/*`（OpenAI Chat / Responses 或 `protocol: "gemini"` 的 Chat 桥，SSE 流式透传），失败按端点策略重试 |
+| `POST /v1/*` | 转发到同协议上游 `/v1/*`；Chat 请求可被翻译到 `protocol: "openai-responses"` 或 `"gemini"` 上游并转回 Chat（SSE 流式），失败按端点策略重试 |
 | `POST /v1beta/models/<id>:generateContent` / `:streamGenerateContent` | 原生 Gemini 透传；只路由 `protocol: "gemini"` 且模型匹配的上游。流检查最终 `finishReason`、工具调用与错误帧，不把 `[DONE]` 当作 Gemini 必需终帧 |
 | `GET /v1/models` | 返回配置里的 `models` |
 | `GET /v1beta/models` | 返回 Gemini 端点配置的模型名 |

@@ -18,10 +18,18 @@ export interface HealthCheckConfig {
 }
 
 export type UpstreamProtocol = "openai-chat" | "openai-responses" | "gemini";
-export type RequestWire = "openai" | "gemini";
+export type RequestWire = "openai" | "openai-chat" | "gemini";
 
+/** 上游默认接受的协议线；openai-chat 表示 Chat Completions（可由各协议桥接）。 */
 export function requestWire(u: UpstreamConfig): RequestWire {
 	return u.protocol === "gemini" ? "gemini" : "openai";
+}
+
+export function supportsWire(u: UpstreamConfig, wire?: RequestWire): boolean {
+	if (!wire) return true;
+	if (wire === "gemini") return u.protocol === "gemini";
+	if (wire === "openai-chat") return true;
+	return u.protocol !== "gemini";
 }
 export const INPUT_MODALITIES = ["text", "image", "audio", "file"] as const;
 export type InputModality = typeof INPUT_MODALITIES[number];
@@ -35,7 +43,7 @@ export interface UpstreamConfig {
 	url: string;
 	weight?: number;
 	health_check?: HealthCheckConfig;
-	/** 默认 openai-chat；openai-responses 可翻译 Chat；gemini 仅接受原生 /v1beta。 */
+	/** 默认 openai-chat；openai-responses 与 gemini 都会把 Chat 请求翻译到对应上游协议。 */
 	protocol?: UpstreamProtocol;
 	/** 该上游支持的模型 id 白名单；缺省/空数组表示接受任意模型（旧行为）。 */
 	models?: string[];

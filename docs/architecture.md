@@ -9,7 +9,7 @@
 
 ## 请求与会话隔离
 
-- 以一次 HTTP 请求为调度单位。按配置的模型名、请求协议（OpenAI `/v1/*` 或原生 Gemini `/v1beta/*`）和[工作目录策略](../README.md#工作仓选路)过滤上游；不同协议不会因模型通配而串路；不按客户端、会话 ID、轮次、工具次数或对话内容打分。Chat ↔ Responses 仅转换协议，不追加会话指令。
+- 以一次 HTTP 请求为调度单位。按配置的模型名、请求协议（OpenAI `/v1/*` 或原生 Gemini `/v1beta/*`）和[工作目录策略](../README.md#工作仓选路)过滤上游；原生 Gemini 不会因 OpenAI 通配组串路，OpenAI Chat 可桥接到 Responses / Gemini 协议上游；不按客户端、会话 ID、轮次、工具次数或对话内容打分。协议桥仅转换格式，不追加会话指令。
 - 可选 `upstreams[].key_binding: "session"` 按请求头的 Pi 会话 id（`session_header`，默认 `x-session-affinity`）把同一会话固定到同组的一把 key：会话内跨 HTTP 请求、跨模型（同上游组）都一致；**首个请求成功后才**把分配持久化在 `session-keys.json`，进程重启后同一 session id 仍用原 key；首次请求失败不落盘绑定，但该次请求内仍固定原 key、不跨账号重放，下一次请求作为未绑定会话重新选 key 并在成功后绑定。已绑定 key 不可用时直接不可路由（429 或保留原错误），不切换账号重放；缺少或非法会话头时返回 400 `session_header_required`。它只认会话 id，不跨会话继承：`session_handoff` / `subagent` / fork 新会话各自独立绑定；未配置该模式的上游保持逐请求轮换。
 - 只从上游错误的 `type/code/reason/message/detail` 字段或纯文本错误判断拒绝；不扫描回显的 `messages/input/metadata`。明确拒绝时不重放；没有明确错误的传输故障按下方矩阵处理，已向客户端发送数据后不重试。
 - `x-pool-error` 描述当前请求，`pool-signal/1` 描述资源池。两者都不是 GPT 会话质量判断，不触发续做或交接。技能、读数和执行插件的分工见 [README](../README.md#与-pi-的职责边界)。
@@ -23,7 +23,8 @@
 | `src/api.ts` | 包根公开导出（core + policy + Pool + createGatewayServer） |
 | `src/pool.ts` | 每 key 可变状态、`/key/info` 刷新循环、失败状态落盘、信号文件原子写 |
 | `src/server.ts` | `node:http` 反代、SSE 流式透传、失败轮换、429 汇总；只依赖窄接口 `GatewayPool`（`acquireKey`/`acquireRoute`/`noteFailure`/`computeSignal` 等），并提供可选请求生命周期钩子 `routes`/`onRequest`/`transformRequest`/`transformResponse`（不传时行为不变） |
-| `src/responses.ts` | Chat Completions 与 Responses 请求、JSON 和已检查事件的格式转换；Gemini 原生协议直接经 `server.ts` 透传，不经过此转换 |
+| `src/responses.ts` | Chat Completions 与 Responses 请求、JSON 和已检查事件的格式转换 |
+| `src/gemini.ts` | Chat Completions 与 Gemini generateContent 请求、JSON 和已检查 SSE 事件的格式转换；`thoughtSignature` 经 `reasoning_details` 往返；原生 Gemini 透传不经过此转换 |
 | `src/workspace.ts` | 解析本机客户端工作目录、校验上游目录名单并匹配；不查询文件系统或缓存路径 |
 | `src/request-guard.ts` | 内置反代在占用前检查原始、转换后和出站请求；启用方式及可信计量见 [请求保护](../README.md#请求保护显式启用) |
 | `src/upstream-error.ts` / `src/response-stream.ts` | 统一 SSE 分帧和 JSON 解析，逐帧检查后将事件交给格式转换器或按原帧透传；已提交或存在工具副作用风险时不再重放 |

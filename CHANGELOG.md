@@ -1,5 +1,12 @@
 # Changelog
 
+## 未发布
+
+- `protocol: "gemini"` 新增 Chat Completions 桥：Pi / Pi Hub 可把 `gemini-4-neon-high` 放进现有 `custom.ustc-pool` provider，与其他池模型一样经 `/v1/chat/completions` 调用；网关翻译请求、非流式响应与 SSE，工具调用和 `thoughtSignature` 通过 `reasoning_details` 往返保留。原生 `/v1beta` 透传继续保留。
+- Pirten Gemini 出站由网关自动补 OpenCode 兼容 `User-Agent`（可配置覆盖），不再要求本机安装或运行 OpenCode；会话绑定改与 Pi 一致的 `x-session-affinity`。
+- 请求保护可跨 Chat → Gemini 桥检查文本、工具调用/结果和工具声明，确保转换不丢失内容。
+
+
 ## 0.10.0 — 2027-01-01
 
 - **破坏性变更**：移除 `probe_before_content` 模型探测及独立重试路径；只接受未配置或 `false`。如需预探测请停留在 0.9.3，否则请先阅读[迁移说明](README.md#配置)。

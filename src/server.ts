@@ -12,8 +12,9 @@ import { classifyTerminal, poolError, type UpstreamErrorCode } from "./upstream-
 import { bufferedFrames, jsonIssue, MAX_BUFFER_BYTES, ResponseInspection, type ResponseIssue } from "./response-stream.ts";
 import type { HeaderBag, PinnedBlock, Route, RouteOptions } from "./pool.ts";
 import { chatToResponsesRequest, createChatEncoder, responsesToChatResponse } from "./responses.ts";
+import { chatToGeminiRequest, createGeminiChatEncoder, geminiToChatResponse } from "./gemini.ts";
 import { upstreamParts, type UpstreamParts } from "./upstream.ts";
-import { isPirten, rejectContentProbe, requestWire, type RequestWire, type UpstreamConfig } from "./upstreams.ts";
+import { isPirten, rejectContentProbe, supportsWire, type RequestWire, type UpstreamConfig } from "./upstreams.ts";
 import type { PoolConfig } from "./core.ts";
 import { guardRequest, inspectRequestPayload, isProtectedUpstream, safeGuardError, type GuardErrorCode, type RequestGuardOptions } from "./request-guard.ts";
 import { createAudit, noteAttempt, noteInput, noteTerminal, type AuditRecord } from "./audit.ts";
@@ -320,16 +321,18 @@ function sendUpstream(
 		const hdrs = { ...headers };
 		const gemini = upstream.protocol === "gemini";
 		for (const [name, value] of Object.entries(upstream.headers ?? {})) {
-			const lower = name.toLowerCase();
-			// Gemini uses the real client identification, never a configured substitute.
-			if (gemini && lower === "user-agent") continue;
-			hdrs[lower] = value;
+			hdrs[name.toLowerCase()] = value;
 		}
 		delete hdrs.authorization;
 		delete hdrs["x-goog-api-key"];
 		if (gemini) {
 			delete hdrs["x-api-key"];
 			delete hdrs.cookie;
+			if (isPirten(upstream.url) && !/^opencode\//i.test(String(hdrs["user-agent"] ?? ""))) {
+				// Pirten's Gemini group requires the OpenCode client fingerprint; the
+				// local gateway itself is the lightweight client, no OpenCode install needed.
+				hdrs["user-agent"] = "opencode/1.19.6 ai-sdk/provider-utils/4";
+			}
 			hdrs["x-goog-api-key"] = key;
 		} else hdrs.authorization = `Bearer ${key}`;
 		hdrs["content-length"] = String(body.length);
@@ -390,7 +393,7 @@ async function proxy(
 	gemini: RegExpExecArray | null,
 ): Promise<void> {
 	const path = url.pathname;
-	const wire: RequestWire = gemini ? "gemini" : "openai";
+	const wire: RequestWire = gemini ? "gemini" : path === "/v1/chat/completions" ? "openai-chat" : "openai";
 	const cfg = pool.cfg;
 	const baseHeaders: Record<string, string> = {};
 	for (const [k, v] of Object.entries(req.headers)) {
@@ -473,17 +476,19 @@ async function proxy(
 		let prepared: UpstreamConfig | undefined;
 		let sendBody = body;
 		const preflight = (target: UpstreamConfig): boolean => {
-			if (requestWire(target) !== wire) return reject("invalid_request");
+			if (!supportsWire(target, wire)) return reject("invalid_request");
 			if (!workspaceAllowed(target.workspace_policy, workspace)) return denyWorkspace();
-			if (gemini && isPirten(target.url) && !/^opencode\//i.test(req.headers["user-agent"] ?? "")) {
-				sendJson(res, 400, { error: { code: "client_not_allowed", message: "Pirten Gemini requires OpenCode." } });
-				return false;
-			}
-			const convert = target.protocol === "openai-responses" && path === "/v1/chat/completions";
+			const convertResponses = target.protocol === "openai-responses" && path === "/v1/chat/completions";
+			const convertGemini = target.protocol === "gemini" && path === "/v1/chat/completions";
 			const protectedRoute = isProtectedUpstream(target, active.credentialGuard);
 			try {
 				rejectContentProbe(target.probe_before_content);
-				if (convert) sendBody = Buffer.from(JSON.stringify(chatToResponsesRequest(requestJson ?? {})));
+				if (convertResponses) {
+					sendBody = Buffer.from(JSON.stringify(chatToResponsesRequest(requestJson ?? {})));
+				} else if (convertGemini) {
+					if (!requestModel) return reject("invalid_request");
+					sendBody = Buffer.from(JSON.stringify(chatToGeminiRequest(requestJson ?? {}, requestModel)));
+				}
 				if (protectedRoute) {
 					const outbound = parseRequest(sendBody);
 					if (!original || !requestJson || !outbound) return reject("invalid_request");
@@ -583,16 +588,25 @@ async function proxy(
 		try {
 			// 地址解析在占用并发槽之后，失败时必须释放并执行故障转移。
 			const upParts = upstreamParts(upstream);
+			const bridge = path === "/v1/chat/completions"
+				? upstream.protocol === "openai-responses" ? "responses" as const
+					: upstream.protocol === "gemini" ? "gemini" as const : undefined
+				: undefined;
+			const geminiPrefix = upParts.root.replace(/\/v1beta$/, "") + "/v1beta";
 			// Rebuild from the validated method, never relay a client query key.
-			const upstreamPath = gemini
-				? upParts.root.replace(/\/v1beta$/, "") + path + (clientStreaming ? "?alt=sse" : "")
-				: upParts.prefix + path.slice("/v1".length);
-			const convertResponses =
-				upstream.protocol === "openai-responses" && path === "/v1/chat/completions";
-			let sendPath = upstreamPath;
-			const upstreamHeaders: Record<string, string> = { ...baseHeaders };
-			if (convertResponses) {
+			let sendPath: string;
+			if (gemini) {
+				sendPath = upParts.root.replace(/\/v1beta$/, "") + path + (clientStreaming ? "?alt=sse" : "");
+			} else if (bridge === "responses") {
 				sendPath = `${upParts.prefix}/responses`;
+			} else if (bridge === "gemini") {
+				sendPath = `${geminiPrefix}/models/${encodeURIComponent(requestModel ?? "")}:` +
+					(clientStreaming ? "streamGenerateContent?alt=sse" : "generateContent");
+			} else {
+				sendPath = upParts.prefix + path.slice("/v1".length);
+			}
+			const upstreamHeaders: Record<string, string> = { ...baseHeaders };
+			if (bridge) {
 				// 翻译需要明文 JSON / SSE，禁用压缩协商。
 				for (const hk of Object.keys(upstreamHeaders)) {
 					if (hk.toLowerCase() === "accept-encoding") delete upstreamHeaders[hk];
@@ -623,7 +637,7 @@ async function proxy(
 			}
 			const result = await consumeResponse(upRes, {
 				...ctx, key: k, upstream, status, upstreamHeaders: upRes.headers, body,
-			}, cfg, sse, convertResponses, requestJson, options.transformResponse, () => pool.commitSessionBinding?.(route));
+			}, cfg, sse, bridge, requestJson, options.transformResponse, () => pool.commitSessionBinding?.(route));
 			if (clientGone || res.destroyed) {
 				release(false);
 				return;
@@ -682,7 +696,7 @@ async function proxy(
 				pool.commitSessionBinding?.(route);
 				release(true);
 				if (sse) res.end();
-				else writeBufferedResponse(res, upRes, result.body!, convertResponses);
+				else writeBufferedResponse(res, upRes, result.body!, !!bridge);
 				return;
 			}
 			const errBody = result.body!;
@@ -781,7 +795,7 @@ async function consumeResponse(
 	ctx: ResponseContext,
 	cfg: GatewayPool["cfg"],
 	sse: boolean,
-	convert: boolean,
+	bridge: "responses" | "gemini" | undefined,
 	request: Record<string, any> | undefined,
 	hook?: TransformResponse,
 	commitSession?: () => void,
@@ -829,9 +843,14 @@ async function consumeResponse(
 			source = source.pipe(decoder);
 			delete upRes.headers["content-encoding"];
 		}
-		const encode = !httpError && convert && sse ? createChatEncoder({
-			model: request?.model, includeUsage: request?.stream_options?.include_usage === true,
-		}) : undefined;
+		const encode = !httpError && sse
+			? bridge === "responses" ? createChatEncoder({
+				model: request?.model, includeUsage: request?.stream_options?.include_usage === true,
+			})
+				: bridge === "gemini" ? createGeminiChatEncoder({
+					model: request?.model, includeUsage: request?.stream_options?.include_usage === true,
+				}) : undefined
+			: undefined;
 		let output: AsyncIterable<Buffer> = inspect.read(source, sse, tick, httpError, encode);
 		if (!httpError && hook) {
 			// Hooks still consume checked, translated bytes, never raw upstream events.
@@ -871,8 +890,12 @@ async function consumeResponse(
 		if ((!sse || httpError) && !failure && !inspect.interrupted && (!inspect.issue || httpError)) {
 			let body = parts.length === 1 ? parts[0] : Buffer.concat(parts);
 			if (hook && !httpError) inspect.issue = jsonIssue(body);
-			if (convert && !httpError && !inspect.issue) {
-				body = Buffer.from(JSON.stringify(responsesToChatResponse(JSON.parse(body.toString("utf8")), request?.model)));
+			if (bridge && !httpError && !inspect.issue) {
+				const parsed = JSON.parse(body.toString("utf8"));
+				const converted = bridge === "responses"
+					? responsesToChatResponse(parsed, request?.model)
+					: geminiToChatResponse(parsed, request?.model);
+				body = Buffer.from(JSON.stringify(converted));
 			}
 			return { body, issue: inspect.issue };
 		}

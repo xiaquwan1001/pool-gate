@@ -232,11 +232,13 @@ export class ResponseInspection {
 			this.terminal = "completed";
 			return; // Native end marker, not a Responses event.
 		}
-		if (lines.length && obj && typeof type === "string") return { type, data: obj };
+		if (lines.length && obj && (typeof type === "string" || this.gemini)) {
+			return { type: typeof type === "string" ? type : "gemini.chunk", data: obj };
+		}
 	}
 
 	async *read(source: Readable, sse: boolean, tick: () => void, httpError = false,
-		encode?: (event: ResponseEvent) => string): AsyncGenerator<Buffer> {
+		encode?: ((event: ResponseEvent) => string) & { flush?: () => string }): AsyncGenerator<Buffer> {
 		const next = () => {
 			this.received = true;
 			tick();
@@ -258,6 +260,10 @@ export class ResponseInspection {
 					else if (this.terminal) this.interrupted = true; // Untranslatable terminal, not success.
 				}
 				if (this.terminal && !httpError && !this.gemini) return;
+			}
+			if (encode?.flush && !httpError && !this.issue && !this.interrupted) {
+				const tail = encode.flush();
+				if (tail) yield Buffer.from(tail);
 			}
 			// Keep withholding the buffer, but distinguish EOF between complete frames
 			// from a cut JSON/error fragment, which cannot safely be classified.

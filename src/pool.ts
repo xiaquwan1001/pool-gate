@@ -36,6 +36,7 @@ import {
 	markUpstreamSuccess,
 	normalizeUpstreams,
 	requestWire,
+	supportsWire,
 	type RequestWire,
 	weightedSlots,
 	type UpstreamConfig,
@@ -143,7 +144,7 @@ export function sameUpstream(a: UpstreamConfig, b: UpstreamConfig): boolean {
 }
 
 function supportsModel(u: UpstreamConfig, model?: string, wire?: RequestWire): boolean {
-	if (wire && wire !== requestWire(u)) return false;
+	if (!supportsWire(u, wire)) return false;
 	return !model || !u.models?.length || u.models.includes(model);
 }
 
@@ -654,7 +655,7 @@ export class Pool {
 		return !!upstream.concurrency_only_limit && this.groupInflight(upstream.name) >= upstream.concurrency_only_limit;
 	}
 
-	private waitForSlot(upstream: UpstreamConfig, model: string | undefined, signal: AbortSignal): Promise<boolean> {
+	private waitForSlot(upstream: UpstreamConfig, model: string | undefined, wire: RequestWire, signal: AbortSignal): Promise<boolean> {
 		const group = upstream.name;
 		const queue = this.state.waiters.get(group) ?? new Set<() => void>();
 		// 每个等待者持有请求体，不能无限累积。
@@ -669,7 +670,7 @@ export class Pool {
 				const current = this.upstreams.find(u => u.name === group);
 				resolve(!this.state.stopped && !signal.aborted && current?.url === upstream.url &&
 					current.key_binding === upstream.key_binding && current.session_header === upstream.session_header &&
-					supportsModel(current, model, requestWire(upstream)));
+					supportsModel(current, model, wire));
 			};
 			queue.add(wake);
 			signal.addEventListener("abort", wake, { once: true });
@@ -753,7 +754,7 @@ export class Pool {
 			if (opts.preflight && !opts.preflight(upstream)) return null;
 			if (this.cfg !== cfg || !this.upstreams.includes(upstream) || this.keys.get(key.name) !== key) return null;
 			if (this.atCapacity(upstream)) {
-				if (opts.queue) opts.queue.wait(this.waitForSlot(upstream, model, opts.queue.signal));
+				if (opts.queue) opts.queue.wait(this.waitForSlot(upstream, model, wire, opts.queue.signal));
 				else if (opts.pinned) opts.onPinnedBlocked?.({ reason: "parallel" });
 				return null;
 			}
@@ -761,7 +762,7 @@ export class Pool {
 		};
 		const waitKeyCapacity = (upstream: UpstreamConfig) => {
 			if (!opts.queue) return false;
-			opts.queue.wait(this.waitForSlot(upstream, model, opts.queue.signal));
+			opts.queue.wait(this.waitForSlot(upstream, model, wire, opts.queue.signal));
 			return true;
 		};
 		let capacityUpstream: UpstreamConfig | undefined;
